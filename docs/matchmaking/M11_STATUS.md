@@ -48,22 +48,35 @@ finish, and always return something; the model is optional and is only asked abo
     questions appear only with `with_preferences`.
   - `parse_slim_extraction` reuses the validation of `parse_extraction` and additionally drops any key that
     was not requested.
+  - `extract_json_object` tries every opening brace and keeps the largest object that parses, so prose or a
+    code fence that itself contains braces no longer hides the reply. A plain parse failing falls back to
+    `repair_json`, which escapes raw newlines/tabs inside strings and drops trailing commas. Failures now say
+    whether the reply was prose, was cut off, or held an unreadable object.
   - `output_constraint` builds a GBNF grammar and a JSON schema from one spec: choice fields limited to their
     option strings, numbers to a JSON number, booleans to `true`/`false`, keys limited to the targets, and
     evidence capped at 200 characters.
 - `frontend/src-tauri/src/ai/backend.rs`: `complete_structured(task, system, user, constraint)`, defaulting to
   `complete_for`. The built-in sidecar gets the grammar, Ollama `format`, OpenAI-compatible
   `response_format: json_schema` with the existing fallback to `json_object` and then plain text, Anthropic
-  the prompt only.
+  the prompt only. For DeepSeek-style reasoning models the OpenAI-compatible body also sets
+  `reasoning_effort: "none"`, falling back to `chat_template_kwargs: {"thinking": false}` when a server
+  rejects the parameter; other model names are sent unchanged. Measured against
+  `gapgpt-deepseek-v4.1-flash`: hidden reasoning was 3,877 characters at 1024 tokens and 7,771 at 2048,
+  with no visible content; with the switch both strict-schema and plain replies finish with zero reasoning
+  characters, and the two intake profiles from the UI parsed in 21-36 s.
 - `llama-helper/src/main.rs`: `Request::Generate` accepts `grammar: Option<String>` and, when set, starts the
   sampler chain with `LlamaSampler::grammar`. A grammar that fails to load returns an error response.
 - `frontend/src-tauri/src/ai/models.rs`: `TaskProfile::SlimExtraction { fields, with_preferences }` uses
-  `min(1024, 96 * fields + 128)` tokens (2048 with preferences) and a 180 s timeout.
+  `min(2048, 128 * fields + 256)` tokens (3072 with preferences) and a 180 s timeout. On the live model the
+  old 1024 cap and the new 2048 cap both ended at `finish_reason=length` with zero visible content, so the
+  raise alone does not fix a reasoning model; the thinking switch in `backend.rs` does.
 - `frontend/src-tauri/src/ai/service.rs`: `extract_profile` resolves targets (explicit, else the default
   preset, else every eligible field), runs the rules, stores them with `source='rule'`, then — only if a
   session exists and fields remain — calls the model and stores those with `source='ai'`. It reports
   `llm_status` (`ok`, `skipped_nothing_left`, `unavailable`, `failed`), `llm_error`, `rule_count`, `ai_count`
-  and `timings { rules_ms, llm_ms }`. A failed gate or a failed call keeps the rule results.
+  and `timings { rules_ms, llm_ms }`. A failed gate or a failed call keeps the rule results. An answer the
+  parser rejects is retried once even when the backend enforces a structured format, because a reply can still
+  be cut off or wrapped in prose.
 - `frontend/src-tauri/src/ai/commands.rs`, `intake_commands.rs`: `fields` and `with_preferences` on
   `ai_extract_profile` and `ai_preview_extraction` (the preview shows the slim prompt that would really be
   sent, or says nothing will be); `preset_id` on the intake run. Bulk intake now runs the rules for every

@@ -1213,6 +1213,40 @@ async fn openai_compatible_backend_sends_the_key_and_falls_back_without_response
 }
 
 #[tokio::test]
+async fn deepseek_models_turn_hidden_thinking_off() {
+    let (base, seen) = stand_in(vec![(200, r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#.into())]).await;
+    let b = HttpBackend::new(Kind::OpenAiCompatible, &format!("{base}/v1"), "gapgpt-deepseek-v4.1-flash", None);
+    assert_eq!(b.complete("s", "u", false).await.unwrap(), "{\"ok\":true}");
+    let req = seen.lock().unwrap()[0].clone();
+    assert!(req.contains("\"reasoning_effort\":\"none\""), "{req}");
+    assert!(!req.contains("chat_template_kwargs"), "{req}");
+}
+
+#[tokio::test]
+async fn other_models_keep_their_reasoning_default() {
+    let (base, seen) = stand_in(vec![(200, r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#.into())]).await;
+    let b = HttpBackend::new(Kind::OpenAiCompatible, &format!("{base}/v1"), "gpt-4o-mini", None);
+    assert_eq!(b.complete("s", "u", false).await.unwrap(), "{\"ok\":true}");
+    let req = seen.lock().unwrap()[0].clone();
+    assert!(!req.contains("reasoning_effort") && !req.contains("chat_template_kwargs"), "{req}");
+}
+
+#[tokio::test]
+async fn a_rejected_reasoning_switch_falls_back_to_the_template_variable() {
+    let (base, seen) = stand_in(vec![
+        (400, r#"{"error":{"message":"Unknown parameter: reasoning_effort"}}"#.into()),
+        (200, r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#.into()),
+    ])
+    .await;
+    let b = HttpBackend::new(Kind::OpenAiCompatible, &format!("{base}/v1"), "deepseek-v4.1-flash", None);
+    assert_eq!(b.complete("s", "u", false).await.unwrap(), "{\"ok\":true}");
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs[0].contains("\"reasoning_effort\":\"none\""), "{}", reqs[0]);
+    assert!(!reqs[1].contains("reasoning_effort"), "{}", reqs[1]);
+    assert!(reqs[1].contains("\"chat_template_kwargs\":{\"thinking\":false}"), "{}", reqs[1]);
+}
+
+#[tokio::test]
 async fn anthropic_backend_uses_its_headers_and_body_shape() {
     let (base, seen) = stand_in(vec![(200, r#"{"content":[{"type":"text","text":"{\"ok\":true}"}]}"#.into()), (200, r#"{"content":[]}"#.into())]).await;
     let b = HttpBackend::new(Kind::Anthropic, &base, "claude-test", Some("ant-key-1".into()));
@@ -1346,9 +1380,9 @@ mod selection {
         assert_eq!(TaskProfile::for_kind("pair"), TaskProfile::PairAnalysis);
         let slim = |fields, with_preferences| TaskProfile::SlimExtraction { fields, with_preferences };
         assert!(TaskProfile::Extraction.max_tokens() > TaskProfile::PairAnalysis.max_tokens());
-        assert_eq!(slim(3, false).max_tokens(), 96 * 3 + 128);
-        assert_eq!(slim(50, false).max_tokens(), 1024, "the slim budget is capped");
-        assert_eq!(slim(3, true).max_tokens(), 2048, "preferences need room");
+        assert_eq!(slim(3, false).max_tokens(), 128 * 3 + 256);
+        assert_eq!(slim(50, false).max_tokens(), 2048, "the slim budget is capped");
+        assert_eq!(slim(3, true).max_tokens(), 3072, "preferences need room");
         assert_eq!(slim(3, false).timeout_secs(), 180);
         assert!(slim(3, false).temperature() <= 0.2);
         for t in [TaskProfile::Extraction, slim(3, false), slim(3, true), TaskProfile::PairAnalysis] {

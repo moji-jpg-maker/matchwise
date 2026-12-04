@@ -128,6 +128,13 @@ pub struct HttpBackend {
     key: Option<String>,
 }
 
+/// DeepSeek-style reasoning models spend `max_tokens` on hidden thinking before they write any visible
+/// answer, so a small extraction budget can come back empty. They expose a switch to turn that off.
+fn thinking_can_be_disabled(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("deepseek") || model.contains("reasoner") || model.contains("thinking")
+}
+
 impl HttpBackend {
     pub fn new(kind: Kind, base_url: &str, model: &str, key: Option<String>) -> Self {
         let client = reqwest::Client::builder()
@@ -232,12 +239,30 @@ impl HttpBackend {
                 } else if json_mode {
                     body["response_format"] = json!({"type": "json_object"});
                 }
+                if thinking_can_be_disabled(&self.model) {
+                    body["reasoning_effort"] = json!("none");
+                }
                 let mut headers = vec![];
                 if let Some(k) = &self.key {
                     headers.push(("Authorization", format!("Bearer {k}")));
                 }
                 let url = format!("{}/chat/completions", self.base);
                 let first = self.post(&url, &body, &headers).await;
+                // Some DeepSeek-style servers only expose the switch through the chat template (SGLang/vLLM).
+                let first = match first {
+                    Err(AiError::Server(m)) if body.get("reasoning_effort").is_some() && m.to_lowercase().contains("reasoning_effort") => {
+                        body.as_object_mut().map(|o| o.remove("reasoning_effort"));
+                        body["chat_template_kwargs"] = json!({"thinking": false});
+                        match self.post(&url, &body, &headers).await {
+                            Err(AiError::Server(inner)) if inner.to_lowercase().contains("chat_template_kwargs") => {
+                                body.as_object_mut().map(|o| o.remove("chat_template_kwargs"));
+                                self.post(&url, &body, &headers).await
+                            }
+                            other => other,
+                        }
+                    }
+                    other => other,
+                };
                 // some servers reject response_format: ask again without it
                 let (_, r) = match first {
                     Err(AiError::Server(m)) if schema.is_some() && body.get("response_format").is_some() && m.to_lowercase().contains("response_format") => {

@@ -151,30 +151,108 @@ Only suggest a field when the text states it. Copy evidence exactly.{language}\n
 
 // ------------------------------------------------------------------ JSON handling
 
-/// The first balanced JSON object in a model reply (models wrap JSON in prose or code fences).
+/// The JSON object in a model reply. Models wrap it in prose or code fences, and prose may itself contain
+/// braces, so every opening brace is tried and the largest object that parses wins.
 pub fn extract_json_object(raw: &str) -> Option<Json> {
-    let start = raw.find('{')?;
-    let bytes: Vec<char> = raw[start..].chars().collect();
-    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
-    for (i, c) in bytes.iter().enumerate() {
+    let mut spans = balanced_spans(raw);
+    spans.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)));
+    for (start, end) in spans {
+        let candidate = &raw[start..end];
+        let parsed = serde_json::from_str(&candidate)
+            .ok()
+            .or_else(|| serde_json::from_str(&repair_json(&candidate)).ok());
+        let Some(value) = parsed else { continue };
+        return Some(value);
+    }
+    None
+}
+
+/// Every balanced `{...}` span, as byte offsets, in one pass and ignoring braces inside strings. A reply cut
+/// off before the object closes contributes no span.
+fn balanced_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let (mut in_str, mut esc) = (false, false);
+    for (i, c) in text.char_indices() {
         if in_str {
-            if esc { esc = false } else if *c == '\\' { esc = true } else if *c == '"' { in_str = false }
+            if esc { esc = false } else if c == '\\' { esc = true } else if c == '"' { in_str = false }
             continue;
         }
         match c {
             '"' => in_str = true,
-            '{' => depth += 1,
+            '{' => stack.push(i),
             '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    let s: String = bytes[..=i].iter().collect();
-                    return serde_json::from_str(&s).ok();
+                if let Some(start) = stack.pop() {
+                    spans.push((start, i + 1));
                 }
             }
             _ => {}
         }
     }
-    None
+    spans
+}
+
+/// Make a near-miss object parseable: escape raw control characters inside strings (Persian text copied with
+/// real newlines and tabs) and drop commas left dangling before a closing brace or bracket.
+fn repair_json(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut in_str, mut esc) = (false, false);
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            if esc {
+                esc = false;
+                out.push(c);
+            } else if c == '\\' {
+                esc = true;
+                out.push(c);
+            } else if c == '"' {
+                in_str = false;
+                out.push(c);
+            } else if (c as u32) < 0x20 {
+                match c {
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push_str(&format!("\\u{:04x}", other as u32)),
+                }
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c == ',' {
+            let mut next = i + 1;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            if !matches!(chars.get(next), Some('}') | Some(']')) {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Why `extract_json_object` found nothing, in words a matchmaker can act on.
+fn json_diagnosis(raw: &str) -> String {
+    if !raw.contains('{') {
+        return "The model answered with text instead of a JSON object".to_string();
+    }
+    if !has_balanced_object(raw) {
+        return "The model's reply was cut off before its JSON object was complete".to_string();
+    }
+    "The model returned a JSON object that could not be read".to_string()
+}
+
+fn has_balanced_object(raw: &str) -> bool {
+    !balanced_spans(raw).is_empty()
 }
 
 fn norm(s: &str) -> String {
@@ -254,7 +332,7 @@ fn json_to_value(def_kind: &FieldKind, v: &Json) -> Option<Value> {
 
 /// Validate a model's extraction reply. `text` is exactly what the model was shown (evidence must occur in it).
 pub fn parse_extraction(raw: &str, registry: &FieldRegistry, text: &str, profile: &Profile, include_sensitive: bool) -> Result<Extraction, String> {
-    let root = extract_json_object(raw).ok_or("The model did not return readable JSON")?;
+    let root = extract_json_object(raw).ok_or_else(|| json_diagnosis(raw))?;
     let mut out = Extraction::default();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -530,7 +608,7 @@ fn claims_authority(text: &str) -> bool {
 
 /// Keep only claims that cite real facts. Questions may cite nothing.
 pub fn parse_pair_analysis(raw: &str, facts: &[AiFact]) -> Result<PairAnalysis, String> {
-    let root = extract_json_object(raw).ok_or("The model did not return readable JSON")?;
+    let root = extract_json_object(raw).ok_or_else(|| json_diagnosis(raw))?;
     let ids: BTreeSet<&str> = facts.iter().map(|f| f.id.as_str()).collect();
     let mut dropped = vec![];
 
@@ -632,7 +710,7 @@ pub fn slim_extraction_prompt_for(registry: &FieldRegistry, text: &str, fields: 
 
 /// Validate a slim reply. Same rules as `parse_extraction`, plus: keys that were not requested are dropped.
 pub fn parse_slim_extraction(raw: &str, registry: &FieldRegistry, text: &str, profile: &Profile, include_sensitive: bool, requested: &[String]) -> Result<Extraction, String> {
-    let root = extract_json_object(raw).ok_or("The model did not return readable JSON")?;
+    let root = extract_json_object(raw).ok_or_else(|| json_diagnosis(raw))?;
     let mut items = vec![];
     if let Some(map) = root.get("fields").and_then(|v| v.as_object()) {
         for (field, body) in map {

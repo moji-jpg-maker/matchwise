@@ -57,8 +57,9 @@ async fn ask<T>(
     ask_with(pool, s, kind, ids, system, user, TaskProfile::for_kind(kind), None, actor, parse).await
 }
 
-/// [`ask`] with an explicit task profile and, optionally, an output constraint. When the backend enforces the
-/// constraint a second attempt cannot produce a different kind of answer, so it is skipped.
+/// [`ask`] with an explicit task profile and, optionally, an output constraint. A reply can be malformed even
+/// when the backend enforces a structured format (cut off at the token limit, prose around the object), so a
+/// rejected answer is always retried once with a pointed reminder.
 #[allow(clippy::too_many_arguments)]
 async fn ask_with<T>(
     pool: &SqlitePool,
@@ -76,7 +77,7 @@ async fn ask_with<T>(
     let _ = repo::purge_old_prompts(pool, 30).await;
     let mut prompt = user.to_string();
     let mut last_err = String::new();
-    let attempts = if constraint.is_some() && s.backend.enforces_constraint() { 1 } else { 2 };
+    let attempts = 2;
     for attempt in 0..attempts {
         if s.agent_config.is_some() {
             crate::agent::ensure_open(pool, s).await?;

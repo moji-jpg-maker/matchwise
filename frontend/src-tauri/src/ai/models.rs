@@ -130,8 +130,8 @@ impl TaskProfile {
         match self {
             TaskProfile::Agent => 512,
             TaskProfile::Extraction => 3072,
-            TaskProfile::SlimExtraction { with_preferences: true, .. } => 2048,
-            TaskProfile::SlimExtraction { fields, .. } => (96 * fields as i32 + 128).min(1024),
+            TaskProfile::SlimExtraction { with_preferences: true, .. } => 3072,
+            TaskProfile::SlimExtraction { fields, .. } => (128 * fields as i32 + 256).min(2048),
             TaskProfile::PairAnalysis => 1536,
         }
     }
