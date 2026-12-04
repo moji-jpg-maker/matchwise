@@ -67,7 +67,7 @@ finish, and always return something; the model is optional and is only asked abo
 - `llama-helper/src/main.rs`: `Request::Generate` accepts `grammar: Option<String>` and, when set, starts the
   sampler chain with `LlamaSampler::grammar`. A grammar that fails to load returns an error response.
 - `frontend/src-tauri/src/ai/models.rs`: `TaskProfile::SlimExtraction { fields, with_preferences }` uses
-  `min(2048, 128 * fields + 256)` tokens (3072 with preferences) and a 180 s timeout. On the live model the
+  `min(2048, 128 * fields + 256)` tokens (3072 with preferences) and a 1600 s timeout. On the live model the
   old 1024 cap and the new 2048 cap both ended at `finish_reason=length` with zero visible content, so the
   raise alone does not fix a reasoning model; the thinking switch in `backend.rs` does.
 - `frontend/src-tauri/src/ai/service.rs`: `extract_profile` resolves targets (explicit, else the default
@@ -117,7 +117,7 @@ finish, and always return something; the model is optional and is only asked abo
 ## Not verified
 - **No real model was run.** Every model-side test uses a scripted stand-in. The manual comparison the plan
   asks for — built-in Qwen 3.5 4B on 10 real notes, old versus new wall time and prompt/output characters from
-  `mm_ai_log` — has not been done. So the 96-tokens-per-field budget, the 180 s timeout and whether a real
+  `mm_ai_log` — has not been done. So the 96-tokens-per-field budget, the 1600 s timeout and whether a real
   model obeys the grammar are all unmeasured.
 - How much a real grammar slows generation in the sidecar.
 - The AI panel and the presets editor were type-checked, not opened. The dropdown, the checklist, the badges
