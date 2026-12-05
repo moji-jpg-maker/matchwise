@@ -46,6 +46,20 @@ fn profile_text_excludes_identifiers_sensitive_fields_and_non_text() {
     assert!(!cloud.contains("Age"), "numbers and choices are not free text");
 }
 
+#[test]
+fn profile_text_scrubs_a_name_read_from_intake_notes_before_it_is_stored() {
+    let reg = default_registry();
+    // The profile has no full_name yet: the name exists only in the text the matchmaker pasted.
+    let prof = Profile::new("x");
+    let text = "نام و نام خانوادگی : مهلا قوام نژاد اضفهانی اصل\nسن:۳۷\nشهر: تهران";
+    let sent = profile_text_for_ai(&prof, &reg, Some(text), true);
+    for token in ["مهلا", "قوام", "نژاد", "اضفهانی"] {
+        assert!(!sent.contains(token), "{token} reached the model: {sent}");
+    }
+    assert!(sent.contains("۳۷") && sent.contains("تهران"), "ordinary text survives: {sent}");
+    assert!(sent.contains("[name]"), "{sent}");
+}
+
 // ------------------------------------------------------------------ extraction
 
 fn reg_and_text() -> (FieldRegistry, String) {

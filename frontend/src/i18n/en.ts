@@ -1251,7 +1251,7 @@ export const en = {
     modeRulesAi: 'Rules + AI',
     descRulesAi: 'The local rules read first; the AI reads only what they leave open.',
     modeAiOnly: 'AI only',
-    descAiOnly: 'Only the AI reads; the local rules never run.',
+    descAiOnly: 'Only the AI reads; the local rules never run. Names and exact dates of birth are never sent, so they stay empty.',
     modeRulesOnly: 'Rules only',
     descRulesOnly: 'Only the local rules read; no model is contacted.',
     runRulesAi: 'Read with AI',

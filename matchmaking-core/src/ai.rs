@@ -83,7 +83,21 @@ fn clip(s: &str, max: usize) -> String {
 /// The free text of a profile that a model may read: text fields (sensitive ones only when allowed), plus any extra
 /// intake text the matchmaker typed. Identifiers are scrubbed.
 pub fn profile_text_for_ai(profile: &Profile, registry: &FieldRegistry, extra: Option<&str>, include_sensitive: bool) -> String {
-    let names = names_of(&[profile]);
+    let mut names = names_of(&[profile]);
+    // The name may not be stored in the profile yet (the first read of an intake note). The local rules can read
+    // it without leaving the computer, so use it to scrub the text before any of it goes to a model.
+    if let Some(text) = extra.map(str::trim).filter(|text| !text.is_empty()) {
+        let targets = ["full_name".to_string()];
+        for suggestion in crate::extract_rules::extract_with_rules(registry, text, Some(&targets), profile).suggestions {
+            if suggestion.field == "full_name" {
+                if let Value::Text(name) = suggestion.value {
+                    if !name.trim().is_empty() {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
     let mut parts = vec![];
     for def in registry.defs() {
         if never_for_ai(&def.key) || !matches!(def.kind, FieldKind::Text) || (def.sensitive && !include_sensitive) {
