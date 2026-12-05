@@ -591,19 +591,24 @@ export interface AiExtraction {
   run_id: number;
   model: string;
   is_cloud: boolean;
+  // Which tier read the text: rules first then AI, AI only, or rules only.
+  mode: ExtractionMode;
   created_at: string;
   suggestions: AiSuggestion[];
   contradictions: { description: string; evidence: string[] }[];
   missing: string[];
   questions: string[];
   dropped: string[];
-  // "ok" | "skipped_nothing_left" | "unavailable" | "failed"
-  llm_status: 'ok' | 'skipped_nothing_left' | 'unavailable' | 'failed';
+  // "ok" | "skipped_nothing_left" | "unavailable" | "failed" | "disabled"
+  llm_status: 'ok' | 'skipped_nothing_left' | 'unavailable' | 'failed' | 'disabled';
   llm_error: string | null;
   rule_count: number;
   ai_count: number;
   timings: { rules_ms: number; llm_ms: number };
 }
+
+/** Which tier reads the text. The privacy gate and accept/reject behaviour are the same in every mode. */
+export type ExtractionMode = 'rules_ai' | 'ai_only' | 'rules_only';
 
 export interface AiPromptPreview {
   system: string;
@@ -861,6 +866,12 @@ export interface IntakeEntryReport {
   outcome: 'created' | 'parsed' | 'dropped';
   /** Suggestions this entry produced. Zero when the gate was closed or the entry could not be read. */
   suggestions: number;
+  /** How many of them came from the local rules. */
+  rule_count: number;
+  /** How many of them came from the model. */
+  ai_count: number;
+  /** "running" while the rule pass is in flight, the final status after it, or null for a reloaded report. */
+  llm_status: string | null;
   /** A short reason, shown to the matchmaker, when nothing was created or parsed. */
   reason: string | null;
 }
@@ -874,6 +885,8 @@ export interface IntakeBatchReport {
   parsed: boolean;
   /** Why nothing was parsed, when `parsed` is false. */
   note: string | null;
+  /** The resolved target fields for this run (names only). Empty in a report reloaded from storage. */
+  fields: string[];
   entries: IntakeEntryReport[];
   created: number;
   dropped: number;

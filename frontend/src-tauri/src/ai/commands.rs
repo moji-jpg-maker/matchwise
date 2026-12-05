@@ -4,14 +4,15 @@
 use super::backend::{is_local_url, BuiltinBackend, HttpBackend, LlmBackend};
 use super::models::{self, ModelFile, ProviderInfo, Readiness, ReadinessInput};
 use super::repo::{self, LogRow, SuggestionRow};
-use super::service::{self, Decision, ExtractionView, PairView, Session};
+use super::service::{self, Decision, ExtractionMode, ExtractionView, PairView, Session};
 use super::settings::{self, AiConfig, CloudConsent, Mode};
 use crate::mm::repository::MmRepository;
 use crate::state::AppState;
 use matchmaking_core::Locale;
 use serde::Serialize;
+use serde_json::json;
 use sqlx::SqlitePool;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 fn locale_of(raw: Option<String>) -> Locale {
     Locale::parse_or_default(raw.as_deref().unwrap_or_default())
@@ -212,9 +213,14 @@ pub async fn ai_preview_extraction(
     locale: Option<String>,
     fields: Option<Vec<String>>,
     with_preferences: Option<bool>,
+    extraction_mode: Option<String>,
 ) -> Result<PromptPreview, String> {
     let pool = state.db_manager.pool();
     let locale = locale_of(locale);
+    let extraction_mode = ExtractionMode::parse(extraction_mode.as_deref())?;
+    if extraction_mode == ExtractionMode::RulesOnly {
+        return Ok(nothing_to_send(locale.pick("Rules only never contacts a model", "حالت «فقط قواعد» هرگز با مدلی تماس نمی‌گیرد").to_string(), Mode { is_cloud: false, include_sensitive: false }));
+    }
     let (mode, unavailable) = match prepare_for(pool, locale).await {
         Ok((_, mode, _)) => (mode, None),
         Err(reason) => (Mode { is_cloud: false, include_sensitive: false }, Some(reason)),
@@ -222,42 +228,75 @@ pub async fn ai_preview_extraction(
     if let Some(reason) = unavailable {
         return Ok(nothing_to_send(reason, Mode { is_cloud: false, include_sensitive: false }));
     }
-    let prompt = service::preview_extraction(pool, &profile_id, extra_text.as_deref(), mode, locale, fields, with_preferences.unwrap_or(false)).await?;
+    let prompt = service::preview_extraction_in_mode(pool, &profile_id, extra_text.as_deref(), mode, locale, fields, with_preferences.unwrap_or(false), extraction_mode).await?;
     Ok(match prompt {
         Some((system, user)) => PromptPreview { system, user, is_cloud: mode.is_cloud, include_sensitive: mode.include_sensitive, will_send: true },
         None => nothing_to_send(
-            locale.pick("The rules already fill every selected field, so nothing would be sent to the model.", "قاعده‌ها همهٔ فیلدهای انتخاب‌شده را پر می‌کنند، بنابراین چیزی برای مدل فرستاده نمی‌شود.").to_string(),
+            match extraction_mode {
+                ExtractionMode::AiOnly => locale.pick("Every selected field already has a stored value, so nothing would be sent to the model.", "همهٔ فیلدهای انتخاب‌شده از پیش مقدار ذخیره‌شده دارند، بنابراین چیزی برای مدل فرستاده نمی‌شود.").to_string(),
+                _ => locale.pick("The rules already fill every selected field, so nothing would be sent to the model.", "قاعده‌ها همهٔ فیلدهای انتخاب‌شده را پر می‌کنند، بنابراین چیزی برای مدل فرستاده نمی‌شود.").to_string(),
+            },
             mode,
         ),
     })
 }
 
-/// Rules always run. When the gate is closed the rule suggestions are still stored and returned, with
-/// `llm_status` "unavailable" and the gate's reason: a run never comes back empty-handed because AI is off.
+/// The routing shared by the command and the tests. Rules-only never reads the gate. In the AI modes a closed gate
+/// yields an `unavailable` view carrying the gate's reason; `Rules + AI` still stores its rule suggestions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_extract(
+    pool: &SqlitePool,
+    mode: ExtractionMode,
+    profile_id: &str,
+    extra_text: Option<&str>,
+    fields: Option<Vec<String>>,
+    with_preferences: bool,
+    session: Option<&Session<'_>>,
+    gate_reason: Option<String>,
+    progress: service::ProgressSink<'_>,
+) -> Result<ExtractionView, String> {
+    let view = service::extract_profile_in_mode(pool, session, mode, profile_id, extra_text, fields, with_preferences, matchmaking_core::autonomy::Actor::Matchmaker, progress).await?;
+    Ok(match (mode, gate_reason) {
+        (ExtractionMode::RulesAi | ExtractionMode::AiOnly, Some(reason)) => ExtractionView { llm_status: "unavailable".into(), llm_error: Some(reason), ..view },
+        _ => view,
+    })
+}
+
+/// Rules-only never consults the gate; the two AI modes do. When the gate is closed the rule suggestions (in
+/// `Rules + AI`) are still stored and returned, with the gate's reason: a run never comes back empty-handed
+/// because AI is off.
 #[tauri::command]
 pub async fn ai_extract_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     extra_text: Option<String>,
     locale: Option<String>,
     fields: Option<Vec<String>>,
     with_preferences: Option<bool>,
+    extraction_mode: Option<String>,
 ) -> Result<ExtractionView, String> {
     let pool = state.db_manager.pool();
     let locale = locale_of(locale);
+    let mode = ExtractionMode::parse(extraction_mode.as_deref())?;
     let with_preferences = with_preferences.unwrap_or(false);
-    let gate = prepare_for(pool, locale).await;
-    let (view, reason) = match gate {
-        Ok((config, mode, backend)) => {
-            let s = Session { backend: backend.as_ref(), provider: config.provider, model: config.model, mode, locale, agent_config: None };
-            (service::extract_profile(pool, Some(&s), &profile_id, extra_text.as_deref(), fields, with_preferences).await?, None)
-        }
-        Err(reason) => (service::extract_profile(pool, None, &profile_id, extra_text.as_deref(), fields, with_preferences).await?, Some(reason)),
+    let progress = |p: service::Progress| {
+        let _ = app.emit(
+            "ai-extraction-rules-ready",
+            json!({ "profile_id": profile_id, "run_id": p.run_id, "mode": p.mode, "suggestions": p.suggestions }),
+        );
     };
-    Ok(match reason {
-        Some(reason) => ExtractionView { llm_status: "unavailable".into(), llm_error: Some(reason), ..view },
-        None => view,
-    })
+
+    if mode == ExtractionMode::RulesOnly {
+        return run_extract(pool, mode, &profile_id, extra_text.as_deref(), fields, with_preferences, None, None, &progress).await;
+    }
+    match prepare_for(pool, locale).await {
+        Ok((config, settings_mode, backend)) => {
+            let s = Session { backend: backend.as_ref(), provider: config.provider, model: config.model, mode: settings_mode, locale, agent_config: None };
+            run_extract(pool, mode, &profile_id, extra_text.as_deref(), fields, with_preferences, Some(&s), None, &progress).await
+        }
+        Err(reason) => run_extract(pool, mode, &profile_id, extra_text.as_deref(), fields, with_preferences, None, Some(reason), &progress).await,
+    }
 }
 
 #[derive(Serialize)]

@@ -1,25 +1,24 @@
 'use client';
 
 import { fieldLabel } from '@/lib/field-label';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { ExtractionModeSelect } from '@/components/matchmaking/ExtractionModeSelect';
 import { describePreference } from '@/lib/conditions';
 import { useI18n } from '@/i18n';
 import type { Translate } from '@/lib/rules';
-import { AiExtraction, AiPromptPreview, AiSettings, AiSuggestion, ExtractionPresetsView, FieldDef, Preference, Value } from '@/types/matchmaking';
+import { DEFAULT_EXTRACTION_MODE, modeLabelKey, modeRunKey, statusLine } from '@/lib/extraction-mode';
+import { AiExtraction, AiPromptPreview, AiSettings, AiSuggestion, ExtractionMode, ExtractionPresetsView, FieldDef, Preference, Value } from '@/types/matchmaking';
 
 const formatValue = (v: unknown, t: Translate): string => {
   if (Array.isArray(v)) return (v as unknown[]).map(String).join(t('aiPanel.listSeparator')).replace(/_/g, ' ');
   if (typeof v === 'boolean') return v ? t('profiles.yes') : t('profiles.no');
   return String(v ?? '').replace(/_/g, ' ');
 };
-
-/** "·"-joined line of what each tier did, so a partial run never looks like a silent failure. */
-const seconds = (ms: number): string => (ms / 1000).toFixed(ms < 10000 ? 1 : 0);
 
 /** Reads a profile's free text with the AI model and lists suggestions for the matchmaker to accept or reject. */
 export function AiPanel({ profileId, fields, onApplied }: { profileId: string; fields: FieldDef[]; onApplied: () => void }) {
@@ -37,6 +36,9 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
   const [preview, setPreview] = useState<AiPromptPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [seeded, setSeeded] = useState(false);
+  const [mode, setMode] = useState<ExtractionMode>(DEFAULT_EXTRACTION_MODE);
+  // True only between invoking a run and its return, so rule suggestions arriving mid-run can be shown.
+  const inFlight = useRef(false);
 
   const choosePreset = useCallback((view: ExtractionPresetsView, id: string) => {
     setPresetId(id);
@@ -79,14 +81,30 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
     return () => { void un.then((f) => f()); };
   }, [load]);
 
+  // The rule tier's suggestions arrive while the model is still reading: show them right away, but only for this
+  // profile and only while a run is in flight, so a stale event can never overwrite a finished result.
+  useEffect(() => {
+    const un = listen<{ profile_id: string; suggestions: AiSuggestion[] }>('ai-extraction-rules-ready', (ev) => {
+      if (!inFlight.current || ev.payload.profile_id !== profileId) return;
+      setSuggestions((current) => {
+        const seen = new Set(current.map((s) => s.id));
+        const merged = [...current];
+        for (const s of ev.payload.suggestions) if (!seen.has(s.id)) merged.push(s);
+        return merged;
+      });
+    });
+    return () => { void un.then((f) => f()); };
+  }, [profileId]);
+
   const label = (k: string) => byKey[k] ? fieldLabel(byKey[k], locale) : k;
 
   const chosenFields = () => (presets && selected.size > 0 ? [...selected] : null);
 
   const read = async () => {
     setBusy(true);
+    inFlight.current = true;
     try {
-      const r = await invoke<AiExtraction>('ai_extract_profile', { profileId, extraText: extra.trim() || null, locale, fields: chosenFields(), withPreferences });
+      const r = await invoke<AiExtraction>('ai_extract_profile', { profileId, extraText: extra.trim() || null, locale, fields: chosenFields(), withPreferences, extractionMode: mode });
       setResult(r);
       setSuggestions(r.suggestions);
       setPreview(null);
@@ -94,13 +112,14 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
     } catch (e) {
       toast.error(`${e}`);
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
 
   const showPreview = async () => {
     try {
-      setPreview(await invoke<AiPromptPreview>('ai_preview_extraction', { profileId, extraText: extra.trim() || null, locale, fields: chosenFields(), withPreferences }));
+      setPreview(await invoke<AiPromptPreview>('ai_preview_extraction', { profileId, extraText: extra.trim() || null, locale, fields: chosenFields(), withPreferences, extractionMode: mode }));
     } catch (e) {
       toast.error(`${e}`);
     }
@@ -116,20 +135,7 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
     setPresetId('');
   };
 
-  const rulesLine = (r: AiExtraction) => {
-    const ms = fmt.number(r.timings.rules_ms);
-    if (r.rule_count === 0) return t('aiPanel.rulesNone', { ms });
-    return r.rule_count === 1 ? t('aiPanel.rulesOne', { ms }) : t('aiPanel.rulesMany', { count: fmt.number(r.rule_count), ms });
-  };
-
-  const statusLine = (r: AiExtraction) => {
-    const parts = [rulesLine(r)];
-    if (r.llm_status === 'ok') parts.push(r.ai_count === 1 ? t('aiPanel.aiReadOne', { seconds: seconds(r.timings.llm_ms) }) : t('aiPanel.aiReadMany', { count: fmt.number(r.ai_count), seconds: seconds(r.timings.llm_ms) }));
-    if (r.llm_status === 'skipped_nothing_left') parts.push(t('aiPanel.aiNothingLeft'));
-    if (r.llm_status === 'unavailable') parts.push(t('aiPanel.aiUnavailable', { reason: r.llm_error ?? '' }));
-    if (r.llm_status === 'failed') parts.push(t('aiPanel.aiFailed', { reason: r.llm_error ?? '' }));
-    return parts.join(t('aiPanel.statusSeparator'));
-  };
+  const rulesOnly = mode === 'rules_only';
 
   const decide = async (s: AiSuggestion, decision: 'accept' | 'accept_verified' | 'reject') => {
     try {
@@ -192,15 +198,25 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
             </div>
           </details>
         </div>
+        <ExtractionModeSelect value={mode} onChange={setMode} disabled={busy} />
         <label className="flex items-start gap-2 text-xs text-gray-600">
-          <input type="checkbox" className="mt-0.5" checked={withPreferences} onChange={(e) => setWithPreferences(e.target.checked)} />
+          <input type="checkbox" className="mt-0.5" checked={withPreferences && !rulesOnly} disabled={rulesOnly} onChange={(e) => setWithPreferences(e.target.checked)} />
           <span>{t('aiPanel.withPreferences')}</span>
         </label>
+        {rulesOnly && <p className="text-xs text-gray-500">{t('aiPanel.rulesOnlyAnalysis')}</p>}
+        <p className="text-xs text-gray-500">{t('extraction.runningAs', { mode: t(modeLabelKey(mode)) })}</p>
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" disabled={busy} aria-busy={busy} onClick={read}>{busy ? t('aiPanel.reading') : settings.ready ? t('aiPanel.read') : t('aiPanel.readRules')}</Button>
-          <Button size="sm" variant="outline" disabled={busy || !settings.ready} onClick={showPreview}>{t('aiPanel.showPreview')}</Button>
+          <Button size="sm" disabled={busy} aria-busy={busy} onClick={read}>{busy ? t('aiPanel.reading') : t(modeRunKey(mode))}</Button>
+          <Button size="sm" variant="outline" disabled={busy || !settings.ready || rulesOnly} onClick={showPreview}>{t('aiPanel.showPreview')}</Button>
         </div>
-        {result && <p className="text-xs text-gray-600" dir="auto">{statusLine(result)}</p>}
+        {rulesOnly && <p className="text-xs text-gray-500">{t('aiPanel.rulesOnlyPreview')}</p>}
+        {result && <p className="text-xs text-gray-600" dir="auto">{t('extraction.resultHeader', { mode: t(modeLabelKey(result.mode)) })}: {statusLine(result, t, fmt)}</p>}
+        {result && mode === 'ai_only' && result.llm_status === 'failed' && (
+          <div className="flex items-center gap-2 text-xs text-red-700 bg-red-50 rounded p-2">
+            <span className="flex-1" dir="auto">{t('aiPanel.aiOnlyFailed', { reason: result.llm_error ?? '' })}</span>
+            <Button size="sm" variant="outline" disabled={busy} onClick={read}>{t('extraction.retry')}</Button>
+          </div>
+        )}
         {preview && (
           <div className="border rounded-md p-3 bg-gray-50 text-xs space-y-2">
             <div className="flex items-center justify-between gap-2">

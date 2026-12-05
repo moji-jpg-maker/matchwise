@@ -2,8 +2,9 @@
 //! model's output can only ever become a suggestion for a person to accept.
 
 use super::backend::{is_local_url, AiError, HttpBackend, Kind, LlmBackend};
+use super::commands;
 use super::repo;
-use super::service::{self, Decision, Session};
+use super::service::{self, Decision, ExtractionMode, Session};
 use super::settings::{check_gate, validate_config, AiConfig, CloudConsent, Mode, CLOUD_CONSENT_VERSION};
 use crate::mm::match_repo::MatchRepo;
 use crate::mm::repository::MmRepository;
@@ -1481,4 +1482,577 @@ fn agent_prompt_limits_actions_and_labels_observations_untrusted() {
     }
     assert_eq!(super::models::TaskProfile::Agent.max_tokens(), 512);
     assert_eq!(super::models::TaskProfile::Agent.timeout_secs(), 1600);
+}
+
+// ------------------------------------------------------------------ selectable extraction modes
+
+/// The mode string is the only thing the frontend chooses: absent means the default, and a typo is refused rather
+/// than silently falling back to a tier the matchmaker did not pick.
+#[test]
+fn extraction_mode_parses_and_rejects_unknown() {
+    assert_eq!(ExtractionMode::parse(None).unwrap(), ExtractionMode::RulesAi);
+    assert_eq!(ExtractionMode::parse(Some("")).unwrap(), ExtractionMode::RulesAi);
+    assert_eq!(ExtractionMode::parse(Some("rules_ai")).unwrap(), ExtractionMode::RulesAi);
+    assert_eq!(ExtractionMode::parse(Some("ai_only")).unwrap(), ExtractionMode::AiOnly);
+    assert_eq!(ExtractionMode::parse(Some("rules_only")).unwrap(), ExtractionMode::RulesOnly);
+    assert!(ExtractionMode::parse(Some("bogus")).is_err(), "an unknown mode is an explicit error");
+    assert_eq!(ExtractionMode::AiOnly.as_str(), "ai_only");
+    assert_eq!(serde_json::to_value(ExtractionMode::RulesOnly).unwrap(), json!("rules_only"));
+}
+
+/// `Rules + AI`: the rules run first and the model is asked only about what they left open; the progress sink
+/// hears the rule suggestions before the model is read.
+#[tokio::test]
+async fn rules_ai_asks_the_model_only_for_what_the_rules_left_open() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock::with(vec![SLIM]);
+    let events = Mutex::new(Vec::new());
+    let sink = |p: service::Progress| {
+        events.lock().unwrap().push((p.mode, p.suggestions.len()));
+    };
+    let view = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::RulesAi,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &sink,
+    )
+    .await
+    .unwrap();
+
+    let sent = m.last_user();
+    assert!(sent.contains("- occupation (Occupation)"), "{sent}");
+    assert!(!sent.contains("- smoking (Smoking)"), "a rule-filled field is not asked again: {sent}");
+    let sources: Vec<&str> = view.suggestions.iter().map(|s| s.source.as_str()).collect();
+    assert!(sources.contains(&"rule") && sources.contains(&"ai"), "both tiers contributed: {sources:?}");
+    assert_eq!((view.mode, view.rule_count, view.ai_count, view.llm_status.as_str()), (ExtractionMode::RulesAi, 1, 1, "ok"));
+
+    let ev = events.lock().unwrap();
+    assert_eq!(ev.len(), 1, "the rule pass reports once");
+    assert_eq!(ev[0], (ExtractionMode::RulesAi, 1));
+}
+
+/// A provider error in `Rules + AI` keeps the rule suggestions and reports the failure honestly.
+#[tokio::test]
+async fn rules_ai_keeps_rule_suggestions_when_the_model_is_unreachable() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock { replies: Mutex::new(vec![Err(AiError::Unreachable("down".into()))]), ..Default::default() };
+    let view = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::RulesAi,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((view.llm_status.as_str(), view.rule_count, view.ai_count), ("failed", 1, 0));
+    assert!(view.suggestions.iter().any(|s| s.field == "smoking" && s.source == "rule"));
+    assert!(view.llm_error.is_some());
+}
+
+/// Fully resolved with analysis off: nothing is left, so the model is not called.
+#[tokio::test]
+async fn rules_ai_with_nothing_left_makes_no_call() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock::default();
+    let view = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::RulesAi,
+        "p1",
+        None,
+        Some(vec!["smoking".into()]),
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.calls(), 0, "no field work and no analysis: no request");
+    assert_eq!(view.llm_status, "skipped_nothing_left");
+    assert_eq!(view.rule_count, 1);
+}
+
+/// Fully resolved but analysis on: the model is still asked, for preferences only, and its reply is parsed.
+#[tokio::test]
+async fn rules_ai_with_nothing_left_still_runs_analysis() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock::with(vec![SLIM_WITH_PREFERENCES]);
+    let view = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::RulesAi,
+        "p1",
+        None,
+        Some(vec!["smoking".into()]),
+        true,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.calls(), 1, "analysis alone still sends one request");
+    assert!(m.last_user().contains("No fields are left to fill"), "{}", m.last_user());
+    assert_eq!(view.suggestions.iter().filter(|s| s.kind == "preference").count(), 1);
+    assert_eq!(view.llm_status, "ok");
+}
+
+/// `AI only`: the rules never run, so a field the rules could fill is still asked about, and no rule row exists.
+#[tokio::test]
+async fn ai_only_never_runs_the_rules_and_asks_rule_fillable_fields() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock::with(vec![SLIM]);
+    let view = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::AiOnly,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((view.rule_count, view.ai_count), (0, 1));
+    assert_eq!(view.timings.rules_ms, 0);
+    assert!(view.suggestions.iter().all(|s| s.source != "rule"), "no rule rows in AI only");
+    assert_eq!(m.calls(), 1);
+    let sent = m.last_user();
+    assert!(sent.contains("- smoking (Smoking)"), "the rule-fillable field is still asked: {sent}");
+    assert!(sent.contains("- occupation (Occupation)"), "{sent}");
+    assert_eq!(view.llm_status, "ok");
+}
+
+/// `AI only` failing leaves no suggestions; a retry (the same command again) succeeds.
+#[tokio::test]
+async fn ai_only_failure_is_retryable() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock {
+        replies: Mutex::new(vec![Err(AiError::Unreachable("down".into())), Ok(SLIM.to_string())]),
+        ..Default::default()
+    };
+    let first = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::AiOnly,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.llm_status, "failed");
+    assert!(first.suggestions.is_empty(), "AI only has no rule fallback");
+    assert_eq!(m.calls(), 1);
+
+    let second = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::AiOnly,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.llm_status, "ok");
+    assert_eq!(second.ai_count, 1);
+    assert_eq!(m.calls(), 2);
+}
+
+/// `AI only` with no text is refused before any run is recorded or any call made.
+#[tokio::test]
+async fn ai_only_without_text_errors_before_calling() {
+    let pool = test_pool().await;
+    make_profile(&pool, "empty", &[("age", Value::Num(30.0))]).await;
+    let m = Mock::default();
+    assert!(service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::AiOnly,
+        "empty",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .is_err());
+    assert_eq!(m.calls(), 0);
+}
+
+/// `AI only` behind a closed gate is `unavailable`, contacts nothing, and does not wipe pending suggestions.
+#[tokio::test]
+async fn ai_only_with_a_closed_gate_is_unavailable_and_keeps_pending() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    // a prior rules run leaves one pending suggestion
+    service::extract_profile(&pool, None, "p1", None, None, false).await.unwrap();
+    assert_eq!(repo::pending_suggestions(&pool, "p1").await.unwrap().len(), 1);
+
+    let m = Mock::default();
+    let view = commands::run_extract(
+        &pool,
+        ExtractionMode::AiOnly,
+        "p1",
+        None,
+        None,
+        false,
+        None,
+        Some("AI is turned off.".into()),
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(view.llm_status, "unavailable");
+    assert_eq!(view.llm_error.as_deref(), Some("AI is turned off."));
+    assert_eq!(view.run_id, 0, "no run is recorded for a closed gate");
+    assert!(view.suggestions.iter().all(|s| s.source != "rule"));
+    assert_eq!(m.calls(), 0);
+    assert_eq!(repo::pending_suggestions(&pool, "p1").await.unwrap().len(), 1, "the pending rule suggestion survives");
+}
+
+/// `Rules only`: the rules run, the model is never contacted, and analysis is ignored.
+#[tokio::test]
+async fn rules_only_never_contacts_a_model() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+    let m = Mock::default();
+    let view = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::RulesOnly,
+        "p1",
+        None,
+        None,
+        true,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.calls(), 0, "the model is never read");
+    assert_eq!(repo::log_rows(&pool, 10).await.unwrap().len(), 0, "no model call is logged");
+    assert_eq!((view.llm_status.as_str(), view.rule_count, view.ai_count), ("disabled", 1, 0));
+    assert!(view.suggestions.iter().all(|s| s.source == "rule"));
+    assert!(view.contradictions.is_empty() && view.missing.is_empty(), "analysis is ignored");
+
+    // and it works with no session at all
+    let view2 = service::extract_profile_in_mode(
+        &pool,
+        None,
+        ExtractionMode::RulesOnly,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(view2.llm_status, "disabled");
+    assert_eq!(view2.rule_count, 1);
+}
+
+/// Accept/reject provenance follows the suggestion's source in every mode, unchanged.
+#[tokio::test]
+async fn review_provenance_is_unchanged_per_mode() {
+    let pool = test_pool().await;
+    sara(&pool).await;
+
+    // AI only: a plain accept is AI-inferred.
+    let m = Mock::with(vec![SLIM]);
+    let ai = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m, false, true)),
+        ExtractionMode::AiOnly,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    let occ = ai.suggestions.iter().find(|s| s.field == "occupation").unwrap();
+    assert_eq!(occ.source, "ai");
+    service::decide_suggestion(&pool, occ.id, Decision::Accept, matchmaking_core::Locale::En).await.unwrap();
+    assert_eq!(MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap().profile.fields["occupation"].source, Provenance::AiInferred);
+
+    // Rules only: accept-as-verified takes matchmaker provenance.
+    let rules = service::extract_profile_in_mode(
+        &pool,
+        None,
+        ExtractionMode::RulesOnly,
+        "p1",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    let smoking = rules.suggestions.iter().find(|s| s.field == "smoking").unwrap();
+    service::decide_suggestion(&pool, smoking.id, Decision::AcceptVerified, matchmaking_core::Locale::En).await.unwrap();
+    assert_eq!(MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap().profile.fields["smoking"].source, Provenance::Matchmaker);
+
+    // Reject works the same way in every mode (on a fresh profile, since p1's fields are now stored).
+    make_profile(&pool, "p2", &[("about", txt("Sara here. I have never smoked and I work as a nurse."))]).await;
+    let m2 = Mock::with(vec![SLIM]);
+    let again = service::extract_profile_in_mode(
+        &pool,
+        Some(&session(&m2, false, true)),
+        ExtractionMode::RulesAi,
+        "p2",
+        None,
+        None,
+        false,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    let any = again.suggestions.first().unwrap();
+    service::decide_suggestion(&pool, any.id, Decision::Reject, matchmaking_core::Locale::En).await.unwrap();
+    assert_eq!(repo::get_suggestion(&pool, any.id).await.unwrap().unwrap().status, "rejected");
+}
+
+/// Bulk `Rules + AI`: one model request per entry, both tiers reported per row.
+#[tokio::test]
+async fn bulk_rules_ai_runs_both_tiers_per_entry() {
+    let pool = test_pool().await;
+    let m = Mock::with(vec![SLIM, SLIM, SLIM]);
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b1".into(),
+        Some(&session(&m, false, true)),
+        None,
+        None,
+        ExtractionMode::RulesAi,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(report.parsed);
+    assert_eq!(m.calls(), 3);
+    assert!(!report.fields.is_empty(), "the resolved target list is carried on the report");
+    for e in &report.entries {
+        assert_eq!((e.rule_count, e.ai_count), (1, 1));
+        assert_eq!(e.llm_status.as_deref(), Some("ok"));
+    }
+}
+
+/// Bulk `AI only`: no rule rows, but one model request per entry.
+#[tokio::test]
+async fn bulk_ai_only_has_no_rule_rows() {
+    let pool = test_pool().await;
+    let m = Mock::with(vec![SLIM, SLIM, SLIM]);
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b1".into(),
+        Some(&session(&m, false, true)),
+        None,
+        None,
+        ExtractionMode::AiOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.calls(), 3);
+    for e in &report.entries {
+        assert_eq!((e.rule_count, e.ai_count), (0, 1));
+    }
+    let rule_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_ai_suggestions WHERE source = 'rule'").fetch_one(&pool).await.unwrap();
+    assert_eq!(rule_rows, 0, "AI only never stores a rule row");
+}
+
+/// Bulk `Rules only`: no session, no calls, and accept-all stores rule provenance.
+#[tokio::test]
+async fn bulk_rules_only_works_without_a_model_and_accepts_rules() {
+    let pool = test_pool().await;
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b1".into(),
+        None,
+        None,
+        None,
+        ExtractionMode::RulesOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(report.parsed, "rules only always parses");
+    for e in &report.entries {
+        assert_eq!((e.rule_count, e.ai_count), (1, 0));
+        assert_eq!(e.llm_status.as_deref(), Some("disabled"));
+    }
+    let accepted = intake_commands::run_accept_all(&pool, "b1".into()).await.unwrap();
+    assert_eq!(accepted.accepted, 3);
+    let notes = IntakeRepo::notes_for_batch(&pool, "b1").await.unwrap();
+    let p = MmRepository::get_profile(&pool, &notes[0].profile_id).await.unwrap().unwrap();
+    assert_eq!(p.profile.fields["smoking"].source, Provenance::RuleExtracted);
+}
+
+/// Bulk `AI only` failing leaves a retryable row; the per-profile command fills it in on retry.
+#[tokio::test]
+async fn bulk_ai_only_failure_is_retryable_per_entry() {
+    let pool = test_pool().await;
+    let m = Mock {
+        replies: Mutex::new(vec![Err(AiError::Unreachable("down".into())), Ok(SLIM.to_string()), Ok(SLIM.to_string()), Ok(SLIM.to_string())]),
+        ..Default::default()
+    };
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b1".into(),
+        Some(&session(&m, false, true)),
+        None,
+        None,
+        ExtractionMode::AiOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    let failed = &report.entries[0];
+    assert_eq!(failed.llm_status.as_deref(), Some("failed"));
+    assert_eq!((failed.rule_count, failed.ai_count), (0, 0));
+    assert!(failed.reason.is_some());
+    assert_eq!(m.calls(), 3);
+
+    let profile_id = failed.profile_id.clone().unwrap();
+    let retried = commands::run_extract(
+        &pool,
+        ExtractionMode::AiOnly,
+        &profile_id,
+        None,
+        Some(report.fields.clone()),
+        false,
+        Some(&session(&m, false, true)),
+        None,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(retried.llm_status, "ok");
+    assert_eq!(retried.ai_count, 1);
+}
+
+/// Bulk `AI only` behind a closed gate still creates profiles and notes; the rows are `unavailable`.
+#[tokio::test]
+async fn bulk_ai_only_with_a_closed_gate_still_creates_profiles() {
+    let pool = test_pool().await;
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b1".into(),
+        None,
+        Some("AI is turned off.".into()),
+        None,
+        ExtractionMode::AiOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!report.parsed);
+    assert_eq!(report.note.as_deref(), Some("AI is turned off."));
+    assert_eq!(report.created, 3);
+    for e in &report.entries {
+        assert_eq!(e.outcome, "created");
+        assert_eq!(e.llm_status.as_deref(), Some("unavailable"));
+        assert_eq!((e.rule_count, e.ai_count), (0, 0));
+    }
+    assert_eq!(IntakeRepo::notes_for_batch(&pool, "b1").await.unwrap().len(), 3);
+}
+
+/// The per-entry progress event fires during the rule pass in the rule modes and never in `AI only`.
+#[tokio::test]
+async fn bulk_progress_fires_with_rules_and_not_in_ai_only() {
+    let pool = test_pool().await;
+
+    let events = Mutex::new(Vec::new());
+    let sink = |e: &intake_commands::IntakeEntryReport| {
+        events.lock().unwrap().push(e.llm_status.clone());
+    };
+    let m = Mock::with(vec![SLIM, SLIM, SLIM]);
+    intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b1".into(),
+        Some(&session(&m, false, true)),
+        None,
+        None,
+        ExtractionMode::RulesAi,
+        Some(&sink),
+    )
+    .await
+    .unwrap();
+    let ev = events.lock().unwrap();
+    assert_eq!(ev.iter().filter(|s| s.as_deref() == Some("running")).count(), 3, "one running event per entry");
+    assert_eq!(ev.len(), 6, "each entry reports twice: rule pass then finish");
+    drop(ev);
+
+    let events2 = Mutex::new(Vec::new());
+    let sink2 = |e: &intake_commands::IntakeEntryReport| {
+        events2.lock().unwrap().push(e.llm_status.clone());
+    };
+    let m2 = Mock::with(vec![SLIM, SLIM, SLIM]);
+    intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(CORPUS.into()),
+        None,
+        "b2".into(),
+        Some(&session(&m2, false, true)),
+        None,
+        None,
+        ExtractionMode::AiOnly,
+        Some(&sink2),
+    )
+    .await
+    .unwrap();
+    let ev2 = events2.lock().unwrap();
+    assert!(ev2.iter().all(|s| s.as_deref() != Some("running")), "no rule pass to report: {ev2:?}");
+    assert_eq!(ev2.len(), 3);
 }

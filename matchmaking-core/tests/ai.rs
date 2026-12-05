@@ -347,3 +347,37 @@ fn prompts_ask_for_persian_free_text_without_changing_the_contract() {
     assert!(!english_pair.contains("Persian") && persian_pair.contains("Persian"));
     assert!(persian_pair.contains("A1: Person A smokes"));
 }
+
+// ------------------------------------------------------------------ analysis-only extraction
+
+/// A run with every field already resolved still asks the model for preferences and contradictions. Its
+/// constraint has to allow those keys: an empty-field grammar that only accepts `{"fields":{}}` would make the
+/// model's real answer ungrammatical and silently lose the analysis.
+#[test]
+fn an_analysis_only_run_still_allows_preferences_and_contradictions() {
+    let reg = default_registry();
+    let c = output_constraint(&reg, &[], true);
+    let g = &c.gbnf;
+    assert!(g.starts_with("root ::="), "root must lead: {g}");
+    for key in ["preferences", "contradictions", "missing", "questions"] {
+        assert!(g.contains(&format!("\\\"{key}\\\"")), "the grammar forbids {key}: {g}");
+        assert!(c.json_schema["properties"].get(key).is_some(), "the schema forbids {key}");
+    }
+    assert!(g.contains("extra-pair ::=") && g.contains("json-pair ::="), "{g}");
+    // every referenced rule is defined, so the grammar can be compiled
+    let defined: Vec<&str> = g.lines().filter_map(|line| line.split_once(" ::= ").map(|(name, _)| name)).collect();
+    for needed in ["root", "extra-pair", "any-array", "any-value", "json-pair", "evidence", "number-value", "ws"] {
+        assert!(defined.contains(&needed), "rule '{needed}' is missing: {g}");
+    }
+
+    // without analysis the empty-field constraint stays a plain empty map
+    let plain = output_constraint(&reg, &[], false);
+    assert!(!plain.gbnf.contains("extra-pair") && plain.json_schema["properties"].get("preferences").is_none());
+
+    // and the prompt tells the model there is nothing to fill, only analysis to do
+    let (_, user) = slim_extraction_prompt_for(&reg, "She wants a non-smoker.", &[], Locale::En, true);
+    assert!(user.contains("No fields are left to fill"), "{user}");
+    assert!(user.contains("preferences"), "{user}");
+    let (_, off) = slim_extraction_prompt_for(&reg, "She wants a non-smoker.", &[], Locale::En, false);
+    assert!(!off.contains("No fields are left to fill"), "{off}");
+}

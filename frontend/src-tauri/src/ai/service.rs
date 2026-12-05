@@ -43,6 +43,52 @@ pub struct Session<'a> {
     pub agent_config: Option<super::settings::AiConfig>,
 }
 
+/// Which tier reads the text. The privacy gate, redaction, validation and accept/reject behaviour are the same in
+/// every mode; only the tier that is asked changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractionMode {
+    /// The local rules first, then the model for what they left open.
+    RulesAi,
+    /// The model only: the rules never run, so a rule-fillable field is still asked about.
+    AiOnly,
+    /// The local rules only: no model session is read or contacted.
+    RulesOnly,
+}
+
+impl ExtractionMode {
+    /// Defaults to [`ExtractionMode::RulesAi`] for an absent value; an unknown value is an explicit error so a
+    /// typo can never silently change which tier reads someone's text.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).unwrap_or_default() {
+            "" => Ok(ExtractionMode::RulesAi),
+            "rules_ai" => Ok(ExtractionMode::RulesAi),
+            "ai_only" => Ok(ExtractionMode::AiOnly),
+            "rules_only" => Ok(ExtractionMode::RulesOnly),
+            other => Err(format!("Unknown extraction mode '{other}'. Use rules_ai, ai_only or rules_only.")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtractionMode::RulesAi => "rules_ai",
+            ExtractionMode::AiOnly => "ai_only",
+            ExtractionMode::RulesOnly => "rules_only",
+        }
+    }
+}
+
+/// The rule tier's suggestions, handed to the caller as soon as they are stored so the panel can show them while
+/// the model is still reading. Owning the rows keeps the sink free of borrow gymnastics; the caller serializes them.
+pub struct Progress {
+    pub run_id: i64,
+    pub mode: ExtractionMode,
+    pub suggestions: Vec<SuggestionRow>,
+}
+
+/// A synchronous progress sink: the service stays Tauri-free (commands pass an emitter, tests a collector).
+pub type ProgressSink<'a> = &'a (dyn Fn(Progress) + Sync);
+
 /// Ask the model, check the answer with `parse`, and on unreadable output ask once more. Every attempt is logged.
 async fn ask<T>(
     pool: &SqlitePool,
@@ -136,6 +182,7 @@ pub struct ExtractionView {
     pub run_id: i64,
     pub model: String,
     pub is_cloud: bool,
+    pub mode: ExtractionMode,
     pub created_at: String,
     pub suggestions: Vec<SuggestionRow>,
     pub contradictions: Vec<matchmaking_core::Contradiction>,
@@ -143,7 +190,7 @@ pub struct ExtractionView {
     pub questions: Vec<String>,
     /// What was discarded and why (a model's invented or invalid output is never silently hidden).
     pub dropped: Vec<String>,
-    /// "ok" | "skipped_nothing_left" | "unavailable" | "failed"
+    /// "ok" | "skipped_nothing_left" | "unavailable" | "failed" | "disabled"
     pub llm_status: String,
     pub llm_error: Option<String>,
     pub rule_count: usize,
@@ -218,8 +265,60 @@ async fn load_for_extraction(pool: &SqlitePool, profile_id: &str, extra: Option<
     Ok((reg, p.profile, extra))
 }
 
-/// The exact prompt that would be sent, for the matchmaker to read first. `None` when the rules leave the model
-/// nothing to read, so nothing would be sent.
+/// The fields a model-only run asks about: everything selected the model may see, whether or not the rules could
+/// fill it (the rules do not run in this mode), minus anything the profile already stores.
+fn ai_only_targets(registry: &FieldRegistry, profile: &Profile, targets: &[String], include_sensitive: bool) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|key| {
+            let Some(def) = registry.get(key) else { return false };
+            llm_eligible(registry, key) && (include_sensitive || !def.sensitive) && profile.get(key).is_none()
+        })
+        .cloned()
+        .collect()
+}
+
+/// The exact prompt that would be sent, for the matchmaker to read first. `None` when there is no field work and
+/// no analysis to do, so nothing would be sent. Rules-only is answered by the command without consulting the gate.
+pub async fn preview_extraction_in_mode(
+    pool: &SqlitePool,
+    profile_id: &str,
+    extra: Option<&str>,
+    mode: Mode,
+    locale: Locale,
+    targets: Option<Vec<String>>,
+    with_preferences: bool,
+    extraction_mode: ExtractionMode,
+) -> Result<Option<(String, String)>, String> {
+    if extraction_mode == ExtractionMode::RulesOnly {
+        return Ok(None);
+    }
+    let (reg, profile, extra) = load_for_extraction(pool, profile_id, extra, locale).await?;
+    let targets = resolve_targets(pool, &reg, targets).await?;
+    let fields = match extraction_mode {
+        ExtractionMode::RulesOnly => unreachable!("handled above"),
+        ExtractionMode::RulesAi => {
+            let raw = raw_text_for_rules(&profile, &reg, extra.as_deref());
+            if raw.trim().is_empty() {
+                return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
+            }
+            let rules = extract_with_rules(&reg, &raw, Some(&targets), &profile);
+            let hit: Vec<String> = rules.suggestions.iter().map(|sug| sug.field.clone()).collect();
+            llm_targets(&reg, &profile, &targets, &hit, &rules.ambiguous, mode.include_sensitive)
+        }
+        ExtractionMode::AiOnly => ai_only_targets(&reg, &profile, &targets, mode.include_sensitive),
+    };
+    let text = profile_text_for_ai(&profile, &reg, extra.as_deref(), mode.include_sensitive);
+    if text.trim().is_empty() {
+        return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
+    }
+    if fields.is_empty() && !with_preferences {
+        return Ok(None);
+    }
+    Ok(Some(slim_extraction_prompt_for(&reg, &text, &fields, locale, with_preferences)))
+}
+
+/// [`preview_extraction_in_mode`] for the default two-tier behaviour.
 pub async fn preview_extraction(
     pool: &SqlitePool,
     profile_id: &str,
@@ -229,24 +328,10 @@ pub async fn preview_extraction(
     targets: Option<Vec<String>>,
     with_preferences: bool,
 ) -> Result<Option<(String, String)>, String> {
-    let (reg, profile, extra) = load_for_extraction(pool, profile_id, extra, locale).await?;
-    let raw = raw_text_for_rules(&profile, &reg, extra.as_deref());
-    if raw.trim().is_empty() {
-        return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
-    }
-    let targets = resolve_targets(pool, &reg, targets).await?;
-    let rules = extract_with_rules(&reg, &raw, Some(&targets), &profile);
-    let hit: Vec<String> = rules.suggestions.iter().map(|sug| sug.field.clone()).collect();
-    let fields = llm_targets(&reg, &profile, &targets, &hit, &rules.ambiguous, mode.include_sensitive);
-    let text = profile_text_for_ai(&profile, &reg, extra.as_deref(), mode.include_sensitive);
-    if fields.is_empty() || text.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(slim_extraction_prompt_for(&reg, &text, &fields, locale, with_preferences)))
+    preview_extraction_in_mode(pool, profile_id, extra, mode, locale, targets, with_preferences, ExtractionMode::RulesAi).await
 }
 
-/// Two tiers: the local rules always run and their suggestions are stored first; the model, when there is a
-/// session, only reads the selected fields the rules left open. A model failure keeps the rule results.
+/// The default `Rules + AI` run, with no progress listener.
 pub async fn extract_profile(
     pool: &SqlitePool,
     session: Option<&Session<'_>>,
@@ -267,97 +352,265 @@ pub async fn extract_profile_as(
     with_preferences: bool,
     actor: matchmaking_core::autonomy::Actor,
 ) -> Result<ExtractionView, String> {
+    extract_profile_in_mode(pool, session, ExtractionMode::RulesAi, profile_id, extra, targets, with_preferences, actor, &|_| {}).await
+}
+
+/// One extraction run in the selected mode. Every mode stores its suggestions the same way and ends by reloading
+/// them for the profile; what changes is which tier is asked.
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_profile_in_mode(
+    pool: &SqlitePool,
+    session: Option<&Session<'_>>,
+    mode: ExtractionMode,
+    profile_id: &str,
+    extra: Option<&str>,
+    targets: Option<Vec<String>>,
+    with_preferences: bool,
+    actor: matchmaking_core::autonomy::Actor,
+    progress: ProgressSink<'_>,
+) -> Result<ExtractionView, String> {
     let locale = session.map_or(Locale::En, |s| s.locale);
     let (reg, profile, extra) = load_for_extraction(pool, profile_id, extra, locale).await?;
-    let raw = raw_text_for_rules(&profile, &reg, extra.as_deref());
-    if raw.trim().is_empty() {
-        return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
+
+    // A model-only run without a session has nothing to do, but it is not an error: the command fills in the gate
+    // reason, and no run or supersede is recorded, so a closed gate cannot wipe suggestions already waiting.
+    if mode == ExtractionMode::AiOnly && session.is_none() {
+        return Ok(ExtractionView {
+            run_id: 0,
+            model: "none".into(),
+            is_cloud: false,
+            mode,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            suggestions: vec![],
+            contradictions: vec![],
+            missing: vec![],
+            questions: vec![],
+            dropped: vec![],
+            llm_status: "unavailable".into(),
+            llm_error: None,
+            rule_count: 0,
+            ai_count: 0,
+            timings: Timings::default(),
+        });
     }
-    let targets = resolve_targets(pool, &reg, targets).await?;
 
-    let rules_started = std::time::Instant::now();
-    let rules = extract_with_rules(&reg, &raw, Some(&targets), &profile);
-    let rules_ms = rules_started.elapsed().as_millis() as u64;
-
-    let (provider, model, is_cloud) = session.map_or(("rules".to_string(), "rules".to_string(), false), |s| (s.provider.clone(), s.model.clone(), s.mode.is_cloud));
-    let run_id = repo::insert_run(pool, Some(profile_id), None, "extract", &provider, &model, is_cloud, &hash(&raw), None, &json!({"rules": rules.suggestions, "ambiguous": rules.ambiguous}))
-        .await
-        .map_err(err)?;
-    repo::supersede_pending(pool, profile_id).await.map_err(err)?;
-    for sug in &rules.suggestions {
-        let payload = serde_json::to_value(&sug.value).map_err(err)?;
-        repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, "rules", "rule").await.map_err(err)?;
-    }
-
-    let mut view = ExtractionView {
-        run_id,
-        model: model.clone(),
-        is_cloud,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        suggestions: vec![],
-        contradictions: vec![],
-        missing: vec![],
-        questions: vec![],
-        dropped: vec![],
-        llm_status: "unavailable".into(),
-        llm_error: None,
-        rule_count: rules.suggestions.len(),
-        ai_count: 0,
-        timings: Timings { rules_ms, llm_ms: 0 },
-    };
-
-    if let Some(s) = session {
-        let hit: Vec<String> = rules.suggestions.iter().map(|sug| sug.field.clone()).collect();
-        let fields = llm_targets(&reg, &profile, &targets, &hit, &rules.ambiguous, s.mode.include_sensitive);
-        let text = profile_text_for_ai(&profile, &reg, extra.as_deref(), s.mode.include_sensitive);
-        if fields.is_empty() || text.trim().is_empty() {
-            view.llm_status = "skipped_nothing_left".into();
-        } else {
-            let (system, user) = slim_extraction_prompt_for(&reg, &text, &fields, s.locale, with_preferences);
-            let constraint = output_constraint(&reg, &fields, with_preferences);
-            let task = TaskProfile::SlimExtraction { fields: fields.len().min(u16::MAX as usize) as u16, with_preferences };
-            let llm_started = std::time::Instant::now();
-            let outcome = ask_with(pool, s, "extract", (Some(profile_id), None), &system, &user, task, Some(&constraint), actor, |raw_reply| {
-                parse_slim_extraction(raw_reply, &reg, &text, &profile, s.mode.include_sensitive, &fields)
-            })
-            .await;
-            if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
-                crate::agent::ensure_open(pool, s).await?;
+    let mut ambiguous = std::collections::BTreeSet::new();
+    let mut view = match mode {
+        ExtractionMode::RulesOnly => {
+            let raw = raw_text_for_rules(&profile, &reg, extra.as_deref());
+            if raw.trim().is_empty() {
+                return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
             }
-            view.timings.llm_ms = llm_started.elapsed().as_millis() as u64;
-            match outcome {
-                Ok(ex) => {
-                    for sug in &ex.suggestions {
-                        let payload = serde_json::to_value(&sug.value).map_err(err)?;
-                        repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, &s.model, "ai").await.map_err(err)?;
-                    }
-                    view.ai_count = ex.suggestions.len();
-                    if with_preferences {
-                        for ps in &ex.preferences {
-                            let payload = serde_json::to_value(&ps.preference).map_err(err)?;
-                            repo::insert_suggestion(pool, profile_id, run_id, "preference", &ps.preference.condition.field, &payload, &ps.evidence, 0.5, false, &s.model, "ai").await.map_err(err)?;
-                        }
-                        view.contradictions = ex.contradictions;
-                        view.missing = ex.missing;
-                        view.questions = ex.questions;
-                    }
-                    view.dropped = ex.dropped;
-                    view.llm_status = "ok".into();
-                }
-                Err(e) => {
-                    if actor.is_agent() && e == crate::agent::budgets::MODEL_CALL_LIMIT { return Err(e); }
-                    view.llm_status = "failed".into();
-                    view.llm_error = Some(e);
-                }
+            let targets = resolve_targets(pool, &reg, targets).await?;
+            let rules_started = std::time::Instant::now();
+            let rules = extract_with_rules(&reg, &raw, Some(&targets), &profile);
+            let rules_ms = rules_started.elapsed().as_millis() as u64;
+            ambiguous = rules.ambiguous.clone();
+
+            let run_id = repo::insert_run(pool, Some(profile_id), None, "extract", "rules", "rules", false, &hash(&raw), None, &json!({"rules": rules.suggestions, "ambiguous": rules.ambiguous}))
+                .await
+                .map_err(err)?;
+            repo::supersede_pending(pool, profile_id).await.map_err(err)?;
+            for sug in &rules.suggestions {
+                let payload = serde_json::to_value(&sug.value).map_err(err)?;
+                repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, "rules", "rule").await.map_err(err)?;
+            }
+            progress(Progress { run_id, mode, suggestions: repo::suggestions_for_run(pool, run_id).await.map_err(err)? });
+
+            ExtractionView {
+                run_id,
+                model: "rules".into(),
+                is_cloud: false,
+                mode,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                suggestions: vec![],
+                contradictions: vec![],
+                missing: vec![],
+                questions: vec![],
+                dropped: vec![],
+                llm_status: "disabled".into(),
+                llm_error: None,
+                rule_count: rules.suggestions.len(),
+                ai_count: 0,
+                timings: Timings { rules_ms, llm_ms: 0 },
             }
         }
-    }
+        ExtractionMode::AiOnly => {
+            let s = session.expect("model-only without a session returned above");
+            let targets = resolve_targets(pool, &reg, targets).await?;
+            let fields = ai_only_targets(&reg, &profile, &targets, s.mode.include_sensitive);
+            let text = profile_text_for_ai(&profile, &reg, extra.as_deref(), s.mode.include_sensitive);
+            if text.trim().is_empty() {
+                return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
+            }
 
-    MmRepository::audit_as(pool, actor, "ai_extract", "profile", profile_id, Some(if session.is_none() { "rules" } else if is_cloud { "cloud" } else { "local" })).await;
+            let run_id = repo::insert_run(pool, Some(profile_id), None, "extract", &s.provider, &s.model, s.mode.is_cloud, &hash(&text), None, &json!({"rules": [], "ambiguous": []}))
+                .await
+                .map_err(err)?;
+            repo::supersede_pending(pool, profile_id).await.map_err(err)?;
+
+            let mut view = ExtractionView {
+                run_id,
+                model: s.model.clone(),
+                is_cloud: s.mode.is_cloud,
+                mode,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                suggestions: vec![],
+                contradictions: vec![],
+                missing: vec![],
+                questions: vec![],
+                dropped: vec![],
+                llm_status: "skipped_nothing_left".into(),
+                llm_error: None,
+                rule_count: 0,
+                ai_count: 0,
+                timings: Timings::default(),
+            };
+
+            if !(fields.is_empty() && !with_preferences) {
+                let (system, user) = slim_extraction_prompt_for(&reg, &text, &fields, s.locale, with_preferences);
+                let constraint = output_constraint(&reg, &fields, with_preferences);
+                let task = TaskProfile::SlimExtraction { fields: fields.len().min(u16::MAX as usize) as u16, with_preferences };
+                let llm_started = std::time::Instant::now();
+                let outcome = ask_with(pool, s, "extract", (Some(profile_id), None), &system, &user, task, Some(&constraint), actor, |raw_reply| {
+                    parse_slim_extraction(raw_reply, &reg, &text, &profile, s.mode.include_sensitive, &fields)
+                })
+                .await;
+                if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
+                    crate::agent::ensure_open(pool, s).await?;
+                }
+                view.timings.llm_ms = llm_started.elapsed().as_millis() as u64;
+                match outcome {
+                    Ok(ex) => {
+                        for sug in &ex.suggestions {
+                            let payload = serde_json::to_value(&sug.value).map_err(err)?;
+                            repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, &s.model, "ai").await.map_err(err)?;
+                        }
+                        view.ai_count = ex.suggestions.len();
+                        if with_preferences {
+                            for ps in &ex.preferences {
+                                let payload = serde_json::to_value(&ps.preference).map_err(err)?;
+                                repo::insert_suggestion(pool, profile_id, run_id, "preference", &ps.preference.condition.field, &payload, &ps.evidence, 0.5, false, &s.model, "ai").await.map_err(err)?;
+                            }
+                            view.contradictions = ex.contradictions;
+                            view.missing = ex.missing;
+                            view.questions = ex.questions;
+                        }
+                        view.dropped = ex.dropped;
+                        view.llm_status = "ok".into();
+                    }
+                    Err(e) => {
+                        if actor.is_agent() && e == crate::agent::budgets::MODEL_CALL_LIMIT { return Err(e); }
+                        view.llm_status = "failed".into();
+                        view.llm_error = Some(e);
+                    }
+                }
+            }
+            view
+        }
+        ExtractionMode::RulesAi => {
+            let raw = raw_text_for_rules(&profile, &reg, extra.as_deref());
+            if raw.trim().is_empty() {
+                return Err(locale.pick(NO_TEXT_EN, NO_TEXT_FA).to_string());
+            }
+            let targets = resolve_targets(pool, &reg, targets).await?;
+
+            let rules_started = std::time::Instant::now();
+            let rules = extract_with_rules(&reg, &raw, Some(&targets), &profile);
+            let rules_ms = rules_started.elapsed().as_millis() as u64;
+            ambiguous = rules.ambiguous.clone();
+
+            let (provider, model, is_cloud) = session.map_or(("rules".to_string(), "rules".to_string(), false), |s| (s.provider.clone(), s.model.clone(), s.mode.is_cloud));
+            let run_id = repo::insert_run(pool, Some(profile_id), None, "extract", &provider, &model, is_cloud, &hash(&raw), None, &json!({"rules": rules.suggestions, "ambiguous": rules.ambiguous}))
+                .await
+                .map_err(err)?;
+            repo::supersede_pending(pool, profile_id).await.map_err(err)?;
+            for sug in &rules.suggestions {
+                let payload = serde_json::to_value(&sug.value).map_err(err)?;
+                repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, "rules", "rule").await.map_err(err)?;
+            }
+            progress(Progress { run_id, mode, suggestions: repo::suggestions_for_run(pool, run_id).await.map_err(err)? });
+
+            let mut view = ExtractionView {
+                run_id,
+                model: model.clone(),
+                is_cloud,
+                mode,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                suggestions: vec![],
+                contradictions: vec![],
+                missing: vec![],
+                questions: vec![],
+                dropped: vec![],
+                llm_status: "unavailable".into(),
+                llm_error: None,
+                rule_count: rules.suggestions.len(),
+                ai_count: 0,
+                timings: Timings { rules_ms, llm_ms: 0 },
+            };
+
+            if let Some(s) = session {
+                let hit: Vec<String> = rules.suggestions.iter().map(|sug| sug.field.clone()).collect();
+                let fields = llm_targets(&reg, &profile, &targets, &hit, &rules.ambiguous, s.mode.include_sensitive);
+                let text = profile_text_for_ai(&profile, &reg, extra.as_deref(), s.mode.include_sensitive);
+                if text.trim().is_empty() || (fields.is_empty() && !with_preferences) {
+                    view.llm_status = "skipped_nothing_left".into();
+                } else {
+                    let (system, user) = slim_extraction_prompt_for(&reg, &text, &fields, s.locale, with_preferences);
+                    let constraint = output_constraint(&reg, &fields, with_preferences);
+                    let task = TaskProfile::SlimExtraction { fields: fields.len().min(u16::MAX as usize) as u16, with_preferences };
+                    let llm_started = std::time::Instant::now();
+                    let outcome = ask_with(pool, s, "extract", (Some(profile_id), None), &system, &user, task, Some(&constraint), actor, |raw_reply| {
+                        parse_slim_extraction(raw_reply, &reg, &text, &profile, s.mode.include_sensitive, &fields)
+                    })
+                    .await;
+                    if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
+                        crate::agent::ensure_open(pool, s).await?;
+                    }
+                    view.timings.llm_ms = llm_started.elapsed().as_millis() as u64;
+                    match outcome {
+                        Ok(ex) => {
+                            for sug in &ex.suggestions {
+                                let payload = serde_json::to_value(&sug.value).map_err(err)?;
+                                repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, &s.model, "ai").await.map_err(err)?;
+                            }
+                            view.ai_count = ex.suggestions.len();
+                            if with_preferences {
+                                for ps in &ex.preferences {
+                                    let payload = serde_json::to_value(&ps.preference).map_err(err)?;
+                                    repo::insert_suggestion(pool, profile_id, run_id, "preference", &ps.preference.condition.field, &payload, &ps.evidence, 0.5, false, &s.model, "ai").await.map_err(err)?;
+                                }
+                                view.contradictions = ex.contradictions;
+                                view.missing = ex.missing;
+                                view.questions = ex.questions;
+                            }
+                            view.dropped = ex.dropped;
+                            view.llm_status = "ok".into();
+                        }
+                        Err(e) => {
+                            if actor.is_agent() && e == crate::agent::budgets::MODEL_CALL_LIMIT { return Err(e); }
+                            view.llm_status = "failed".into();
+                            view.llm_error = Some(e);
+                        }
+                    }
+                }
+            }
+            view
+        }
+    };
+
+    let detail = match (mode, session) {
+        (ExtractionMode::RulesOnly, _) => "rules",
+        (ExtractionMode::AiOnly, None) => "unavailable",
+        (_, Some(s)) if s.mode.is_cloud => "cloud",
+        (_, Some(_)) => "local",
+        (_, None) => "rules",
+    };
+    MmRepository::audit_as(pool, actor, "ai_extract", "profile", profile_id, Some(detail)).await;
     if !matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
-        crate::mm::autonomy::settle_extraction(pool, profile_id, run_id, &rules.ambiguous).await?;
+        crate::mm::autonomy::settle_extraction(pool, profile_id, view.run_id, &ambiguous).await?;
     }
-    view.suggestions = repo::suggestions_for_run(pool, run_id).await.map_err(err)?;
+    view.suggestions = repo::suggestions_for_run(pool, view.run_id).await.map_err(err)?;
     Ok(view)
 }
 

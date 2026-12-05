@@ -691,18 +691,24 @@ pub fn slim_extraction_prompt_for(registry: &FieldRegistry, text: &str, fields: 
     for def in asked_fields(registry, fields, true) {
         schema.push_str(&format!("- {} ({}): {}\n", def.key, def.label, kind_spec(def)));
     }
+    let no_fields = schema.is_empty();
     let mut shape = String::from("{\"fields\":{KEY:{\"value\":VALUE,\"evidence\":\"exact words copied from the text\"}}");
     if with_preferences {
         shape.push_str(",\"preferences\":[{\"field\":KEY,\"op\":\"eq|ne|ge|le|between|in\",\"value\":VALUE,\"value2\":VALUE_OR_NULL,\"strength\":\"required|deal_breaker|preferred|flexible\",\"evidence\":\"exact words\"}],\"contradictions\":[{\"description\":\"...\",\"evidence\":[\"exact words\"]}],\"missing\":[KEY],\"questions\":[\"a short question\"]");
     }
     shape.push('}');
+    let no_fields_help = if no_fields && with_preferences {
+        "No fields are left to fill; do the preference/contradiction analysis only. "
+    } else {
+        ""
+    };
     let prefs_help = if with_preferences {
         "Also list what this person says they want in a partner (preferences), any contradictions, important fields the text does not answer (missing), and short questions to ask. "
     } else {
         ""
     };
     let user = format!(
-        "Read the text below about ONE person and fill in ONLY these fields.\n\nFields:\n{schema}\nReturn one JSON object of this shape:\n{shape}\nOnly include a field when the text states it; leave it out otherwise. Copy evidence exactly from the text. Use field keys exactly as listed. {prefs_help}{language}\n\n<data>\n{text}\n</data>",
+        "Read the text below about ONE person and fill in ONLY these fields.\n\n{no_fields_help}Fields:\n{schema}\nReturn one JSON object of this shape:\n{shape}\nOnly include a field when the text states it; leave it out otherwise. Copy evidence exactly from the text. Use field keys exactly as listed. {prefs_help}{language}\n\n<data>\n{text}\n</data>",
         language = answer_language(locale)
     );
     (SYSTEM_RULES.to_string(), user)
@@ -827,7 +833,20 @@ pub fn output_constraint(registry: &FieldRegistry, fields: &[String], with_prefe
     // GBNF
     let mut g = String::new();
     if defs.is_empty() {
-        g.push_str("root ::= \"{\" ws \"\\\"fields\\\"\" ws \":\" ws \"{\" ws \"}\" ws \"}\" ws\n");
+        let extra = if with_preferences {
+            " (ws \",\" ws extra-pair)*"
+        } else {
+            ""
+        };
+        g.push_str(&format!("root ::= \"{{\" ws \"\\\"fields\\\"\" ws \":\" ws \"{{\" ws \"}}\"{extra} ws \"}}\" ws\n"));
+        if with_preferences {
+            g.push_str("extra-pair ::= \"\\\"preferences\\\"\" ws \":\" ws any-array | \"\\\"contradictions\\\"\" ws \":\" ws any-array | \"\\\"missing\\\"\" ws \":\" ws any-array | \"\\\"questions\\\"\" ws \":\" ws any-array\n");
+            g.push_str("any-array ::= \"[\" ws (any-value (ws \",\" ws any-value)*)? ws \"]\"\n");
+            g.push_str("any-value ::= \"{\" ws (json-pair (ws \",\" ws json-pair)*)? ws \"}\" | any-array | evidence | number-value | \"true\" | \"false\" | \"null\"\n");
+            g.push_str("json-pair ::= evidence ws \":\" ws any-value\n");
+            g.push_str("evidence ::= \"\\\"\" ([^\"\\\\\\x7f\\x00-\\x1f] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])){0,200} \"\\\"\"\n");
+            g.push_str("number-value ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)?\n");
+        }
         g.push_str("ws ::= [ \\t\\n\\r]*\n");
         return ExtractionConstraint { gbnf: g, json_schema: schema };
     }

@@ -1,17 +1,20 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { ArrowLeft, FileUp, ImagePlus, ListOrdered, CheckCheck, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { AgentRunButton } from '@/components/matchmaking/AgentRunButton';
-import { AddPhotosResult, ExtractionPresetsView, IntakeAcceptReport, IntakeBatchReport } from '@/types/matchmaking';
+import { ExtractionModeSelect } from '@/components/matchmaking/ExtractionModeSelect';
+import { AddPhotosResult, AiExtraction, ExtractionMode, ExtractionPresetsView, IntakeAcceptReport, IntakeBatchReport, IntakeEntryReport } from '@/types/matchmaking';
 import { useI18n } from '@/i18n';
 import type { Translate } from '@/lib/conditions';
 import { describeRejections } from '@/lib/photo-rejections';
+import { DEFAULT_EXTRACTION_MODE, llmStatusKey, modeLabelKey } from '@/lib/extraction-mode';
 
 const readFile = async (file: File, t: Translate): Promise<{ text: string | null; entries: string[] | null }> => {
   const raw = await file.text();
@@ -37,6 +40,33 @@ const countEntries = (corpus: string, entries: string[] | null): number => {
   return blocks.filter((b) => b.trim() !== '').length;
 };
 
+/** Upsert one live entry into a report by its 1-based index, then recompute the run totals from the rows. */
+const upsertEntry = (report: IntakeBatchReport, entry: IntakeEntryReport): IntakeBatchReport => {
+  const entries = [...report.entries];
+  const at = entries.findIndex((e) => e.index === entry.index);
+  if (at >= 0) entries[at] = entry; else entries.push(entry);
+  entries.sort((a, b) => a.index - b.index);
+  return {
+    ...report,
+    entries,
+    created: entries.filter((e) => e.outcome !== 'dropped').length,
+    dropped: entries.filter((e) => e.outcome === 'dropped').length,
+    suggestions: entries.reduce((sum, e) => sum + e.suggestions, 0),
+  };
+};
+
+const emptyReport = (batchId: string): IntakeBatchReport => ({
+  batch_id: batchId,
+  target_profile_id: null,
+  parsed: true,
+  note: null,
+  fields: [],
+  entries: [],
+  created: 0,
+  dropped: 0,
+  suggestions: 0,
+});
+
 export default function IntakePage() {
   const router = useRouter();
   const { t, fmt, locale } = useI18n();
@@ -53,6 +83,11 @@ export default function IntakePage() {
   const [phase, setPhase] = useState<'idle' | 'reading' | 'accepting'>('idle');
   const [elapsed, setElapsed] = useState(0);
   const [addingPhotos, setAddingPhotos] = useState<string | null>(null);
+  const [mode, setMode] = useState<ExtractionMode>(DEFAULT_EXTRACTION_MODE);
+  const [runMode, setRunMode] = useState<ExtractionMode>(DEFAULT_EXTRACTION_MODE);
+  const [retrying, setRetrying] = useState<number | null>(null);
+  // The batch id the live `intake-entry-ready` events belong to, set before the run so early events match.
+  const batchIdRef = useRef<string | null>(null);
 
   /** Attach the photo(s) the matchmaker picks to one report row's profile. Only ready JPEG, PNG or WebP are kept. */
   const addPhotos = async (profileId: string) => {
@@ -123,6 +158,19 @@ export default function IntakePage() {
     return () => { cancelled = true; };
   }, [locale]);
 
+  // Per-entry progress while a run is in flight: rows appear as their rule pass finishes, then update when the
+  // entry is done. Only events for the current batch are applied.
+  useEffect(() => {
+    const un = listen<{ batch_id: string; entry: IntakeEntryReport }>('intake-entry-ready', (ev) => {
+      if (ev.payload.batch_id !== batchIdRef.current) return;
+      setReport((cur) => {
+        const base = cur && cur.batch_id === ev.payload.batch_id ? cur : emptyReport(ev.payload.batch_id);
+        return upsertEntry(base, ev.payload.entry);
+      });
+    });
+    return () => { void un.then((f) => f()); };
+  }, []);
+
   const loadFile = async (file: File) => {
     try {
       const r = await readFile(file, t);
@@ -146,14 +194,17 @@ export default function IntakePage() {
     setBusy(true);
     setPhase('reading');
     setAccepted(null);
+    setRunMode(mode);
     try {
       const id = `intake-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      batchIdRef.current = id;
       const r = await invoke<IntakeBatchReport>('ai_intake_batch', {
         target: target.trim() || null,
         targetText: entries ? null : corpus,
         entries: entries ?? null,
         batchId: id,
         presetId: presetId || null,
+        extractionMode: mode,
       });
       setBatchId(id);
       setReport(r);
@@ -165,6 +216,7 @@ export default function IntakePage() {
     } catch (e) {
       toast.error(`${e}`);
     } finally {
+      batchIdRef.current = null;
       setBusy(false);
       setPhase('idle');
     }
@@ -185,6 +237,42 @@ export default function IntakePage() {
       setPhase('idle');
     }
   };
+
+  /** Retry one AI-only entry through the single-profile command, reusing the run's resolved field list. */
+  const retryEntry = async (entry: IntakeEntryReport) => {
+    if (!entry.profile_id) return;
+    setRetrying(entry.index);
+    try {
+      const view = await invoke<AiExtraction>('ai_extract_profile', {
+        profileId: entry.profile_id,
+        extraText: null,
+        locale,
+        fields: report?.fields.length ? report.fields : null,
+        withPreferences: false,
+        extractionMode: runMode,
+      });
+      setReport((cur) => {
+        if (!cur) return cur;
+        const patched: IntakeEntryReport = {
+          ...entry,
+          suggestions: view.suggestions.length,
+          rule_count: view.rule_count,
+          ai_count: view.ai_count,
+          llm_status: view.llm_status,
+          outcome: view.rule_count > 0 || view.ai_count > 0 ? 'parsed' : 'created',
+          reason: view.llm_status === 'unavailable' ? (cur.note ?? view.llm_error) : view.llm_error,
+        };
+        return upsertEntry(cur, patched);
+      });
+    } catch (e) {
+      toast.error(`${e}`);
+    } finally {
+      setRetrying(null);
+    }
+  };
+
+  const selectedPreset = presets?.presets.find((p) => p.id === presetId) ?? null;
+  const rulesOnlyPresetAnalysis = mode === 'rules_only' && !!selectedPreset?.with_preferences;
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -244,9 +332,13 @@ export default function IntakePage() {
             </label>
           )}
 
+          <ExtractionModeSelect value={mode} onChange={setMode} disabled={busy} />
+          <p className="text-xs text-gray-500">{t('extraction.runningAs', { mode: t(modeLabelKey(mode)) })}</p>
+          {rulesOnlyPresetAnalysis && <p className="text-xs text-amber-700">{t('intake.rulesOnlyAnalysis')}</p>}
+
           <div className="flex flex-wrap gap-2">
             <Button onClick={run} disabled={busy}>{busy ? t('intake.working') : t('intake.create')}</Button>
-            {batchId && report?.parsed && <AgentRunButton batchId={batchId} disabled={busy} />}
+            {batchId && report?.parsed && mode !== 'rules_only' && <AgentRunButton batchId={batchId} disabled={busy} />}
             {report?.target_profile_id && (
               <Button variant="outline" onClick={() => router.push(`/profile?id=${encodeURIComponent(report.target_profile_id!)}`)}>
                 <ListOrdered className="w-4 h-4 me-1" /> {t('intake.showRanked')}
@@ -287,6 +379,7 @@ export default function IntakePage() {
               <div className="text-sm text-gray-500">
                 {t('intake.summary', { created: fmt.number(report.created), dropped: fmt.number(report.dropped), suggestions: fmt.number(report.suggestions) })}
               </div>
+              <div className="text-xs text-gray-500">{t('extraction.resultHeader', { mode: t(modeLabelKey(runMode)) })}</div>
               {!report.parsed && report.note && (
                 <div className="mt-1 text-sm text-amber-800 bg-amber-50 rounded p-2">{report.note}</div>
               )}
@@ -298,11 +391,23 @@ export default function IntakePage() {
                   <div className="flex-1 min-w-0">
                     <div className="font-medium truncate"><bdi>{e.label}</bdi></div>
                     {e.reason && <div className="text-xs text-amber-700">{e.reason}</div>}
+                    <div className="text-xs text-gray-500">
+                      {t('intake.sourceBreakdown', { rules: fmt.number(e.rule_count), ai: fmt.number(e.ai_count) })}
+                      {(() => {
+                        const key = llmStatusKey(e.llm_status);
+                        return key && e.llm_status !== 'ok' ? <span> · {t(key)}</span> : null;
+                      })()}
+                    </div>
                   </div>
                   <span className={`text-xs px-2 py-0.5 rounded shrink-0 ${e.outcome === 'dropped' ? 'bg-red-100 text-red-800' : e.outcome === 'parsed' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-700'}`}>
                     {e.outcome === 'parsed' ? t('intake.outcomeParsed') : e.outcome === 'dropped' ? t('intake.outcomeDropped') : e.outcome}
                   </span>
                   <span className="text-xs text-gray-500 w-16 text-end shrink-0">{t('intake.suggestionsShort', { count: fmt.number(e.suggestions) })}</span>
+                  {runMode === 'ai_only' && e.profile_id && (e.llm_status === 'failed' || e.llm_status === 'unavailable') && (
+                    <Button size="sm" variant="outline" disabled={busy || retrying !== null} onClick={() => void retryEntry(e)}>
+                      {retrying === e.index ? t('intake.working') : t('extraction.retry')}
+                    </Button>
+                  )}
                   {e.profile_id && (
                     <>
                       <button
