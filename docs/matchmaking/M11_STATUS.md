@@ -16,7 +16,7 @@ finish, and always return something; the model is optional and is only asked abo
   entry lands as `Provenance::RuleExtracted`, whose `rank()` is 0, the same as `AiInferred`: it can never
   overwrite an entry a person made.
 - **The gate is unchanged.** The rules run on the local text because nothing leaves the computer. The model
-  tier keeps the redaction, the `SYSTEM_RULES` block and the sensitive-field gate exactly as they were;
+  tier keeps the `SYSTEM_RULES` block and the sensitive-field gate exactly as they were;
   `check_gate`/`prepare_for` still guards every model call.
 
 ## Pieces

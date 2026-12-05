@@ -9,28 +9,26 @@ fn p(kv: &[(&str, Value)]) -> Profile {
 fn txt(s: &str) -> Value { Value::Text(s.into()) }
 fn n(x: f64) -> Value { Value::Num(x) }
 
-// ------------------------------------------------------------------ redaction
+// ------------------------------------------------------------------ what goes on the wire
 
 #[test]
-fn redaction_removes_direct_identifiers_but_keeps_ordinary_numbers() {
-    let names = vec!["Sara Karimi".to_string()];
-    let r = redact_text("Call Sara on +98 912 345 6789 or sara.k@example.com, @sara_k, https://t.me/sara_k and www.example.org. Karimi family. I was born in 1995, 165 cm, worked 2020-2024.", &names);
-    for gone in ["912", "example.com", "sara_k", "t.me", "www.example", "Sara", "Karimi"] {
-        assert!(!r.contains(gone), "{gone} survived: {r}");
+fn free_text_is_sent_verbatim() {
+    let reg = default_registry();
+    let text = "نام و نام خانوادگی: مهلا قوام نژاد اضفهانی اصل\nتلفن: ۰۹۱۲۳۴۵۶۷۸۹ / +98 912 345 6789\n\
+                ایمیل: mahta@example.com\nتلگرام: @mahta_k و https://t.me/mahta_k\n\
+                تاریخ تولد: ۱۲/۱۲/۶۸ و ۱۲ آذر ۱۳۶۸ و December 12, 1968\nقد: ۱۶۵\nشهر: تهران";
+    let sent = profile_text_for_ai(&Profile::new("x"), &reg, Some(text), true);
+    for kept in [
+        "مهلا", "۰۹۱۲۳۴۵۶۷۸۹", "+98 912 345 6789", "mahta@example.com", "@mahta_k", "https://t.me/mahta_k",
+        "۱۲/۱۲/۶۸", "۱۲ آذر ۱۳۶۸", "December 12, 1968", "۱۶۵", "تهران",
+    ] {
+        assert!(sent.contains(kept), "{kept} was removed: {sent}");
     }
-    for kept in ["1995", "165 cm", "2020-2024"] {
-        assert!(r.contains(kept), "{kept} was removed: {r}");
-    }
-    assert!(!redact_text("born 1995-03-12", &[]).contains("1995-03-12"), "an exact date of birth is scrubbed");
-    assert!(r.contains("[number]") && r.contains("[email]") && r.contains("[handle]") && r.contains("[link]") && r.contains("[name]"));
-    // short name tokens (under 3 letters) are left alone, and a word merely containing a name is not touched
-    assert_eq!(redact_text("Saraland is nice", &["Sara Li".to_string()]), "Saraland is nice");
-    // non-Latin names are scrubbed too
-    assert!(!redact_text("من سارا هستم", &["سارا کریمی".to_string()]).contains("سارا"));
+    assert!(!sent.contains("[number]") && !sent.contains("[email]") && !sent.contains("[name]"), "{sent}");
 }
 
 #[test]
-fn profile_text_excludes_identifiers_sensitive_fields_and_non_text() {
+fn profile_text_keeps_identifiers_but_respects_the_sensitive_and_never_shared_gates() {
     let reg = default_registry();
     let prof = p(&[
         ("full_name", txt("Sara Karimi")), ("about", txt("I am Sara. I love hiking, call me on 09123456789.")),
@@ -39,7 +37,9 @@ fn profile_text_excludes_identifiers_sensitive_fields_and_non_text() {
     ]);
     let local = profile_text_for_ai(&prof, &reg, Some("She said her email is sara@mail.com"), true);
     assert!(local.contains("hiking") && local.contains("Vegetarian") && local.contains("medication X"));
-    assert!(!local.contains("Sara") && !local.contains("0912") && !local.contains("sara@mail.com"), "{local}");
+    assert!(local.contains("09123456789") && local.contains("sara@mail.com"), "free text is not scrubbed: {local}");
+    assert!(!local.contains("Primary phone"), "the phone field itself is never sent: {local}");
+    assert!(!local.contains("Sara Karimi"), "the full_name field itself is never sent: {local}");
     // the default (cloud-safe) view leaves sensitive text out entirely
     let cloud = profile_text_for_ai(&prof, &reg, None, false);
     assert!(!cloud.contains("medication") && !cloud.contains("debt") && cloud.contains("hiking"));
@@ -47,20 +47,38 @@ fn profile_text_excludes_identifiers_sensitive_fields_and_non_text() {
 }
 
 #[test]
-fn profile_text_scrubs_a_name_read_from_intake_notes_before_it_is_stored() {
+fn profile_text_sends_a_name_and_contact_details_that_only_exist_in_notes() {
     let reg = default_registry();
-    // The profile has no full_name yet: the name exists only in the text the matchmaker pasted.
+    // The profile has no full_name yet: everything exists only in the text the matchmaker pasted. All of it is sent,
+    // so the model can read the name (gender, for example) as well as the rest.
     let prof = Profile::new("x");
-    let text = "نام و نام خانوادگی : مهلا قوام نژاد اضفهانی اصل\nسن:۳۷\nشهر: تهران";
+    let text = "نام و نام خانوادگی : مهلا قوام نژاد اضفهانی اصل\nسن:۳۷\nایمیل: mahta@example.com\nتاریخ تولد: ۱۲/۱۲/۶۸\nشهر: تهران";
     let sent = profile_text_for_ai(&prof, &reg, Some(text), true);
-    for token in ["مهلا", "قوام", "نژاد", "اضفهانی"] {
-        assert!(!sent.contains(token), "{token} reached the model: {sent}");
+    assert!(sent.contains("مهلا") && sent.contains("اضفهانی"), "the name is sent: {sent}");
+    for kept in ["۳۷", "mahta@example.com", "۱۲/۱۲/۶۸", "تهران"] {
+        assert!(sent.contains(kept), "{kept} was removed: {sent}");
     }
-    assert!(sent.contains("۳۷") && sent.contains("تهران"), "ordinary text survives: {sent}");
-    assert!(sent.contains("[name]"), "{sent}");
 }
 
 // ------------------------------------------------------------------ extraction
+
+#[test]
+fn gender_is_read_from_a_name_and_the_quote_grounds_it() {
+    let reg = default_registry();
+    let text = "نام و نام خانوادگی : مهلا قوام نژاد اضفهانی اصل\nسن:۳۷\nشهر: تهران";
+    let (_, prompt) = slim_extraction_prompt_for(&reg, text, &["gender".to_string()], Locale::En, false);
+    assert!(prompt.contains("read from a gendered given name"), "the prompt names the one allowed inference: {prompt}");
+    // what the live provider answered for this text
+    let reply = r#"{"fields":{"gender":{"value":"female","evidence":"مهلا قوام نژاد اضفهانی اصل"}}}"#;
+    let ex = parse_slim_extraction(reply, &reg, text, &Profile::new("x"), false, &["gender".to_string()]).unwrap();
+    assert_eq!(ex.suggestions.len(), 1, "{:?}", ex.dropped);
+    assert_eq!(ex.suggestions[0].field, "gender");
+    assert_eq!(ex.suggestions[0].value, txt("female"));
+    // the same inference with no quote to ground it is dropped, like any ungrounded claim
+    let unquoted = r#"{"fields":{"gender":{"value":"female","evidence":"not in the text"}}}"#;
+    let dropped = parse_slim_extraction(unquoted, &reg, text, &Profile::new("x"), false, &["gender".to_string()]).unwrap();
+    assert!(dropped.suggestions.is_empty());
+}
 
 fn reg_and_text() -> (FieldRegistry, String) {
     (default_registry(), "I have never smoked and I work as a nurse in Shiraz.\nI am looking for someone who does not smoke, and I would love to have children.".to_string())
@@ -248,16 +266,18 @@ fn pair() -> (Profile, Profile) {
 }
 
 #[test]
-fn facts_contain_no_identifiers_and_no_sensitive_data_by_default() {
+fn facts_carry_free_text_as_written_and_leave_the_never_shared_fields_out() {
     let reg = default_registry();
     let (a, b) = pair();
     let card = card_for(&a, &b);
     let facts = build_pair_facts(&a, &b, &[], &[], &card, &reg, false);
     let all = facts.iter().map(|f| f.text.clone()).collect::<Vec<_>>().join("\n");
-    for gone in ["Sara", "Karimi", "Ali", "Rezaei", "09123", "ali_r", "secret condition"] {
+    // never-shared fields and sensitive text stay out of the default view
+    for gone in ["Karimi", "Ali Rezaei", "ali_r", "secret condition"] {
         assert!(!all.contains(gone), "{gone} leaked: {all}");
     }
-    assert!(all.contains("hiking") && all.contains("Age: 29") && all.contains("Age: 33"));
+    // free text is not scrubbed
+    assert!(all.contains("Sara") && all.contains("hiking") && all.contains("09123456789") && all.contains("Age: 29") && all.contains("Age: 33"));
     // ids are unique, grouped by source, and the scorecard is included
     let ids: std::collections::BTreeSet<_> = facts.iter().map(|f| f.id.clone()).collect();
     assert_eq!(ids.len(), facts.len());
@@ -265,7 +285,7 @@ fn facts_contain_no_identifiers_and_no_sensitive_data_by_default() {
     // sensitive facts appear only when explicitly included
     let with = build_pair_facts(&a, &b, &[], &[], &card, &reg, true);
     assert!(with.iter().any(|f| f.text.contains("secret condition")));
-    assert!(!with.iter().any(|f| f.text.contains("09123") || f.text.contains("ali_r")));
+    assert!(!with.iter().any(|f| f.text.contains("ali_r")), "the telegram username field is never sent");
 }
 
 #[test]

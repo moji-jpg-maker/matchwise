@@ -163,7 +163,7 @@ pub struct LogRow {
     pub output_chars: i64,
     pub ok: bool,
     pub error: Option<String>,
-    /// The exact (redacted) text that was sent: kept for cloud calls only, for 30 days.
+    /// The exact text that was sent: kept for cloud calls only, for 30 days.
     pub prompt: Option<String>,
 }
 

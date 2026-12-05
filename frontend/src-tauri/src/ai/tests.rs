@@ -152,15 +152,15 @@ async fn sara(pool: &SqlitePool) {
 }
 
 #[tokio::test]
-async fn extraction_sends_no_identifiers_and_only_creates_suggestions() {
+async fn extraction_sends_the_text_as_written_and_only_creates_suggestions() {
     let pool = test_pool().await;
     sara(&pool).await;
     let m = Mock::with(vec![SLIM]);
     let view = service::extract_profile(&pool, Some(&session(&m, false, true)), "p1", Some("She mentioned Karimi family dinners."), None, false).await.unwrap();
 
     let sent = m.last_user();
-    for secret in ["Sara", "Karimi", "09123456789", "sara@mail.com"] {
-        assert!(!sent.contains(secret), "{secret} reached the model: {sent}");
+    for kept in ["Sara", "09123456789", "sara@mail.com"] {
+        assert!(sent.contains(kept), "{kept} was removed: {sent}");
     }
     assert!(sent.contains("I have never smoked") && sent.contains("<data>"));
     assert!(sent.contains("takes medication X"), "a local model may read sensitive text when allowed");
@@ -197,7 +197,7 @@ async fn cloud_mode_leaves_sensitive_text_out_and_keeps_the_exact_prompt_in_the_
     let log = repo::log_rows(&pool, 10).await.unwrap();
     assert!(log[0].is_cloud && !log[0].include_sensitive);
     let kept = log[0].prompt.clone().expect("cloud prompts are kept for the audit");
-    assert!(kept.contains("I have never smoked") && !kept.contains("Sara") && !kept.contains("09123456789"));
+    assert!(kept.contains("I have never smoked") && kept.contains("Sara") && kept.contains("09123456789"));
     // old prompt text is blanked, the record that a call happened stays
     sqlx::query("UPDATE mm_ai_log SET at = '2000-01-01T00:00:00+00:00'").execute(&pool).await.unwrap();
     repo::purge_old_prompts(&pool, 30).await.unwrap();
@@ -687,7 +687,7 @@ async fn a_scripted_model_gives_suggestions_for_each_entry_and_the_note_is_what_
         "one request at a time"
     );
 
-    // the model read the stored raw text (scrubbed), not a field of the empty profile
+    // the model read the stored raw text as written, not a field of the empty profile
     let sent = m.last_user();
     assert!(
         sent.contains("Intake notes:"),
@@ -929,7 +929,7 @@ async fn a_batch_can_be_reported_from_what_was_stored_without_running_anything_a
 }
 
 /// The raw entry is read by the existing per-profile path with no UI change: "Read profile" passes no extra text
-/// of its own, so the stored note is what the model is shown — and it still travels the redacted `extra` path.
+/// of its own, so the stored note is what the model is shown — and it still travels the `extra` path as written.
 #[tokio::test]
 async fn the_per_profile_extraction_reads_the_stored_intake_note() {
     let pool = test_pool().await;
@@ -969,7 +969,7 @@ async fn the_per_profile_extraction_reads_the_stored_intake_note() {
         "{sent}"
     );
 
-    // the same note, on the cloud path, is redacted by the existing rule — the intake text did not open a new one
+    // the same note, on the cloud path, is sent as written — the intake text did not open a new rule
     let (_, preview) = service::preview_extraction(
         &pool,
         &profile_id,
@@ -987,8 +987,8 @@ async fn the_per_profile_extraction_reads_the_stored_intake_note() {
     .expect("a prompt is prepared for the fields the rules left open");
     assert!(preview.contains("Intake notes:") && preview.contains("I work as a nurse"));
     assert!(
-        !preview.contains("+98 912 345 6789"),
-        "the cloud prompt scrubs the phone number in the entry: {preview}"
+        preview.contains("+98 912 345 6789"),
+        "free text reaches the model verbatim: {preview}"
     );
 }
 

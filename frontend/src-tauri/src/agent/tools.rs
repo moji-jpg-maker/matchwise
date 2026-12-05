@@ -99,10 +99,6 @@ async fn redacted_profile(
     let registry = MmRepository::registry(pool)
         .await
         .map_err(|error| error.to_string())?;
-    let names = match stored.profile.get("full_name") {
-        Some(Value::Text(name)) => vec![name.clone()],
-        _ => vec![],
-    };
     let mut fields = serde_json::Map::new();
     for (key, entry) in &stored.profile.fields {
         let Some(definition) = registry.get(key) else {
@@ -115,17 +111,11 @@ async fn redacted_profile(
             continue;
         }
         let value = match &entry.value {
-            Value::Text(text) => json!(matchmaking_core::ai::redact_text(
-                &text.chars().take(2000).collect::<String>(),
-                &names
-            )),
+            Value::Text(text) => json!(text.chars().take(2000).collect::<String>()),
             Value::List(items) => json!(items
                 .iter()
                 .take(50)
-                .map(|text| matchmaking_core::ai::redact_text(
-                    &text.chars().take(300).collect::<String>(),
-                    &names
-                ))
+                .map(|text| text.chars().take(300).collect::<String>())
                 .collect::<Vec<_>>()),
             other => serde_json::to_value(other).map_err(|error| error.to_string())?,
         };

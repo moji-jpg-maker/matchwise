@@ -19,8 +19,8 @@ audited action. Everything is per entry and failure-isolated: one bad entry cann
   *characters*, not bytes) and flagged `truncated`. A leading `#` heading is the label, otherwise `Entry N`.
 - **Service hooks.** `ai/service.rs` gains a private `profile_extra`: the caller's extra text if there is any,
   otherwise the stored note. `preview_extraction` and `extract_profile` use it, so the batch and the profile page's
-  "Read profile" button share one path. The note reaches the model only as `extra`, so the existing
-  `include_sensitive` rule redacts it for cloud and keeps it verbatim locally. `core ai.rs` and the prompts are
+  "Read profile" button share one path. The note reaches the model only as `extra`, sent as written, so the existing
+  `include_sensitive` rule decides whether it is in the prompt at all. `core ai.rs` and the prompts are
   unchanged.
 - **Commands** (`ai/intake_commands.rs`, registered in `lib.rs`, reusing `prepare()` which became `pub(crate)`):
   - `ai_intake_batch(target, target_text, entries, batch_id)`: reads the gate once, creates a profile and note for
@@ -81,13 +81,13 @@ takes `target` (the target person's own text, which becomes its own profile), `t
 ## Tests
 - **Core** (`matchmaking-core/src/intake.rs`, 14 tests): separator and fallback splitting, CRLF, blank entries, exact
   20 000-character boundary, JSON array and malformed JSON, labels, drop reasons, and a guard that raw intake text is
-  not a profile field and reaches a model only through the redacted `extra` path.
+  not a profile field and reaches a model only through the `extra` path, verbatim.
 - **Storage** (`mm/intake_tests.rs`, 7 tests): atomic insert, failed insert leaves no note, batch reads, delete removes
   the note.
 - **App** (`ai/tests.rs`, section "bulk intake", 8 tests): gate-closed batch makes zero model calls; scripted batch
   gives the expected suggestions; a person-owned value is refused by both single and batch accept; an unusable entry
   does not stop the others; audit content; the report from storage; the per-profile path reading the stored note, with
-  the cloud preview scrubbing a phone number.
+  the cloud preview carrying the entry as written.
 - **Golden** (`ai/tests.rs` `mod golden`, 4 tests) over synthetic fixtures in `src-tauri/tests/golden/intake/`:
   gate closed, gate open, a JSON corpus mixing good and blank entries, and a separate target.
 - Full `matchwise` lib suite: 358 passed. 17 tests that bind loopback sockets fail inside the sandbox and pass outside.
@@ -95,8 +95,10 @@ takes `target` (the target person's own text, which becomes its own profile), `t
 ## Things to know when extending
 - **Grounding drops suggestions whose evidence is not in the text read.** Test entries must contain the exact phrases
   the scripted answer cites, or suggestions vanish silently.
-- **A name is only scrubbed when the profile has a known `full_name`.** An empty intake profile has none, so cloud
-  redaction there is pattern-based (phone, e-mail, URL). Local mode keeps the text verbatim by design.
+- **Free text is not scrubbed.** The prompt carries names, phone numbers, e-mail addresses, handles, links and dates
+  exactly as they were written; only the `NEVER_SHARED` fields (`phone`, `telegram_username`, `full_name`,
+  `date_of_birth`) are left out as fields. The cloud consent says so in those words and is versioned, so changing what
+  is sent means bumping `CLOUD_CONSENT_VERSION`.
 - **CSV is deferred.** The boundary is the helper in `intake.rs`; adding it should not touch the commands.
 - **Not exercised:** the `/intake` page and the profile note are type-checked but not clicked through in a running
   build, and a real model has not been used; the scripted `Mock` stands in for it.

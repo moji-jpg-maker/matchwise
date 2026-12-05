@@ -1,4 +1,4 @@
-//! Orchestration: gate -> redacted prompt -> model -> validation -> stored suggestions or analysis.
+//! Orchestration: gate -> prompt -> model -> validation -> stored suggestions or analysis.
 //! Suggestions are applied only by a matchmaker or a policy-checked agent tool.
 
 use super::backend::LlmBackend;
@@ -43,7 +43,7 @@ pub struct Session<'a> {
     pub agent_config: Option<super::settings::AiConfig>,
 }
 
-/// Which tier reads the text. The privacy gate, redaction, validation and accept/reject behaviour are the same in
+/// Which tier reads the text. The privacy gate, validation and accept/reject behaviour are the same in
 /// every mode; only the tier that is asked changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,7 +162,7 @@ async fn ask_with<T>(
 
 /// The free text to read a profile with: what the caller typed now, or — when they typed nothing — the raw entry
 /// the profile was created from by a bulk intake run. Both travel the same way: as the `extra` argument, so the
-/// gate's `include_sensitive` rule decides locally-versus-cloud redaction in one place and the model-side code
+/// gate's `include_sensitive` rule decides whether the text is in the prompt at all and the model-side code
 /// never learns where the text came from.
 async fn profile_extra<'a>(pool: &SqlitePool, profile_id: &str, extra: Option<&'a str>) -> Result<Option<String>, String> {
     match extra {

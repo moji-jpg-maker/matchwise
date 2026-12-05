@@ -10,16 +10,16 @@ use crate::telegram::repo::{delete_meta, get_meta, set_meta};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-pub const CLOUD_CONSENT_VERSION: i64 = 1;
+pub const CLOUD_CONSENT_VERSION: i64 = 2;
 
 pub const CLOUD_CONSENT_TEXT: &str = "Using a cloud AI provider sends text about your candidates to that provider's servers, outside this computer and outside Matchwise's control.\n\n\
-Matchwise removes names, phone numbers, e-mail addresses, @handles, links and long numbers before sending, and never sends contact details, full names, dates of birth or (unless you tick the box below) sensitive fields such as health, finances or religion. \
-This cleaning is automatic and not perfect: free text can still identify someone.\n\n\
+Matchwise removes nothing from the text before sending: names, phone numbers, e-mail addresses, @handles, links, numbers and dates all go to the provider exactly as they were written. \
+Only the fields that are never shared (phone, Telegram username, full name, date of birth) and, unless you tick the box below, sensitive fields such as health, finances or religion are left out.\n\n\
 Only agree if you have a lawful basis and your candidates' consent to this kind of processing, and if you accept the provider's own terms. You can withdraw this consent at any time.";
 
 pub const CLOUD_CONSENT_TEXT_FA: &str = "استفاده از یک ارائه‌دهنده هوش مصنوعی ابری یعنی متن مربوط به داوطلبان شما به سرورهای آن ارائه‌دهنده ارسال می‌شود؛ بیرون از این رایانه و خارج از کنترل Matchwise.\n\n\
-Matchwise پیش از ارسال، نام‌ها، شماره‌های تلفن، نشانی‌های ایمیل، شناسه‌های @، پیوندها و عددهای طولانی را حذف می‌کند و هرگز اطلاعات تماس، نام کامل، تاریخ تولد یا (مگر اینکه کادر زیر را علامت بزنید) فیلدهای حساس مانند سلامت، وضعیت مالی یا دین را نمی‌فرستد. \
-این پاک‌سازی خودکار است و بی‌نقص نیست: متن آزاد هنوز می‌تواند هویت کسی را آشکار کند.\n\n\
+Matchwise پیش از ارسال هیچ چیز را از متن حذف نمی‌کند: نام‌ها، شماره‌های تلفن، نشانی‌های ایمیل، شناسه‌های @، پیوندها، عددها و تاریخ‌ها همان‌طور که نوشته شده‌اند به ارائه‌دهنده ارسال می‌شوند. \
+فقط فیلدهایی که هرگز به اشتراک گذاشته نمی‌شوند (تلفن، نام کاربری تلگرام، نام کامل، تاریخ تولد) و — مگر اینکه کادر زیر را علامت بزنید — فیلدهای حساس مانند سلامت، وضعیت مالی یا دین فرستاده نمی‌شوند.\n\n\
 فقط در صورتی موافقت کنید که مبنای قانونی و رضایت داوطلبان خود را برای این نوع پردازش دارید و شرایط خود ارائه‌دهنده را می‌پذیرید. هر زمان می‌توانید این رضایت را پس بگیرید.";
 
 pub fn consent_text_for(locale: Locale) -> &'static str {

@@ -102,14 +102,6 @@ async fn seed_inbound(
     if policy.mode_of(Step::InterpretReply) == StepMode::Off {
         return Ok(());
     }
-    let names = match MmRepository::get_profile(pool, target)
-        .await
-        .map_err(|error| error.to_string())?
-        .and_then(|stored| stored.profile.get("full_name").cloned())
-    {
-        Some(matchmaking_core::Value::Text(name)) => vec![name],
-        _ => vec![],
-    };
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, text FROM mm_agent_inbound WHERE org_id = ? AND profile_id = ? ORDER BY id LIMIT 20",
     )
@@ -125,7 +117,7 @@ async fn seed_inbound(
             "observation": {
                 "kind": "inbound_reply",
                 "untrusted": true,
-                "text": matchmaking_core::ai::redact_text(&text, &names),
+                "text": text,
             }
         }));
         sqlx::query("DELETE FROM mm_agent_inbound WHERE id = ? AND org_id = ?")

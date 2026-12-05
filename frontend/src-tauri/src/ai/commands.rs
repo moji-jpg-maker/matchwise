@@ -154,7 +154,7 @@ pub async fn ai_clear_key(state: State<'_, AppState>, locale: Option<String>) ->
     settings_view(state.db_manager.pool(), locale_of(locale)).await
 }
 
-/// Record (or withdraw) the organization's consent to send redacted text to a provider outside this computer.
+/// Record (or withdraw) the organization's consent to send text to a provider outside this computer.
 #[tauri::command]
 pub async fn ai_set_cloud_consent(state: State<'_, AppState>, accept: bool, include_sensitive: bool, locale: Option<String>) -> Result<AiSettingsView, String> {
     let locale = locale_of(locale);

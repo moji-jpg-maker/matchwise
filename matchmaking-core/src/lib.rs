@@ -56,7 +56,7 @@ pub use sharing::{
     anonymous_name, build_introduction_card, build_introduction_card_for, display_value, display_value_for, first_name, first_name_for, first_name_opt, IntroCard, DEFAULT_INTRODUCTION_FIELDS, NEVER_SHARED};
 pub use ai::{
     build_pair_facts, extract_json_object, extraction_prompt, extraction_prompt_for, pair_prompt, pair_prompt_for, parse_extraction, parse_pair_analysis, parse_slim_extraction,
-    output_constraint, profile_text_for_ai, redact_text, slim_extraction_prompt, slim_extraction_prompt_for, AiFact, Claim, Contradiction, Extraction, ExtractionConstraint,
+    output_constraint, profile_text_for_ai, slim_extraction_prompt, slim_extraction_prompt_for, AiFact, Claim, Contradiction, Extraction, ExtractionConstraint,
     FieldSuggestion, PairAnalysis, PreferenceSuggestion, SuggestionSource,
 };
 pub use extract_rules::{extract_with_rules, RuleExtraction};

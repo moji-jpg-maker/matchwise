@@ -3,7 +3,7 @@
 //! This is the only parser on the intake path: the app splits a paste or a loaded file into entries here, then
 //! creates one profile and stores one intake note per entry. Entries are kept as the matchmaker wrote them — the
 //! helper trims edges and normalizes line endings, nothing else. Raw text is never a profile field, so it can
-//! never be scored, exported as field data, or reach a model through any path but the redacted intake note.
+//! never be scored, exported as field data, or reach a model through any path but the intake note.
 
 use serde::Serialize;
 
@@ -382,7 +382,7 @@ mod tests {
         assert!(parse_json_corpus("[1, 2]").is_err());
     }
 
-    /// The raw corpus reaches a model only through the redacted `extra` path of `profile_text_for_ai`; it is never
+    /// The raw corpus reaches a model only through the `extra` path of `profile_text_for_ai`; it is never
     /// a profile field, so it cannot be exported, scored, or sent through the field text.
     #[test]
     fn raw_intake_text_is_not_a_profile_field() {
@@ -412,20 +412,20 @@ mod tests {
         assert!(!without.contains("mountain"));
         assert!(!without.contains("+98"));
 
-        // With the note, it appears scrubbed, under the intake heading only.
+        // With the note, it appears as written, under the intake heading only.
         let with_note = profile_text_for_ai(&profile, &reg, Some(&entry.text), false);
         assert!(with_note.contains("Intake notes:"));
         assert!(
             with_note.contains("mountain walks"),
-            "ordinary words survive the scrubber"
+            "the words reach the model"
         );
         assert!(
-            !with_note.contains("Karimi"),
-            "the person's name is scrubbed"
+            with_note.contains("Sara Karimi"),
+            "the name is sent, so the model can read it"
         );
         assert!(
-            !with_note.contains("+98 912 345 6789"),
-            "phone numbers are scrubbed"
+            with_note.contains("+98 912 345 6789"),
+            "free text is not scrubbed"
         );
     }
 }

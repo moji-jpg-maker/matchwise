@@ -24,7 +24,7 @@ pub struct FieldDef {
     pub label_fa: Option<String>,
     pub kind: FieldKind,
     /// Sensitive fields (religion, health, finances, children...) get stricter
-    /// visibility, redaction before cloud-LLM calls, and encryption handling.
+    /// visibility, are left out of a cloud prompt unless allowed, and get encryption handling.
     #[serde(default)]
     pub sensitive: bool,
     /// Counts toward profile completeness.
