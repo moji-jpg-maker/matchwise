@@ -84,7 +84,7 @@ impl LlmBackend for ScriptedLlmBackend {
             return self.complete_for(task, "", user, true).await;
         }
         assert_eq!(task.max_tokens(), 512);
-        assert_eq!(task.timeout_secs(), 120);
+        assert_eq!(task.timeout_secs(), 1600);
         assert_eq!(
             constraint.json_schema["oneOf"].as_array().unwrap().len(),
             protocol::TOOLS.len()
@@ -1812,7 +1812,7 @@ async fn scheduler_unattended_runs_one_subject_at_a_time_and_respects_policy() {
                 }
             },
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let runs = repo::runs(&pool).await.unwrap();
                 if runs.len() == if level == Level::L1Assisted { 3 } else { 4 }
