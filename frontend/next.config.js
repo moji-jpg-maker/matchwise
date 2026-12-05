@@ -7,6 +7,9 @@ const resolveFromTiptapPm = (pkg) =>
 const nextConfig = {
   reactStrictMode: false, // Disabled for BlockNote compatibility
   output: 'export',
+  // Inherited Meetily code still carries lint debt; `npm run lint` stays the explicit check, but a
+  // production build must not fail on it (the Tauri bundle runs `next build`).
+  eslint: { ignoreDuringBuilds: true },
   images: {
     unoptimized: true,
   },
