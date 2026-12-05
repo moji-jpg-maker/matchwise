@@ -52,6 +52,12 @@ impl Mock {
     fn last_user(&self) -> String {
         self.prompts.lock().unwrap().last().unwrap().1.clone()
     }
+    fn first_user(&self) -> String {
+        self.prompts.lock().unwrap().first().unwrap().1.clone()
+    }
+    fn user_at(&self, index: usize) -> String {
+        self.prompts.lock().unwrap()[index].1.clone()
+    }
 }
 
 #[async_trait]
@@ -67,8 +73,12 @@ impl LlmBackend for Mock {
     }
 }
 
+fn session_in<'a>(m: &'a Mock, provider: &'a str, is_cloud: bool, include_sensitive: bool, locale: matchmaking_core::Locale) -> Session<'a> {
+    Session { backend: m, provider: provider.into(), model: "mock-1".into(), mode: Mode { is_cloud, include_sensitive }, locale, agent_config: None }
+}
+
 fn session<'a>(m: &'a Mock, is_cloud: bool, include_sensitive: bool) -> Session<'a> {
-    Session { backend: m, provider: "mock".into(), model: "mock-1".into(), mode: Mode { is_cloud, include_sensitive }, locale: matchmaking_core::Locale::En, agent_config: None }
+    session_in(m, "mock", is_cloud, include_sensitive, matchmaking_core::Locale::En)
 }
 
 // ------------------------------------------------------------------ the gate
@@ -155,10 +165,11 @@ async fn sara(pool: &SqlitePool) {
 async fn extraction_sends_the_text_as_written_and_only_creates_suggestions() {
     let pool = test_pool().await;
     sara(&pool).await;
-    let m = Mock::with(vec![SLIM]);
+    let m = Mock::with(vec![SLIM, SLIM]);
     let view = service::extract_profile(&pool, Some(&session(&m, false, true)), "p1", Some("She mentioned Karimi family dinners."), None, false).await.unwrap();
 
-    let sent = m.last_user();
+    // The first request is the whole field list the rules left open; the coverage follow-up comes after it.
+    let sent = m.first_user();
     for kept in ["Sara", "09123456789", "sara@mail.com"] {
         assert!(sent.contains(kept), "{kept} was removed: {sent}");
     }
@@ -166,7 +177,7 @@ async fn extraction_sends_the_text_as_written_and_only_creates_suggestions() {
     assert!(sent.contains("takes medication X"), "a local model may read sensitive text when allowed");
 
     // the rules found smoking, so the model is only asked about occupation
-    assert!(!sent.contains("- smoking (Smoking)"), "a field the rules filled never reaches the prompt: {sent}");
+    assert!(!sent.contains("- smoking ("), "a field the rules filled never reaches the prompt: {sent}");
     // suggestions exist, but the profile has not changed
     let by_source = |source: &str| view.suggestions.iter().filter(|s| s.source == source).count();
     assert_eq!((by_source("rule"), by_source("ai")), (1, 1));
@@ -179,10 +190,11 @@ async fn extraction_sends_the_text_as_written_and_only_creates_suggestions() {
     assert!(MmRepository::get_preferences(&pool, "p1").await.unwrap().is_empty());
     assert!(view.missing.is_empty(), "the preferences step is off by default");
 
-    // a local call is logged by size only: no prompt text is kept
+    // a local call is logged by size only: no prompt text is kept. The scripted reply covers one field of many,
+    // so one coverage follow-up is made and logged too.
     let log = repo::log_rows(&pool, 10).await.unwrap();
-    assert_eq!(log.len(), 1);
-    assert!(!log[0].is_cloud && log[0].prompt.is_none() && log[0].ok && log[0].input_chars > 100);
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|row| !row.is_cloud && row.prompt.is_none() && row.ok && row.input_chars > 100));
 }
 
 #[tokio::test]
@@ -191,9 +203,9 @@ async fn cloud_mode_leaves_sensitive_text_out_and_keeps_the_exact_prompt_in_the_
     sara(&pool).await;
     let m = Mock::with(vec![SLIM]);
     service::extract_profile(&pool, Some(&session(&m, true, false)), "p1", None, None, false).await.unwrap();
-    let sent = m.last_user();
+    let sent = m.first_user();
     assert!(!sent.contains("medication"), "sensitive text stays out of a cloud prompt");
-    assert!(!sent.contains("- religion ") && !sent.contains("- health_notes"));
+    assert!(!sent.contains("- religion (") && !sent.contains("- health_notes ("));
     let log = repo::log_rows(&pool, 10).await.unwrap();
     assert!(log[0].is_cloud && !log[0].include_sensitive);
     let kept = log[0].prompt.clone().expect("cloud prompts are kept for the audit");
@@ -202,7 +214,7 @@ async fn cloud_mode_leaves_sensitive_text_out_and_keeps_the_exact_prompt_in_the_
     sqlx::query("UPDATE mm_ai_log SET at = '2000-01-01T00:00:00+00:00'").execute(&pool).await.unwrap();
     repo::purge_old_prompts(&pool, 30).await.unwrap();
     let log = repo::log_rows(&pool, 10).await.unwrap();
-    assert!(log[0].prompt.is_none() && log.len() == 1);
+    assert!(log.iter().all(|row| row.prompt.is_none()) && log.len() == 2, "the first request and the follow-up");
 }
 
 #[tokio::test]
@@ -211,10 +223,11 @@ async fn unreadable_answers_get_one_retry_then_an_honest_error() {
     sara(&pool).await;
     let m = Mock::with(vec!["Sorry, I cannot do that.", SLIM]);
     let view = service::extract_profile(&pool, Some(&session(&m, false, true)), "p1", None, None, false).await.unwrap();
-    assert_eq!(m.calls(), 2);
-    assert!(m.last_user().contains("could not be used"));
+    // The bad answer is retried once, then the thin answer gets one coverage follow-up.
+    assert_eq!(m.calls(), 3);
+    assert!(m.user_at(1).contains("could not be used"));
     assert_eq!((view.rule_count, view.ai_count, view.llm_status.as_str()), (1, 1, "ok"));
-    assert_eq!(repo::log_rows(&pool, 10).await.unwrap().len(), 2, "both attempts are logged");
+    assert_eq!(repo::log_rows(&pool, 10).await.unwrap().len(), 3, "both attempts and the follow-up are logged");
 
     // two unreadable answers keep the rule results and report the failure
     let m2 = Mock::with(vec!["nope", "still nope"]);
@@ -270,14 +283,14 @@ async fn preferences_are_read_only_when_asked_for() {
     sara(&pool).await;
     let m = Mock::with(vec![SLIM_WITH_PREFERENCES]);
     let view = service::extract_profile(&pool, Some(&session(&m, false, true)), "p1", None, None, true).await.unwrap();
-    assert!(m.last_user().contains("\"preferences\""));
+    assert!(m.first_user().contains("\"preferences\""));
     assert_eq!(view.suggestions.iter().filter(|s| s.kind == "preference").count(), 1);
     assert_eq!(view.missing, vec!["education".to_string()]);
 
     // off, the prompt has no preference section at all
     let m2 = Mock::with(vec![SLIM]);
     service::extract_profile(&pool, Some(&session(&m2, false, true)), "p1", None, None, false).await.unwrap();
-    assert!(!m2.last_user().contains("\"preferences\""));
+    assert!(!m2.first_user().contains("\"preferences\""));
 }
 
 #[tokio::test]
@@ -304,8 +317,8 @@ async fn the_preview_reports_when_nothing_would_be_sent() {
         .await
         .unwrap()
         .expect("the rules leave occupation open");
-    assert!(system.contains("untrusted") && user.contains("- occupation (Occupation)"));
-    assert!(!user.contains("- smoking (Smoking)"), "the preview is the slim prompt: {user}");
+    assert!(system.contains("untrusted") && user.contains("- occupation (Occupation / شغل)"));
+    assert!(!user.contains("- smoking ("), "the preview is the slim prompt: {user}");
 
     // asking for a field the rules already fill leaves the model nothing to do
     assert_eq!(service::preview_extraction(&pool, "p1", None, mode, matchmaking_core::Locale::En, Some(vec!["smoking".into()]), false).await.unwrap(), None);
@@ -427,18 +440,29 @@ async fn presets_keep_one_default_and_drop_fields_that_no_longer_exist() {
     assert_eq!(repo::extraction_presets(&pool, &known).await.unwrap().len(), 1);
 }
 
+/// No saved preset is consulted behind the matchmaker's back: `None` means every eligible field. The UI passes a
+/// preset's own field list when one is picked, and an explicit list always wins. Contact details stay out.
 #[tokio::test]
-async fn the_default_preset_decides_which_fields_are_read() {
+async fn no_preset_is_applied_silently_and_an_explicit_list_wins() {
     let pool = test_pool().await;
     let reg = MmRepository::registry(&pool).await.unwrap();
     let everything = service::resolve_targets(&pool, &reg, None).await.unwrap();
     assert!(everything.contains(&"age".to_string()) && everything.contains(&"smoking".to_string()));
     assert!(everything.contains(&"full_name".to_string()), "the local rules read names");
     assert!(!everything.contains(&"phone".to_string()), "contact details are never targets");
+    assert!(!everything.contains(&"telegram_username".to_string()));
 
     repo::save_extraction_preset(&pool, None, "Just smoking", &["smoking".into(), "full_name".into()], false, true).await.unwrap();
-    assert_eq!(service::resolve_targets(&pool, &reg, None).await.unwrap(), vec!["full_name".to_string(), "smoking".to_string()]);
-    assert_eq!(service::resolve_targets(&pool, &reg, Some(vec!["age".into()])).await.unwrap(), vec!["age".to_string()], "an explicit list beats the default");
+    assert_eq!(
+        service::resolve_targets(&pool, &reg, None).await.unwrap(),
+        everything,
+        "a stored default is not applied without being asked for"
+    );
+    assert_eq!(service::resolve_targets(&pool, &reg, Some(vec!["age".into()])).await.unwrap(), vec!["age".to_string()], "an explicit list is what gets read");
+    assert!(
+        service::resolve_targets(&pool, &reg, Some(vec!["phone".into()])).await.unwrap().is_empty(),
+        "an explicit list is still filtered to eligible fields"
+    );
 }
 
 #[tokio::test]
@@ -668,7 +692,7 @@ async fn a_scripted_model_gives_suggestions_for_each_entry_and_the_note_is_what_
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
     )
     .await
     .unwrap();
@@ -734,7 +758,7 @@ async fn a_person_owned_value_is_refused_by_both_a_single_accept_and_the_batch_a
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
     )
     .await
     .unwrap();
@@ -816,7 +840,7 @@ async fn an_unusable_entry_is_reported_against_itself_and_the_others_go_through(
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
     )
     .await
     .unwrap();
@@ -846,7 +870,7 @@ async fn an_unusable_entry_is_reported_against_itself_and_the_others_go_through(
 async fn the_audit_trail_names_actions_and_fields_but_never_the_note_or_its_lookup() {
     let pool = test_pool().await;
     let m = Mock::with(vec![SLIM]);
-    let report = intake_commands::run_batch_with(&pool, None, Some("Sara Karimi: I have never smoked and I work as a nurse. I want a partner who does not smoke. Phone +98 912 345 6789.".into()), None, "b1".into(), Some(&session(&m, false, true)), None, None).await.unwrap();
+    let report = intake_commands::run_batch_with(&pool, None, Some("Sara Karimi: I have never smoked and I work as a nurse. I want a partner who does not smoke. Phone +98 912 345 6789.".into()), None, "b1".into(), Some(&session(&m, false, true)), None, Some(vec!["smoking".to_string(), "occupation".to_string()])).await.unwrap();
     intake_commands::run_accept_all(&pool, "b1".into())
         .await
         .unwrap();
@@ -943,7 +967,7 @@ async fn the_per_profile_extraction_reads_the_stored_intake_note() {
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
     )
     .await
     .unwrap();
@@ -952,7 +976,14 @@ async fn the_per_profile_extraction_reads_the_stored_intake_note() {
         .clone();
 
     // the "Read profile" call passes no extra text and still finds the entry to read
-    let view = service::extract_profile(&pool, Some(&session(&m, false, true)), &profile_id, None, None, false)
+    let view = service::extract_profile(
+        &pool,
+        Some(&session(&m, false, true)),
+        &profile_id,
+        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
+        false,
+    )
         .await
         .unwrap();
     assert_eq!(
@@ -1047,7 +1078,7 @@ mod golden {
             "g-open".into(),
             Some(&session(&m, false, true)),
             None,
-            None,
+            Some(vec!["smoking".to_string(), "occupation".to_string()]),
         )
         .await
         .unwrap();
@@ -1071,7 +1102,7 @@ mod golden {
             "g-json".into(),
             Some(&session(&m, false, true)),
             None,
-            None,
+            Some(vec!["smoking".to_string(), "occupation".to_string()]),
         )
         .await
         .unwrap();
@@ -1111,7 +1142,7 @@ mod golden {
             "g-target".into(),
             Some(&session(&m, false, true)),
             None,
-            None,
+            Some(vec!["smoking".to_string(), "occupation".to_string()]),
         )
         .await
         .unwrap();
@@ -1525,9 +1556,9 @@ async fn rules_ai_asks_the_model_only_for_what_the_rules_left_open() {
     .await
     .unwrap();
 
-    let sent = m.last_user();
-    assert!(sent.contains("- occupation (Occupation)"), "{sent}");
-    assert!(!sent.contains("- smoking (Smoking)"), "a rule-filled field is not asked again: {sent}");
+    let sent = m.first_user();
+    assert!(sent.contains("- occupation (Occupation / شغل)"), "{sent}");
+    assert!(!sent.contains("- smoking ("), "a rule-filled field is not asked again: {sent}");
     let sources: Vec<&str> = view.suggestions.iter().map(|s| s.source.as_str()).collect();
     assert!(sources.contains(&"rule") && sources.contains(&"ai"), "both tiers contributed: {sources:?}");
     assert_eq!((view.mode, view.rule_count, view.ai_count, view.llm_status.as_str()), (ExtractionMode::RulesAi, 1, 1, "ok"));
@@ -1632,10 +1663,10 @@ async fn ai_only_never_runs_the_rules_and_asks_rule_fillable_fields() {
     assert_eq!((view.rule_count, view.ai_count), (0, 1));
     assert_eq!(view.timings.rules_ms, 0);
     assert!(view.suggestions.iter().all(|s| s.source != "rule"), "no rule rows in AI only");
-    assert_eq!(m.calls(), 1);
-    let sent = m.last_user();
-    assert!(sent.contains("- smoking (Smoking)"), "the rule-fillable field is still asked: {sent}");
-    assert!(sent.contains("- occupation (Occupation)"), "{sent}");
+    assert_eq!(m.calls(), 2, "the full reply covered too few fields, so one follow-up was made");
+    let sent = m.first_user();
+    assert!(sent.contains("- smoking (Smoking / مصرف دخانیات)"), "the rule-fillable field is still asked: {sent}");
+    assert!(sent.contains("- occupation (Occupation / شغل)"), "{sent}");
     assert_eq!(view.llm_status, "ok");
 }
 
@@ -1680,7 +1711,7 @@ async fn ai_only_failure_is_retryable() {
     .unwrap();
     assert_eq!(second.llm_status, "ok");
     assert_eq!(second.ai_count, 1);
-    assert_eq!(m.calls(), 2);
+    assert_eq!(m.calls(), 3, "the failed first call, then the retry and its coverage follow-up");
 }
 
 /// `AI only` with no text is refused before any run is recorded or any call made.
@@ -1857,7 +1888,7 @@ async fn bulk_rules_ai_runs_both_tiers_per_entry() {
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
         ExtractionMode::RulesAi,
         None,
     )
@@ -1885,7 +1916,7 @@ async fn bulk_ai_only_has_no_rule_rows() {
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
         ExtractionMode::AiOnly,
         None,
     )
@@ -1945,7 +1976,7 @@ async fn bulk_ai_only_failure_is_retryable_per_entry() {
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
         ExtractionMode::AiOnly,
         None,
     )
@@ -2022,7 +2053,7 @@ async fn bulk_progress_fires_with_rules_and_not_in_ai_only() {
         "b1".into(),
         Some(&session(&m, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
         ExtractionMode::RulesAi,
         Some(&sink),
     )
@@ -2046,7 +2077,7 @@ async fn bulk_progress_fires_with_rules_and_not_in_ai_only() {
         "b2".into(),
         Some(&session(&m2, false, true)),
         None,
-        None,
+        Some(vec!["smoking".to_string(), "occupation".to_string()]),
         ExtractionMode::AiOnly,
         Some(&sink2),
     )
@@ -2055,4 +2086,291 @@ async fn bulk_progress_fires_with_rules_and_not_in_ai_only() {
     let ev2 = events2.lock().unwrap();
     assert!(ev2.iter().all(|s| s.as_deref() != Some("running")), "no rule pass to report: {ev2:?}");
     assert_eq!(ev2.len(), 3);
+}
+
+// ------------------------------------------------------------------ bulk field coverage and reporting
+
+async fn one_entry_ai_only<'a>(
+    pool: &SqlitePool,
+    m: &'a Mock,
+    text: &str,
+    targets: Vec<String>,
+    locale: matchmaking_core::Locale,
+    with_preferences: bool,
+) -> intake_commands::IntakeBatchReport {
+    intake_commands::run_batch_with_options(
+        pool,
+        None,
+        Some(text.into()),
+        None,
+        "b1".into(),
+        Some(&session_in(m, "mock", false, true, locale)),
+        None,
+        Some(targets),
+        with_preferences,
+        ExtractionMode::AiOnly,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+/// A full Persian reply is kept field by field: nothing is silently reduced to a few fields.
+#[tokio::test]
+async fn ai_only_stores_every_persian_field_a_full_reply_covers() {
+    let pool = test_pool().await;
+    let text = "نام: مهلا\nسن: ۳۷\nمن هرگز سیگار نکشیده‌ام و به عنوان پرستار کار می‌کنم.";
+    let reply = r#"{"fields":{
+      "age":{"value":37,"evidence":"سن: ۳۷"},
+      "smoking":{"value":"never","evidence":"هرگز سیگار نکشیده‌ام"},
+      "occupation":{"value":"Nurse","evidence":"به عنوان پرستار کار می‌کنم"}}}"#;
+    let m = Mock::with(vec![reply]);
+    let targets = vec!["age".to_string(), "smoking".to_string(), "occupation".to_string()];
+    let report = one_entry_ai_only(&pool, &m, text, targets.clone(), matchmaking_core::Locale::En, false).await;
+    let entry = &report.entries[0];
+    assert_eq!((entry.rule_count, entry.ai_count), (0, 3), "{:?}", entry.dropped);
+    assert_eq!(entry.asked_fields, report.fields, "the prompt uses the registry's field order");
+    for key in &targets {
+        assert!(entry.asked_fields.contains(key), "{key} was not asked");
+    }
+    assert!(entry.dropped.is_empty(), "{:?}", entry.dropped);
+    assert_eq!(report.suggestions, 3);
+    assert_eq!(m.calls(), 1);
+}
+
+/// Digits, joiners, Arabic letters and punctuation spacing a model normalises do not cost it a field it found.
+#[tokio::test]
+async fn ai_only_keeps_fields_whose_evidence_was_normalised() {
+    let pool = test_pool().await;
+    let text = "علي می‌خواهد در تهران زندگی کند.\nسن: ۳۷\nشهر: تهران، ایران";
+    let reply = r#"{"fields":{
+      "age":{"value":37,"evidence":"سن: 37"},
+      "city":{"value":"تهران","evidence":"تهران ، ایران"},
+      "about":{"value":"می‌خواهد در تهران زندگی کند","evidence":"علی میخواهد در تهران زندگی کند"}}}"#;
+    let m = Mock::with(vec![reply]);
+    let targets = vec!["age".to_string(), "city".to_string(), "about".to_string()];
+    let report = one_entry_ai_only(&pool, &m, text, targets, matchmaking_core::Locale::En, false).await;
+    let entry = &report.entries[0];
+    assert_eq!((entry.rule_count, entry.ai_count), (0, 3), "{:?}", entry.dropped);
+    assert!(entry.dropped.is_empty(), "{:?}", entry.dropped);
+}
+
+/// An invented quote is refused and named in the report instead of disappearing.
+#[tokio::test]
+async fn invented_evidence_is_reported_against_its_entry() {
+    let pool = test_pool().await;
+    let text = "Sara is 29 and lives in Shiraz. She has never smoked.";
+    let reply = r#"{"fields":{
+      "age":{"value":29,"evidence":"Sara is 29"},
+      "city":{"value":"Paris","evidence":"She lives in Paris"},
+      "smoking":{"value":"never","evidence":"never smoked"}}}"#;
+    let m = Mock::with(vec![reply]);
+    let targets = vec!["age".to_string(), "city".to_string(), "smoking".to_string()];
+    let report = one_entry_ai_only(&pool, &m, text, targets, matchmaking_core::Locale::En, false).await;
+    let entry = &report.entries[0];
+    assert_eq!(entry.ai_count, 2);
+    assert_eq!(entry.dropped.len(), 1, "{:?}", entry.dropped);
+    assert!(entry.dropped[0].contains("Current city"), "{:?}", entry.dropped);
+    assert!(entry.dropped[0].contains("evidence does not appear"), "{:?}", entry.dropped);
+}
+
+#[tokio::test]
+async fn a_saved_preset_carries_its_fields_and_preferences_flag_into_a_bulk_run() {
+    let pool = test_pool().await;
+    let preset = repo::save_extraction_preset(
+        &pool,
+        None,
+        "Basics",
+        &["age".into(), "smoking".into()],
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let (targets, preferences) = intake_commands::resolve_batch_targets(&pool, Some(&preset), None).await.unwrap();
+    assert_eq!(targets, Some(vec!["age".to_string(), "smoking".to_string()]));
+    assert!(preferences);
+
+    // An empty or unknown id is no preset at all: the caller reads every eligible field and no preference block.
+    assert_eq!(
+        intake_commands::resolve_batch_targets(&pool, Some(""), None).await.unwrap(),
+        (None, false)
+    );
+    assert_eq!(
+        intake_commands::resolve_batch_targets(&pool, Some("no-such-preset"), None).await.unwrap(),
+        (None, false)
+    );
+
+    // An explicit list wins over the preset's fields, while the preset's preference flag is still available.
+    let (explicit, explicit_preferences) = intake_commands::resolve_batch_targets(
+        &pool,
+        Some(&preset),
+        Some(vec!["city".into()]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(explicit, Some(vec!["city".to_string()]));
+    assert!(explicit_preferences);
+
+    let m = Mock::with(vec![r#"{"fields":{"age":{"value":37,"evidence":"سن: ۳۷"}}}"#]);
+    let report = intake_commands::run_batch_with_options(
+        &pool,
+        None,
+        Some("سن: ۳۷".into()),
+        None,
+        "b1".into(),
+        Some(&session(&m, false, true)),
+        None,
+        targets,
+        true,
+        ExtractionMode::AiOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(report.with_preferences, "the report says the preference block was requested");
+    assert!(
+        m.first_user().contains("preferences"),
+        "the prompt asks for partner preferences: {}",
+        m.first_user()
+    );
+}
+
+/// No preset means every eligible field, never a silently applied saved default and never contact details.
+#[tokio::test]
+async fn an_empty_preset_reads_every_eligible_field() {
+    let pool = test_pool().await;
+    let (targets, preferences) = intake_commands::resolve_batch_targets(&pool, Some(""), None).await.unwrap();
+    assert!(targets.is_none() && !preferences);
+
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some("Sara is 29, lives in Shiraz and has never smoked.".into()),
+        None,
+        "b1".into(),
+        None,
+        Some("AI is turned off.".into()),
+        None,
+        ExtractionMode::RulesOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    for key in ["age", "city", "smoking"] {
+        assert!(report.fields.iter().any(|field| field == key), "{key} is missing from {:?}", report.fields);
+    }
+    for key in ["phone", "telegram_username"] {
+        assert!(!report.fields.iter().any(|field| field == key), "contact details are never targets");
+    }
+}
+
+#[tokio::test]
+async fn the_persian_locale_puts_persian_labels_in_the_prompt() {
+    let pool = test_pool().await;
+    let m = Mock::with(vec![SLIM]);
+    let report = one_entry_ai_only(
+        &pool,
+        &m,
+        "Sara: I work as a nurse.",
+        vec!["occupation".to_string()],
+        matchmaking_core::Locale::Fa,
+        false,
+    )
+    .await;
+    assert_eq!(report.entries[0].ai_count, 1);
+    let sent = m.first_user();
+    assert!(sent.contains("- occupation (Occupation / شغل)"), "{sent}");
+}
+
+/// The built-in model gets chunks it can finish; the merged result has each field once.
+#[tokio::test]
+async fn the_builtin_model_chunks_a_long_field_list_and_merges_without_duplicates() {
+    let pool = test_pool().await;
+    let text = "سن: ۳۷\nقد: ۱۷۰\nمحل تولد: شیراز\nشهر: تهران\nاستان: تهران\nاصالت خانوادگی: شیراز\nتحصیلات: کارشناسی ارشد\nشغل: پرستار\nوضعیت اشتغال: employed";
+    let reply = r#"{"fields":{
+      "age":{"value":37,"evidence":"سن: ۳۷"},
+      "height_cm":{"value":170,"evidence":"قد: ۱۷۰"},
+      "birthplace":{"value":"شیراز","evidence":"محل تولد: شیراز"},
+      "city":{"value":"تهران","evidence":"شهر: تهران"},
+      "province":{"value":"تهران","evidence":"استان: تهران"},
+      "family_origin":{"value":"شیراز","evidence":"اصالت خانوادگی: شیراز"},
+      "education":{"value":"Master","evidence":"تحصیلات: کارشناسی ارشد"},
+      "occupation":{"value":"پرستار","evidence":"شغل: پرستار"},
+      "employment_status":{"value":"employed","evidence":"وضعیت اشتغال: employed"}}}"#;
+    let targets: Vec<String> = [
+        "age",
+        "height_cm",
+        "birthplace",
+        "city",
+        "province",
+        "family_origin",
+        "education",
+        "occupation",
+        "employment_status",
+    ]
+    .iter()
+    .map(|key| key.to_string())
+    .collect();
+    let m = Mock::with(vec![reply, reply]);
+    let report = intake_commands::run_batch_with_mode(
+        &pool,
+        None,
+        Some(text.into()),
+        None,
+        "b1".into(),
+        Some(&session_in(&m, "builtin", false, true, matchmaking_core::Locale::En)),
+        None,
+        Some(targets.clone()),
+        ExtractionMode::AiOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.calls(), 2, "nine fields are read as 8 + 1");
+    let entry = &report.entries[0];
+    assert_eq!(entry.asked_fields, targets);
+    assert_eq!(entry.ai_count, 9, "{:?}", entry.dropped);
+    assert_eq!(report.suggestions, 9);
+    let unique: i64 = sqlx::query_scalar("SELECT count(DISTINCT field) FROM mm_ai_suggestions WHERE profile_id = ?")
+        .bind(entry.profile_id.clone().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(unique, 9, "a field covered by both chunks is stored once");
+}
+
+/// A thin first answer gets exactly one follow-up for the missing fields; the merge keeps the first fields.
+#[tokio::test]
+async fn a_thin_cloud_answer_gets_one_follow_up_and_no_more() {
+    let pool = test_pool().await;
+    let text = "Sara is 29 and lives in Shiraz. She works as a nurse and has never smoked.";
+    let first = r#"{"fields":{"age":{"value":29,"evidence":"Sara is 29"}}}"#;
+    let second = r#"{"fields":{
+      "city":{"value":"Shiraz","evidence":"lives in Shiraz"},
+      "occupation":{"value":"Nurse","evidence":"works as a nurse"},
+      "smoking":{"value":"never","evidence":"never smoked"}}}"#;
+    let m = Mock::with(vec![first, second]);
+    let targets = vec![
+        "age".to_string(),
+        "city".to_string(),
+        "occupation".to_string(),
+        "smoking".to_string(),
+    ];
+    let report = one_entry_ai_only(
+        &pool,
+        &m,
+        text,
+        targets,
+        matchmaking_core::Locale::En,
+        false,
+    )
+    .await;
+    assert_eq!(m.calls(), 2, "exactly one follow-up, never a loop");
+    assert_eq!(report.entries[0].ai_count, 4);
+    let follow_up = m.user_at(1);
+    assert!(follow_up.contains("- city ("), "{follow_up}");
+    assert!(follow_up.contains("- occupation ("), "{follow_up}");
+    assert!(!follow_up.contains("- age ("), "the follow-up asks only for what is missing");
 }

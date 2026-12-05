@@ -40,6 +40,10 @@ pub struct IntakeEntryReport {
     pub rule_count: usize,
     /// How many of them came from the model.
     pub ai_count: usize,
+    /// The fields actually handed to the model for this entry.
+    pub asked_fields: Vec<String>,
+    /// What the model said but the parser discarded, with the reason.
+    pub dropped: Vec<String>,
     /// "running" only while a rule pass is in flight; the final status after it, or `None` for a reloaded report.
     pub llm_status: Option<String>,
     /// A short reason, shown to the matchmaker, when nothing was created or parsed.
@@ -58,6 +62,8 @@ pub struct IntakeBatchReport {
     pub note: Option<String>,
     /// The resolved target fields for this run (names only). Empty in a report reloaded from storage.
     pub fields: Vec<String>,
+    /// Whether the partner-preference block was requested from the model.
+    pub with_preferences: bool,
     pub entries: Vec<IntakeEntryReport>,
     pub created: usize,
     pub dropped: usize,
@@ -118,6 +124,9 @@ pub async fn ai_intake_batch(
     entries: Option<Vec<String>>,
     batch_id: String,
     preset_id: Option<String>,
+    fields: Option<Vec<String>>,
+    with_preferences: Option<bool>,
+    locale: Option<String>,
     extraction_mode: Option<String>,
 ) -> Result<IntakeBatchReport, String> {
     let mode = ExtractionMode::parse(extraction_mode.as_deref())?;
@@ -132,6 +141,9 @@ pub async fn ai_intake_batch(
         entries,
         batch_id,
         preset_id,
+        fields,
+        with_preferences,
+        locale,
         mode,
         Some(&emit),
     )
@@ -147,13 +159,19 @@ pub(crate) async fn run_batch(
     entries: Option<Vec<String>>,
     batch_id: String,
     preset_id: Option<String>,
+    fields: Option<Vec<String>>,
+    with_preferences: Option<bool>,
+    locale: Option<String>,
     mode: ExtractionMode,
     emit: Option<&(dyn Fn(&IntakeEntryReport) + Sync)>,
 ) -> Result<IntakeBatchReport, String> {
+    // Resolve the field list once: an explicit list wins, otherwise a known preset, otherwise every eligible field.
+    let (targets, preset_preferences) = resolve_batch_targets(pool, preset_id.as_deref(), fields).await?;
+    let with_preferences = with_preferences.unwrap_or(preset_preferences);
+    let locale = locale.as_deref().map(matchmaking_core::Locale::parse_or_default).unwrap_or_default();
     // The gate is read once for the run, not once per entry: either the whole run is parsed, or none of it is.
     // Rules-only never reads it, so it works with AI switched off.
     let gate = if mode == ExtractionMode::RulesOnly { None } else { Some(prepare(pool).await) };
-    let targets = preset_targets(pool, preset_id.as_deref()).await?;
     match gate {
         Some(Ok((config, settings_mode, backend))) => {
             let session = Session {
@@ -161,25 +179,45 @@ pub(crate) async fn run_batch(
                 provider: config.provider.clone(),
                 model: config.model.clone(),
                 mode: settings_mode,
-                locale: matchmaking_core::Locale::En,
+                locale,
                 agent_config: None,
             };
-            run_batch_with_mode(pool, target, target_text, entries, batch_id, Some(&session), None, targets, mode, emit).await
+            run_batch_with_options(pool, target, target_text, entries, batch_id, Some(&session), None, targets, with_preferences, mode, emit).await
         }
-        Some(Err(reason)) => run_batch_with_mode(pool, target, target_text, entries, batch_id, None, Some(reason), targets, mode, emit).await,
-        None => run_batch_with_mode(pool, target, target_text, entries, batch_id, None, None, targets, mode, emit).await,
+        Some(Err(reason)) => run_batch_with_options(pool, target, target_text, entries, batch_id, None, Some(reason), targets, with_preferences, mode, emit).await,
+        None => run_batch_with_options(pool, target, target_text, entries, batch_id, None, None, targets, with_preferences, mode, emit).await,
     }
 }
 
-/// The fields a preset names, or `None` for every eligible field. An unknown id reads every field rather than
-/// failing the run: the corpus itself is still worth creating.
-async fn preset_targets(pool: &sqlx::SqlitePool, preset_id: Option<&str>) -> Result<Option<Vec<String>>, String> {
+/// The fields a preset names and whether it reads partner preferences, or `None` for every eligible field. An
+/// unknown id reads every field rather than failing the run: the corpus itself is still worth creating.
+async fn preset_targets(pool: &sqlx::SqlitePool, preset_id: Option<&str>) -> Result<Option<(Vec<String>, bool)>, String> {
     let Some(preset_id) = preset_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(None);
     };
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let known: Vec<String> = matchmaking_core::FieldRegistry::defs(&reg).map(|def| def.key.clone()).collect();
-    Ok(super::repo::extraction_presets(pool, &known).await.map_err(err)?.into_iter().find(|preset| preset.id == preset_id).map(|preset| preset.fields))
+    Ok(super::repo::extraction_presets(pool, &known)
+        .await
+        .map_err(err)?
+        .into_iter()
+        .find(|preset| preset.id == preset_id)
+        .map(|preset| (preset.fields, preset.with_preferences)))
+}
+
+/// An explicit field list wins; otherwise a known preset; otherwise `None` (every eligible field). The preferences
+/// flag comes from the preset so the bulk run reads the same block a one-by-one run would.
+pub(crate) async fn resolve_batch_targets(
+    pool: &sqlx::SqlitePool,
+    preset_id: Option<&str>,
+    fields: Option<Vec<String>>,
+) -> Result<(Option<Vec<String>>, bool), String> {
+    let preset = preset_targets(pool, preset_id).await?;
+    let preferences = preset.as_ref().is_some_and(|(_, with_preferences)| *with_preferences);
+    match fields.filter(|list| !list.is_empty()) {
+        Some(list) => Ok((Some(list), preferences)),
+        None => Ok((preset.map(|(fields, _)| fields), preferences)),
+    }
 }
 
 /// [`run_batch_with_mode`] for the default `Rules + AI` behaviour: the existing callers and tests stay valid.
@@ -213,6 +251,24 @@ pub(crate) async fn run_batch_with_mode(
     mode: ExtractionMode,
     emit: Option<&(dyn Fn(&IntakeEntryReport) + Sync)>,
 ) -> Result<IntakeBatchReport, String> {
+    run_batch_with_options(pool, target, target_text, entries, batch_id, session, closed_note, targets, false, mode, emit).await
+}
+
+/// [`run_batch_with_mode`] with the preference block requested when `with_preferences` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_batch_with_options(
+    pool: &sqlx::SqlitePool,
+    target: Option<String>,
+    target_text: Option<String>,
+    entries: Option<Vec<String>>,
+    batch_id: String,
+    session: Option<&Session<'_>>,
+    closed_note: Option<String>,
+    targets: Option<Vec<String>>,
+    with_preferences: bool,
+    mode: ExtractionMode,
+    emit: Option<&(dyn Fn(&IntakeEntryReport) + Sync)>,
+) -> Result<IntakeBatchReport, String> {
     let parsed_corpus = corpus_of(target_text, entries)?;
     if batch_id.trim().is_empty() {
         return Err("A batch id is required so the run can be reported and accepted.".into());
@@ -229,6 +285,7 @@ pub(crate) async fn run_batch_with_mode(
         parsed,
         note: if parsed { None } else { closed_note.clone() },
         fields: resolved.clone(),
+        with_preferences,
         entries: Vec::new(),
         created: 0,
         dropped: 0,
@@ -272,6 +329,8 @@ pub(crate) async fn run_batch_with_mode(
             suggestions: 0,
             rule_count: 0,
             ai_count: 0,
+            asked_fields: Vec::new(),
+            dropped: Vec::new(),
             llm_status: None,
             reason: Some("Nothing to read: the entry is empty.".into()),
         });
@@ -289,6 +348,8 @@ pub(crate) async fn run_batch_with_mode(
                     suggestions: 0,
                     rule_count: 0,
                     ai_count: 0,
+                    asked_fields: Vec::new(),
+                    dropped: Vec::new(),
                     llm_status: None,
                     reason: Some(reason),
                 });
@@ -318,12 +379,14 @@ pub(crate) async fn run_batch_with_mode(
                     suggestions: rule_count as i64,
                     rule_count,
                     ai_count: 0,
+                    asked_fields: Vec::new(),
+                    dropped: Vec::new(),
                     llm_status: Some("running".into()),
                     reason: None,
                 });
             }
         };
-        let view = service::extract_profile_in_mode(pool, session, mode, &profile_id, None, Some(resolved.clone()), false, matchmaking_core::autonomy::Actor::Matchmaker, &progress).await;
+        let view = service::extract_profile_in_mode(pool, session, mode, &profile_id, None, Some(resolved.clone()), with_preferences, matchmaking_core::autonomy::Actor::Matchmaker, &progress).await;
         match view {
             Ok(view) => {
                 let n = view.suggestions.len() as i64;
@@ -337,6 +400,8 @@ pub(crate) async fn run_batch_with_mode(
                     suggestions: n,
                     rule_count: view.rule_count,
                     ai_count: view.ai_count,
+                    asked_fields: view.asked_fields,
+                    dropped: view.dropped,
                     llm_status: Some(view.llm_status),
                     reason,
                 };
@@ -355,6 +420,8 @@ pub(crate) async fn run_batch_with_mode(
                     suggestions: 0,
                     rule_count: 0,
                     ai_count: 0,
+                    asked_fields: Vec::new(),
+                    dropped: Vec::new(),
                     llm_status: None,
                     reason: Some(reason),
                 };
@@ -418,6 +485,7 @@ pub(crate) async fn run_report(
         // The selections a run used are not stored, so a reloaded report cannot know its field list or how far
         // each entry got. Counts per entry are recovered from the suggestions that are still pending.
         fields: Vec::new(),
+        with_preferences: false,
         entries: Vec::new(),
         created: notes.len(),
         dropped: 0,
@@ -438,6 +506,8 @@ pub(crate) async fn run_report(
             suggestions,
             rule_count,
             ai_count: pending.len() - rule_count,
+            asked_fields: Vec::new(),
+            dropped: Vec::new(),
             llm_status: None,
             reason: None,
         });

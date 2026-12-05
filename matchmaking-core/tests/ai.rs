@@ -415,3 +415,105 @@ fn an_analysis_only_run_still_allows_preferences_and_contradictions() {
     let (_, off) = slim_extraction_prompt_for(&reg, "She wants a non-smoker.", &[], Locale::En, false);
     assert!(!off.contains("No fields are left to fill"), "{off}");
 }
+
+// ------------------------------------------------------------------ Persian evidence folding
+
+fn only_suggestion(reply: &str, reg: &FieldRegistry, text: &str, field: &str) -> Extraction {
+    parse_slim_extraction(
+        reply,
+        reg,
+        text,
+        &Profile::new("x"),
+        false,
+        &[field.to_string()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn evidence_folds_persian_digits_arabic_letters_joiners_and_punctuation_spacing() {
+    let reg = default_registry();
+
+    // The source uses Persian digits; the model normalises them to ASCII.
+    let text = "نام: مهلا\nسن: ۳۷\nشهر: تهران";
+    let ex = only_suggestion(
+        r#"{"fields":{"age":{"value":37,"evidence":"سن: 37"}}}"#,
+        &reg,
+        text,
+        "age",
+    );
+    assert_eq!(ex.suggestions.len(), 1, "{:?}", ex.dropped);
+    assert_eq!(ex.suggestions[0].value, n(37.0));
+
+    // Arabic-Indic digits fold the same way.
+    let ex = only_suggestion(
+        r#"{"fields":{"age":{"value":37,"evidence":"سن: ٣٧"}}}"#,
+        &reg,
+        text,
+        "age",
+    );
+    assert_eq!(ex.suggestions.len(), 1, "{:?}", ex.dropped);
+
+    // Arabic yeh/kaf become Persian, and a joiner the model dropped does not break the match.
+    let text = "علي می‌خواهد در تهران زندگی کند.";
+    let ex = only_suggestion(
+        r#"{"fields":{"about":{"value":"می‌خواهد در تهران زندگی کند","evidence":"علی میخواهد در تهران زندگی کند"}}}"#,
+        &reg,
+        text,
+        "about",
+    );
+    assert_eq!(ex.suggestions.len(), 1, "{:?}", ex.dropped);
+
+    // A space the model added around punctuation is ignored.
+    let text = "شهر: تهران، ایران";
+    let ex = only_suggestion(
+        r#"{"fields":{"city":{"value":"تهران","evidence":"تهران ، ایران"}}}"#,
+        &reg,
+        text,
+        "city",
+    );
+    assert_eq!(ex.suggestions.len(), 1, "{:?}", ex.dropped);
+}
+
+#[test]
+fn a_paraphrase_is_still_rejected() {
+    let reg = default_registry();
+    let text = "She is 28 years old and resides in Shiraz.";
+    let ex = only_suggestion(
+        r#"{"fields":{"city":{"value":"Shiraz","evidence":"She lives in Shiraz"}}}"#,
+        &reg,
+        text,
+        "city",
+    );
+    assert!(ex.suggestions.is_empty());
+    assert_eq!(ex.dropped.len(), 1);
+    assert!(ex.dropped[0].contains("evidence"), "{:?}", ex.dropped);
+}
+
+#[test]
+fn a_choice_value_is_matched_to_the_option_case_insensitively() {
+    let reg = default_registry();
+    let text = "She holds a Master's degree in history.";
+    let ex = only_suggestion(
+        r#"{"fields":{"education":{"value":"Master","evidence":"Master's degree"}}}"#,
+        &reg,
+        text,
+        "education",
+    );
+    assert_eq!(ex.suggestions.len(), 1, "{:?}", ex.dropped);
+    assert_eq!(ex.suggestions[0].value, txt("master"));
+}
+
+#[test]
+fn the_slim_prompt_names_persian_labels_and_asks_for_every_field() {
+    let reg = default_registry();
+    let fields = vec!["education".to_string()];
+    let (_, user) = slim_extraction_prompt_for(&reg, "مدرک کارشناسی ارشد", &fields, Locale::Fa, false);
+    assert!(
+        user.contains("education (Education level / سطح تحصیلات)"),
+        "{user}"
+    );
+    assert!(user.contains("EVERY field"), "{user}");
+    assert!(user.contains("exact option key"), "{user}");
+    assert!(user.contains("may be written in Persian"), "{user}");
+}

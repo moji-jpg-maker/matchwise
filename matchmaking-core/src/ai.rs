@@ -222,13 +222,57 @@ fn has_balanced_object(raw: &str) -> bool {
     !balanced_spans(raw).is_empty()
 }
 
+/// Punctuation that a model may space differently from the source without changing the words.
+fn is_evidence_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | '،' | '؛' | '؟' | '«' | '»'
+            | '"' | '\'' | '“' | '”' | '‘' | '’' | '(' | ')' | '[' | ']' | '{' | '}' | '…' | '-'
+    )
+}
+
+/// Fold the differences a model introduces when it copies Persian text: Persian and Arabic-Indic digits become
+/// ASCII, Arabic ي/ك become Persian ی/ک, invisible joiners and bidi marks disappear, and spaces around punctuation
+/// are removed. Whitespace is collapsed and case is folded. Words are never changed, so a paraphrase still fails.
 fn norm(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    let mapped: Vec<char> = s
+        .chars()
+        .filter_map(|ch| match ch {
+            '\u{06F0}'..='\u{06F9}' => Some(char::from(b'0' + (ch as u32 - 0x06F0) as u8)),
+            '\u{0660}'..='\u{0669}' => Some(char::from(b'0' + (ch as u32 - 0x0660) as u8)),
+            'ي' | 'ى' => Some('ی'),
+            'ك' => Some('ک'),
+            '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}' | '\u{feff}' => None,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            _ => Some(ch),
+        })
+        .collect();
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for (i, &c) in mapped.iter().enumerate() {
+        if c.is_whitespace() {
+            let prev = out.chars().next_back();
+            let next = mapped[i..].iter().copied().find(|c| !c.is_whitespace());
+            if prev.map_or(true, is_evidence_punct) || next.map_or(true, is_evidence_punct) {
+                continue;
+            }
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(c);
+    }
+    out.to_lowercase()
 }
 
 /// Evidence counts only if it really occurs in the text the model was given.
 fn evidence_ok(evidence: &str, text: &str) -> bool {
-    let e = norm(evidence.trim_matches(|c: char| c == '"' || c == '\'' || c == '“' || c == '”'));
+    let e = norm(evidence.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | '“' | '”' | '«' | '»' | '‘' | '’')
+    }));
     e.chars().count() >= 3 && norm(text).contains(&e)
 }
 
@@ -290,11 +334,26 @@ fn json_to_value(def_kind: &FieldKind, v: &Json) -> Option<Value> {
         (FieldKind::Number, Json::Number(n)) => n.as_f64().map(Value::Num),
         (FieldKind::Number, Json::String(s)) => s.trim().parse::<f64>().ok().map(Value::Num),
         (FieldKind::Text, Json::String(s)) => Some(Value::Text(clip(s.trim(), MAX_VALUE_CHARS))),
-        (FieldKind::Choice(_), Json::String(s)) => Some(Value::Text(s.trim().to_string())),
-        (FieldKind::MultiChoice(_), Json::Array(a)) => Some(Value::List(a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect())),
-        (FieldKind::MultiChoice(_), Json::String(s)) => Some(Value::List(vec![s.trim().to_string()])),
+        (FieldKind::Choice(options), Json::String(s)) => Some(Value::Text(match_option(options, s))),
+        (FieldKind::MultiChoice(options), Json::Array(a)) => Some(Value::List(
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| match_option(options, s)))
+                .collect(),
+        )),
+        (FieldKind::MultiChoice(options), Json::String(s)) => Some(Value::List(vec![match_option(options, s)])),
         _ => None,
     }
+}
+
+/// Match a model's choice against the stored option case-insensitively, so `"Master"` becomes `master` instead of
+/// being discarded. An option the model invented is kept as written, so validation can report it.
+fn match_option(options: &[String], raw: &str) -> String {
+    let trimmed = raw.trim();
+    options
+        .iter()
+        .find(|option| option.to_lowercase() == trimmed.to_lowercase())
+        .cloned()
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 /// Validate a model's extraction reply. `text` is exactly what the model was shown (evidence must occur in it).
@@ -654,7 +713,16 @@ pub fn slim_extraction_prompt(registry: &FieldRegistry, text: &str, fields: &[St
 pub fn slim_extraction_prompt_for(registry: &FieldRegistry, text: &str, fields: &[String], locale: Locale, with_preferences: bool) -> (String, String) {
     let mut schema = String::new();
     for def in asked_fields(registry, fields, true) {
-        schema.push_str(&format!("- {} ({}): {}\n", def.key, def.label, kind_spec(def)));
+        let persian = def
+            .label_fa
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty() && *label != def.label);
+        let label = match persian {
+            Some(fa) => format!("{} / {fa}", def.label),
+            None => def.label.clone(),
+        };
+        schema.push_str(&format!("- {} ({}): {}\n", def.key, label, kind_spec(def)));
     }
     let no_fields = schema.is_empty();
     let mut shape = String::from("{\"fields\":{KEY:{\"value\":VALUE,\"evidence\":\"exact words copied from the text\"}}");
@@ -674,7 +742,7 @@ pub fn slim_extraction_prompt_for(registry: &FieldRegistry, text: &str, fields: 
     };
     let gender_help = if fields.iter().any(|f| f == "gender") { format!("{GENDER_FROM_NAME} ") } else { String::new() };
     let user = format!(
-        "Read the text below about ONE person and fill in ONLY these fields.\n\n{no_fields_help}Fields:\n{schema}\nReturn one JSON object of this shape:\n{shape}\nOnly include a field when the text states it; leave it out otherwise. Copy evidence exactly from the text. Use field keys exactly as listed. {gender_help}{prefs_help}{language}\n\n<data>\n{text}\n</data>",
+        "Read the text below about ONE person and fill in ONLY these fields. The source may be written in Persian (Farsi); read it as written and never translate the values.\n\n{no_fields_help}Fields:\n{schema}\nReturn one JSON object of this shape:\n{shape}\nFill in EVERY field the text states — do not stop after a few. Only include a field when the text states it; leave it out otherwise. Copy evidence exactly from the text. Use field keys exactly as listed, and for a choice field output the exact option key from the list. {gender_help}{prefs_help}{language}\n\n<data>\n{text}\n</data>",
         language = answer_language(locale)
     );
     (SYSTEM_RULES.to_string(), user)

@@ -10,7 +10,7 @@ use crate::mm::match_repo::MatchRepo;
 use crate::mm::repository::MmRepository;
 use matchmaking_core::{
     build_pair_facts, extract_with_rules, output_constraint, pair_prompt_for, parse_pair_analysis, parse_slim_extraction, profile_text_for_ai,
-    slim_extraction_prompt_for, validate_preference, AiFact, ExtractionConstraint, FieldKind, FieldRegistry, Locale, PairAnalysis, Profile, Provenance,
+    slim_extraction_prompt_for, validate_preference, AiFact, Extraction, ExtractionConstraint, FieldKind, FieldRegistry, Locale, PairAnalysis, Profile, Provenance,
     Value, NEVER_SHARED,
 };
 use super::models::TaskProfile;
@@ -190,6 +190,8 @@ pub struct ExtractionView {
     pub questions: Vec<String>,
     /// What was discarded and why (a model's invented or invalid output is never silently hidden).
     pub dropped: Vec<String>,
+    /// The fields actually handed to the model. Empty when no model call was made.
+    pub asked_fields: Vec<String>,
     /// "ok" | "skipped_nothing_left" | "unavailable" | "failed" | "disabled"
     pub llm_status: String,
     pub llm_error: Option<String>,
@@ -211,15 +213,14 @@ fn llm_eligible(registry: &FieldRegistry, key: &str) -> bool {
     eligible(registry, key) && !NEVER_SHARED.contains(&key)
 }
 
-/// Which fields to read: the explicit list, else the default preset, else every eligible field. Registry order.
+/// Which fields to read: the explicit list, else every eligible field. A saved preset is only used when the caller
+/// (the UI) passes its field list, never as a silent default. Registry order.
 pub async fn resolve_targets(pool: &SqlitePool, registry: &FieldRegistry, explicit: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let _ = pool; // kept for callers that still resolve against the pool
     let all: Vec<String> = registry.defs().map(|def| def.key.clone()).collect();
     let chosen = match explicit {
         Some(list) => list,
-        None => match repo::default_extraction_preset(pool, &all).await.map_err(err)? {
-            Some(preset) if !preset.fields.is_empty() => preset.fields,
-            _ => all.clone(),
-        },
+        None => all.clone(),
     };
     Ok(all.into_iter().filter(|key| chosen.contains(key) && eligible(registry, key)).collect())
 }
@@ -276,6 +277,125 @@ fn ai_only_targets(registry: &FieldRegistry, profile: &Profile, targets: &[Strin
         })
         .cloned()
         .collect()
+}
+
+/// A small local model loses track of a long field list, so the built-in provider is asked in chunks it can finish.
+const BUILTIN_CHUNK_FIELDS: usize = 8;
+
+/// Merge a follow-up or chunk reply into the first one. Suggestions are deduplicated by field and the more
+/// confident copy wins; the analysis lists are concatenated without repeats.
+fn merge_extraction(into: &mut Extraction, from: Extraction) {
+    for sug in from.suggestions {
+        match into.suggestions.iter().position(|s| s.field == sug.field) {
+            Some(i) if into.suggestions[i].confidence >= sug.confidence => {}
+            Some(i) => into.suggestions[i] = sug,
+            None => into.suggestions.push(sug),
+        }
+    }
+    for pref in from.preferences {
+        if !into.preferences.contains(&pref) {
+            into.preferences.push(pref);
+        }
+    }
+    for contradiction in from.contradictions {
+        if !into.contradictions.contains(&contradiction) {
+            into.contradictions.push(contradiction);
+        }
+    }
+    for missing in from.missing {
+        if !into.missing.contains(&missing) {
+            into.missing.push(missing);
+        }
+    }
+    for question in from.questions {
+        if !into.questions.contains(&question) {
+            into.questions.push(question);
+        }
+    }
+    for reason in from.dropped {
+        if !into.dropped.contains(&reason) {
+            into.dropped.push(reason);
+        }
+    }
+}
+
+/// One model call for a set of fields, with the prompt and grammar that match it.
+#[allow(clippy::too_many_arguments)]
+async fn ask_extraction_chunk(
+    pool: &SqlitePool,
+    s: &Session<'_>,
+    profile_id: &str,
+    reg: &FieldRegistry,
+    profile: &Profile,
+    text: &str,
+    fields: &[String],
+    with_preferences: bool,
+    actor: matchmaking_core::autonomy::Actor,
+) -> Result<Extraction, String> {
+    let (system, user) = slim_extraction_prompt_for(reg, text, fields, s.locale, with_preferences);
+    let constraint = output_constraint(reg, fields, with_preferences);
+    let task = TaskProfile::SlimExtraction {
+        fields: fields.len().min(u16::MAX as usize) as u16,
+        with_preferences,
+    };
+    ask_with(
+        pool,
+        s,
+        "extract",
+        (Some(profile_id), None),
+        &system,
+        &user,
+        task,
+        Some(&constraint),
+        actor,
+        |raw_reply| parse_slim_extraction(raw_reply, reg, text, profile, s.mode.include_sensitive, fields),
+    )
+    .await
+}
+
+/// Ask for the requested fields, chunking for the built-in model and making at most one coverage follow-up for a
+/// cloud model that answered under half the list. Every call here shares the caller's run id.
+#[allow(clippy::too_many_arguments)]
+async fn ask_model_fields(
+    pool: &SqlitePool,
+    s: &Session<'_>,
+    profile_id: &str,
+    reg: &FieldRegistry,
+    profile: &Profile,
+    text: &str,
+    fields: &[String],
+    with_preferences: bool,
+    actor: matchmaking_core::autonomy::Actor,
+) -> Result<Extraction, String> {
+    if s.provider == "builtin" && fields.len() > BUILTIN_CHUNK_FIELDS {
+        let mut merged = Extraction::default();
+        for chunk in fields.chunks(BUILTIN_CHUNK_FIELDS) {
+            let ex = ask_extraction_chunk(pool, s, profile_id, reg, profile, text, chunk, false, actor).await?;
+            merge_extraction(&mut merged, ex);
+        }
+        if with_preferences {
+            let ex = ask_extraction_chunk(pool, s, profile_id, reg, profile, text, &[], true, actor).await?;
+            merge_extraction(&mut merged, ex);
+        }
+        return Ok(merged);
+    }
+
+    let mut extraction = ask_extraction_chunk(pool, s, profile_id, reg, profile, text, fields, with_preferences, actor).await?;
+    let covered = extraction.suggestions.iter().map(|sug| sug.field.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    if fields.len() >= 4 && covered * 2 < fields.len() {
+        let missing: Vec<String> = fields
+            .iter()
+            .filter(|field| !extraction.suggestions.iter().any(|sug| &sug.field == *field))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            // One extra call, never a loop. If it fails, the first reply is still worth keeping.
+            if let Ok(more) = ask_extraction_chunk(pool, s, profile_id, reg, profile, text, &missing, false, actor).await {
+                merge_extraction(&mut extraction, more);
+            }
+        }
+    }
+    Ok(extraction)
 }
 
 /// The exact prompt that would be sent, for the matchmaker to read first. `None` when there is no field work and
@@ -386,6 +506,7 @@ pub async fn extract_profile_in_mode(
             missing: vec![],
             questions: vec![],
             dropped: vec![],
+            asked_fields: vec![],
             llm_status: "unavailable".into(),
             llm_error: None,
             rule_count: 0,
@@ -428,6 +549,7 @@ pub async fn extract_profile_in_mode(
                 missing: vec![],
                 questions: vec![],
                 dropped: vec![],
+                asked_fields: vec![],
                 llm_status: "disabled".into(),
                 llm_error: None,
                 rule_count: rules.suggestions.len(),
@@ -460,6 +582,7 @@ pub async fn extract_profile_in_mode(
                 missing: vec![],
                 questions: vec![],
                 dropped: vec![],
+                asked_fields: vec![],
                 llm_status: "skipped_nothing_left".into(),
                 llm_error: None,
                 rule_count: 0,
@@ -468,14 +591,9 @@ pub async fn extract_profile_in_mode(
             };
 
             if !(fields.is_empty() && !with_preferences) {
-                let (system, user) = slim_extraction_prompt_for(&reg, &text, &fields, s.locale, with_preferences);
-                let constraint = output_constraint(&reg, &fields, with_preferences);
-                let task = TaskProfile::SlimExtraction { fields: fields.len().min(u16::MAX as usize) as u16, with_preferences };
+                view.asked_fields = fields.clone();
                 let llm_started = std::time::Instant::now();
-                let outcome = ask_with(pool, s, "extract", (Some(profile_id), None), &system, &user, task, Some(&constraint), actor, |raw_reply| {
-                    parse_slim_extraction(raw_reply, &reg, &text, &profile, s.mode.include_sensitive, &fields)
-                })
-                .await;
+                let outcome = ask_model_fields(pool, s, profile_id, &reg, &profile, &text, &fields, with_preferences, actor).await;
                 if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
                     crate::agent::ensure_open(pool, s).await?;
                 }
@@ -542,6 +660,7 @@ pub async fn extract_profile_in_mode(
                 missing: vec![],
                 questions: vec![],
                 dropped: vec![],
+                asked_fields: vec![],
                 llm_status: "unavailable".into(),
                 llm_error: None,
                 rule_count: rules.suggestions.len(),
@@ -556,14 +675,9 @@ pub async fn extract_profile_in_mode(
                 if text.trim().is_empty() || (fields.is_empty() && !with_preferences) {
                     view.llm_status = "skipped_nothing_left".into();
                 } else {
-                    let (system, user) = slim_extraction_prompt_for(&reg, &text, &fields, s.locale, with_preferences);
-                    let constraint = output_constraint(&reg, &fields, with_preferences);
-                    let task = TaskProfile::SlimExtraction { fields: fields.len().min(u16::MAX as usize) as u16, with_preferences };
+                    view.asked_fields = fields.clone();
                     let llm_started = std::time::Instant::now();
-                    let outcome = ask_with(pool, s, "extract", (Some(profile_id), None), &system, &user, task, Some(&constraint), actor, |raw_reply| {
-                        parse_slim_extraction(raw_reply, &reg, &text, &profile, s.mode.include_sensitive, &fields)
-                    })
-                    .await;
+                    let outcome = ask_model_fields(pool, s, profile_id, &reg, &profile, &text, &fields, with_preferences, actor).await;
                     if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
                         crate::agent::ensure_open(pool, s).await?;
                     }

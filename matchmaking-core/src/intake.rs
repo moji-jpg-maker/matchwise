@@ -143,19 +143,26 @@ pub fn parse_entries(entries: &[String]) -> ParsedCorpus {
     parsed
 }
 
-/// Split on separator lines: a line of three or more dashes separates entries and is itself removed.
+/// Split on separator lines: a line of three or more dashes separates entries and is itself removed. Blocks with no
+/// non-whitespace line are separator noise (a corpus that starts or ends with `---`, or two separators in a row),
+/// not entries, so they are discarded here and never show up as dropped rows.
 fn split_on_separators(text: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current: Vec<&str> = Vec::new();
+    let mut push = |lines: &mut Vec<&str>| {
+        if lines.iter().any(|line| !line.trim().is_empty()) {
+            chunks.push(lines.join("\n"));
+        }
+        lines.clear();
+    };
     for line in text.lines() {
         if is_separator(line) {
-            chunks.push(current.join("\n"));
-            current.clear();
+            push(&mut current);
         } else {
             current.push(line);
         }
     }
-    chunks.push(current.join("\n"));
+    push(&mut current);
     chunks
 }
 
@@ -266,16 +273,52 @@ mod tests {
     }
 
     #[test]
-    fn blank_entries_are_dropped_and_reported_not_created() {
+    fn separator_noise_is_discarded_and_blank_blocks_do_not_shift_indices() {
         let parsed =
             split_corpus("Sara lives in Shiraz.\n---\n   \n---\n\n---\nReza lives in Tehran.");
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(parsed.entries[0].index, 1);
-        assert_eq!(parsed.entries[1].index, 4);
-        assert_eq!(parsed.dropped.len(), 2);
-        assert!(parsed.dropped.iter().all(|d| d.reason == DropReason::Empty));
-        assert_eq!(parsed.dropped[0].index, 2);
-        assert_eq!(parsed.dropped[0].label, "Entry 2");
+        assert_eq!(parsed.entries[1].index, 2);
+        assert!(
+            parsed.dropped.is_empty(),
+            "separator noise is not an entry and is not reported as a dropped one"
+        );
+    }
+
+    #[test]
+    fn leading_and_trailing_separators_do_not_create_entries() {
+        let parsed = split_corpus("---\nSara lives in Shiraz.\n---\nReza lives in Tehran.\n---");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].index, 1);
+        assert_eq!(parsed.entries[1].index, 2);
+        assert_eq!(parsed.entries[0].text, "Sara lives in Shiraz.");
+        assert_eq!(parsed.entries[1].text, "Reza lives in Tehran.");
+        assert!(parsed.dropped.is_empty());
+    }
+
+    #[test]
+    fn consecutive_separators_collapse() {
+        let parsed = split_corpus("Sara.\n---\n---\n---\nReza.");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[1].index, 2);
+        assert!(parsed.dropped.is_empty());
+    }
+
+    #[test]
+    fn a_separator_only_corpus_is_no_entries_and_no_drops() {
+        let parsed = split_corpus("---\n---\n  ---  \n");
+        assert!(parsed.entries.is_empty());
+        assert!(parsed.dropped.is_empty());
+    }
+
+    #[test]
+    fn crlf_with_leading_and_trailing_separators_reads_real_blocks_only() {
+        let parsed = split_corpus("---\r\nSara.\r\n---\r\nReza.\r\n---\r\n");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].text, "Sara.");
+        assert_eq!(parsed.entries[1].text, "Reza.");
+        assert_eq!(parsed.entries[1].index, 2);
+        assert!(parsed.dropped.is_empty());
     }
 
     #[test]

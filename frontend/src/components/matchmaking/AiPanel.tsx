@@ -9,6 +9,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ExtractionModeSelect } from '@/components/matchmaking/ExtractionModeSelect';
 import { describePreference } from '@/lib/conditions';
+import { allowedFieldKeys } from '@/lib/intake';
 import { useI18n } from '@/i18n';
 import type { Translate } from '@/lib/rules';
 import { DEFAULT_EXTRACTION_MODE, modeLabelKey, modeRunKey, statusLine } from '@/lib/extraction-mode';
@@ -40,14 +41,14 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
   // True only between invoking a run and its return, so rule suggestions arriving mid-run can be shown.
   const inFlight = useRef(false);
 
-  const choosePreset = useCallback((view: ExtractionPresetsView, id: string) => {
+  const choosePreset = useCallback((view: ExtractionPresetsView, id: string, includeSensitive: boolean) => {
     setPresetId(id);
     const preset = view.presets.find((p) => p.id === id);
     if (preset) {
       setSelected(new Set(preset.fields));
       setWithPreferences(preset.with_preferences);
     } else {
-      setSelected(new Set(view.fields.filter((f) => !f.sensitive).map((f) => f.key)));
+      setSelected(new Set(allowedFieldKeys(view.fields, includeSensitive)));
       setWithPreferences(false);
     }
   }, []);
@@ -62,9 +63,9 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
       setSettings(s);
       setSuggestions(sug);
       setPresets(view);
-      // Default the run to the saved default preset, but never undo a choice already made on this screen.
+      // Start with every field the provider/consent gate allows; a saved preset is opt-in, not a silent default.
       if (!seeded) {
-        choosePreset(view, view.presets.find((p) => p.is_default)?.id ?? '');
+        choosePreset(view, '', s.mode?.include_sensitive ?? false);
         setSeeded(true);
       }
     } catch (e) {
@@ -180,7 +181,7 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
             <select
               className="border rounded-md px-2 py-1 text-sm min-w-40"
               value={presetId}
-              onChange={(e) => { if (presets) choosePreset(presets, e.target.value); }}
+              onChange={(e) => { if (presets) choosePreset(presets, e.target.value, settings.mode?.include_sensitive ?? false); }}
             >
               <option value="">{t('aiPanel.presetCustom')}</option>
               {presets?.presets.map((p) => <option key={p.id} value={p.id}>{p.name}{p.is_default ? t('aiPanel.presetDefaultTag') : ''}</option>)}
@@ -211,6 +212,11 @@ export function AiPanel({ profileId, fields, onApplied }: { profileId: string; f
         </div>
         {rulesOnly && <p className="text-xs text-gray-500">{t('aiPanel.rulesOnlyPreview')}</p>}
         {result && <p className="text-xs text-gray-600" dir="auto">{t('extraction.resultHeader', { mode: t(modeLabelKey(result.mode)) })}: {statusLine(result, t, fmt)}</p>}
+        {result && result.asked_fields.length > 0 && (
+          <p className="text-xs text-gray-500" dir="auto">
+            {t('aiPanel.askedFields', { count: fmt.number(result.asked_fields.length), fields: result.asked_fields.map(label).join(t('aiPanel.listSeparator')) })}
+          </p>
+        )}
         {result && mode === 'ai_only' && result.llm_status === 'failed' && (
           <div className="flex items-center gap-2 text-xs text-red-700 bg-red-50 rounded p-2">
             <span className="flex-1" dir="auto">{t('aiPanel.aiOnlyFailed', { reason: result.llm_error ?? '' })}</span>

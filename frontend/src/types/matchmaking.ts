@@ -599,6 +599,8 @@ export interface AiExtraction {
   missing: string[];
   questions: string[];
   dropped: string[];
+  /** The fields actually handed to the model. Empty when no model call was made. */
+  asked_fields: string[];
   // "ok" | "skipped_nothing_left" | "unavailable" | "failed" | "disabled"
   llm_status: 'ok' | 'skipped_nothing_left' | 'unavailable' | 'failed' | 'disabled';
   llm_error: string | null;
@@ -870,6 +872,10 @@ export interface IntakeEntryReport {
   rule_count: number;
   /** How many of them came from the model. */
   ai_count: number;
+  /** The fields actually handed to the model for this entry. Empty when no model call was made. */
+  asked_fields: string[];
+  /** What the model said but the parser discarded, with the reason. */
+  dropped: string[];
   /** "running" while the rule pass is in flight, the final status after it, or null for a reloaded report. */
   llm_status: string | null;
   /** A short reason, shown to the matchmaker, when nothing was created or parsed. */
@@ -887,6 +893,8 @@ export interface IntakeBatchReport {
   note: string | null;
   /** The resolved target fields for this run (names only). Empty in a report reloaded from storage. */
   fields: string[];
+  /** True when the partner-preference block was requested from the model. */
+  with_preferences: boolean;
   entries: IntakeEntryReport[];
   created: number;
   dropped: number;

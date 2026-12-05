@@ -15,6 +15,7 @@ import { useI18n } from '@/i18n';
 import type { Translate } from '@/lib/conditions';
 import { describeRejections } from '@/lib/photo-rejections';
 import { DEFAULT_EXTRACTION_MODE, llmStatusKey, modeLabelKey } from '@/lib/extraction-mode';
+import { bulkFieldPlan, countEntries } from '@/lib/intake';
 
 const readFile = async (file: File, t: Translate): Promise<{ text: string | null; entries: string[] | null }> => {
   const raw = await file.text();
@@ -32,12 +33,6 @@ const readFile = async (file: File, t: Translate): Promise<{ text: string | null
     return { text: null, entries: parsed as string[] };
   }
   return { text: raw, entries: null };
-};
-
-const countEntries = (corpus: string, entries: string[] | null): number => {
-  if (entries) return entries.filter((e) => e.trim() !== '').length;
-  const blocks = /^\s*-{3,}\s*$/m.test(corpus) ? corpus.split(/^\s*-{3,}\s*$/m) : corpus.split(/\n\s*\n/);
-  return blocks.filter((b) => b.trim() !== '').length;
 };
 
 /** Upsert one live entry into a report by its 1-based index, then recompute the run totals from the rows. */
@@ -61,6 +56,7 @@ const emptyReport = (batchId: string): IntakeBatchReport => ({
   parsed: true,
   note: null,
   fields: [],
+  with_preferences: false,
   entries: [],
   created: 0,
   dropped: 0,
@@ -79,6 +75,7 @@ export default function IntakePage() {
   const [accepted, setAccepted] = useState<IntakeAcceptReport | null>(null);
   const [presets, setPresets] = useState<ExtractionPresetsView | null>(null);
   const [presetId, setPresetId] = useState('');
+  const [withPreferences, setWithPreferences] = useState(false);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<'idle' | 'reading' | 'accepting'>('idle');
   const [elapsed, setElapsed] = useState(0);
@@ -152,7 +149,6 @@ export default function IntakePage() {
       .then((view) => {
         if (cancelled) return;
         setPresets(view);
-        setPresetId((current) => current || view.presets.find((p) => p.is_default)?.id || '');
       })
       .catch(() => { /* presets are optional: every eligible field is read without one */ });
     return () => { cancelled = true; };
@@ -198,12 +194,16 @@ export default function IntakePage() {
     try {
       const id = `intake-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       batchIdRef.current = id;
+      const plan = bulkFieldPlan(presets?.presets.find((p) => p.id === presetId) ?? null, presets?.fields ?? []);
       const r = await invoke<IntakeBatchReport>('ai_intake_batch', {
         target: target.trim() || null,
         targetText: entries ? null : corpus,
         entries: entries ?? null,
         batchId: id,
         presetId: presetId || null,
+        fields: plan.fields,
+        withPreferences: mode === 'rules_only' ? false : withPreferences,
+        locale,
         extractionMode: mode,
       });
       setBatchId(id);
@@ -248,7 +248,7 @@ export default function IntakePage() {
         extraText: null,
         locale,
         fields: report?.fields.length ? report.fields : null,
-        withPreferences: false,
+        withPreferences: report?.with_preferences ?? false,
         extractionMode: runMode,
       });
       setReport((cur) => {
@@ -258,6 +258,8 @@ export default function IntakePage() {
           suggestions: view.suggestions.length,
           rule_count: view.rule_count,
           ai_count: view.ai_count,
+          asked_fields: view.asked_fields,
+          dropped: view.dropped,
           llm_status: view.llm_status,
           outcome: view.rule_count > 0 || view.ai_count > 0 ? 'parsed' : 'created',
           reason: view.llm_status === 'unavailable' ? (cur.note ?? view.llm_error) : view.llm_error,
@@ -272,7 +274,15 @@ export default function IntakePage() {
   };
 
   const selectedPreset = presets?.presets.find((p) => p.id === presetId) ?? null;
-  const rulesOnlyPresetAnalysis = mode === 'rules_only' && !!selectedPreset?.with_preferences;
+  const plan = bulkFieldPlan(selectedPreset, presets?.fields ?? []);
+  const rulesOnlyPresetAnalysis = mode === 'rules_only' && withPreferences;
+  const fieldLabel = (key: string) => presets?.fields.find((f) => f.key === key)?.label ?? key;
+
+  const choosePreset = (id: string) => {
+    setPresetId(id);
+    const preset = presets?.presets.find((p) => p.id === id) ?? null;
+    setWithPreferences(preset?.with_preferences ?? false);
+  };
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -325,12 +335,27 @@ export default function IntakePage() {
           {presets && presets.presets.length > 0 && (
             <label className="flex flex-wrap items-center gap-2 text-sm">
               <span className="text-xs text-gray-500">{t('aiPanel.presetLabel')}</span>
-              <select className="border rounded-md px-2 py-1 text-sm" value={presetId} onChange={(e) => setPresetId(e.target.value)}>
+              <select className="border rounded-md px-2 py-1 text-sm" value={presetId} onChange={(e) => choosePreset(e.target.value)}>
                 <option value="">{t('intake.allFields')}</option>
                 {presets.presets.map((p) => <option key={p.id} value={p.id}>{p.name}{p.is_default ? t('aiPanel.presetDefaultTag') : ''}</option>)}
               </select>
             </label>
           )}
+
+          {presets && plan.status === 'missing_fields' && (
+            <p className="text-xs text-amber-700">{t('intake.presetMissingFields', { fields: plan.missing.join(t('aiPanel.listSeparator')) })}</p>
+          )}
+          {presets && plan.status === 'no_fields' && <p className="text-xs text-amber-700">{t('intake.noEligibleFields')}</p>}
+          <label className="flex items-start gap-2 text-xs text-gray-600">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={withPreferences && mode !== 'rules_only'}
+              disabled={mode === 'rules_only'}
+              onChange={(e) => setWithPreferences(e.target.checked)}
+            />
+            <span>{t('aiPanel.withPreferences')}</span>
+          </label>
 
           <ExtractionModeSelect value={mode} onChange={setMode} disabled={busy} />
           <p className="text-xs text-gray-500">{t('extraction.runningAs', { mode: t(modeLabelKey(mode)) })}</p>
@@ -380,6 +405,12 @@ export default function IntakePage() {
                 {t('intake.summary', { created: fmt.number(report.created), dropped: fmt.number(report.dropped), suggestions: fmt.number(report.suggestions) })}
               </div>
               <div className="text-xs text-gray-500">{t('extraction.resultHeader', { mode: t(modeLabelKey(runMode)) })}</div>
+              {report.fields.length > 0 && (
+                <div className="text-xs text-gray-500">
+                  {t('intake.requestedFields', { count: fmt.number(report.fields.length), fields: report.fields.map(fieldLabel).join(t('aiPanel.listSeparator')) })}
+                </div>
+              )}
+              {report.with_preferences && <div className="text-xs text-gray-500">{t('aiPanel.withPreferences')}</div>}
               {!report.parsed && report.note && (
                 <div className="mt-1 text-sm text-amber-800 bg-amber-50 rounded p-2">{report.note}</div>
               )}
@@ -398,6 +429,19 @@ export default function IntakePage() {
                         return key && e.llm_status !== 'ok' ? <span> · {t(key)}</span> : null;
                       })()}
                     </div>
+                    {e.asked_fields.length > 0 && (
+                      <div className="text-xs text-gray-500">{t('intake.modelAsked', { count: fmt.number(e.asked_fields.length) })}</div>
+                    )}
+                    {e.dropped.length > 0 && (
+                      <details className="text-xs text-gray-500 mt-1">
+                        <summary className="cursor-pointer">
+                          {e.dropped.length === 1 ? t('intake.discardedOne') : t('intake.discardedMany', { count: fmt.number(e.dropped.length) })}
+                        </summary>
+                        <ul className="list-disc ps-5 mt-1">
+                          {e.dropped.map((d, i) => <li key={i} dir="auto">{d}</li>)}
+                        </ul>
+                      </details>
+                    )}
                   </div>
                   <span className={`text-xs px-2 py-0.5 rounded shrink-0 ${e.outcome === 'dropped' ? 'bg-red-100 text-red-800' : e.outcome === 'parsed' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-700'}`}>
                     {e.outcome === 'parsed' ? t('intake.outcomeParsed') : e.outcome === 'dropped' ? t('intake.outcomeDropped') : e.outcome}
