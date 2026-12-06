@@ -6,3 +6,6 @@
 
 pub mod config;
 pub mod doctor;
+pub mod headless;
+pub mod provision;
+pub mod recovery;

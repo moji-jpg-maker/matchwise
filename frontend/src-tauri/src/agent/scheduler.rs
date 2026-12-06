@@ -50,6 +50,14 @@ impl AgentRuntime {
         *running = Some(Running { cancel, task });
     }
 
+    pub async fn is_running(&self) -> bool {
+        self.running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|worker| !worker.task.is_finished())
+    }
+
     pub async fn stop(&self) {
         let mut running = self.running.lock().await;
         if let Some(worker) = running.take() {
@@ -145,6 +153,14 @@ pub(crate) async fn scan(pool: &SqlitePool) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// One scan and one scheduler tick, for `matchwise daemon --once`.
+pub async fn run_once(pool: &SqlitePool) -> Result<(), String> {
+    if enabled(pool).await? {
+        scan(pool).await?;
+    }
+    tick_once(pool, &CancellationToken::new()).await
 }
 
 pub(super) async fn tick_once(pool: &SqlitePool, cancel: &CancellationToken) -> Result<(), String> {

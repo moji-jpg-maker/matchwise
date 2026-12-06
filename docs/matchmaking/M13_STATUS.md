@@ -28,3 +28,15 @@ Set `MATCHWISE_E2E_MODEL`, `MATCHWISE_E2E_MODEL_BASE` and `MATCHWISE_AI_API_KEY`
 For a real Telegram run, also set `MATCHWISE_TELEGRAM_TOKEN` for a dedicated bot with no other poller and no webhook, and use two test Telegram accounts. Run `cargo test -p matchwise --lib --offline phase_zero_live_sandbox -- --ignored --nocapture` and follow the prompts in order from the two accounts. The harness uses an isolated in-memory database and sends real messages to the participating chats.
 
 `matchwise doctor --config PATH --deep` checks an existing database and policy and sends one synthetic completion request and one test alert to the configured admin chat. Set `MATCHWISE_DB_KEY` for the database or use the existing desktop credential store. Read the named checks for skipped probes and failures.
+
+## Phase 1 — Headless daemon and provisioning
+
+**Built:** `matchwise provision` (DB + `data_dir/db.key` 0600 + admin token + AI config + L4 policy; consent only with `--accept-cloud-processing`), `matchwise daemon [--once] [--dry-run]` (flock single-instance, exit 75 if held; exit 78 on refused config; SIGTERM/SIGINT reverse-order shutdown), `runtime/recovery.rs` (orphaned `running` runs → `interrupted`, orphaned work cleared), config applied to `mm_agent_policy` as actor `operator` on every boot, `/healthz` (200 / 503 with named reasons), `Actor::Operator`, `[telegram].alerts` (admin_chat_id is an error while alerts are on), `db.key` honoured by doctor and daemon, packaging in `packaging/` (unit, sample config/env, runbook).
+
+**Verified (real run, bot @mmatchwise_bot, model gapgpt-deepseek-v4.1-flash, headless):** provision; `doctor --deep` all ok; daemon `/healthz` 200; second instance exits 75; `kill -9` then restart recovers and serves 200; SIGTERM clean stop; `--once` exits 0; `--dry-run`; malformed token exits 78. Unit tests for recovery, provisioning, config pass.
+
+**Found and fixed:** doctor's 1-token probe failed on reasoning models (empty `content`); probe now allows 64 tokens and accepts `reasoning_content`. `[ai].consent_version` default was 1 vs required 2.
+
+**Verified installed (this host, systemd):** `packaging/matchwise.service` installed, provisioned as `matchwise`, `doctor --deep` 7/7 ok (admin chat delivery confirmed), `/healthz` 200; `systemctl kill -s KILL` → systemd restarted the unit (new PID) and `/healthz` returned 200 after restart.
+
+**Not verified / claimed only:** `/healthz` has no bearer token yet (other endpoints are Phase 6); `model_calls_per_day`, cooldown and follow-up/close settings have no policy home yet (Phase 4/5).

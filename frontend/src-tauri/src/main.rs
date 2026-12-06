@@ -6,8 +6,8 @@
 use env_logger;
 use log;
 
-/// Only `doctor` exists in this build. Phase 1 adds `daemon`, `provision` and `ctl`.
-const COMMANDS: [&str; 1] = ["doctor"];
+/// Headless commands. `ctl` arrives with the admin API.
+const COMMANDS: [&str; 3] = ["doctor", "daemon", "provision"];
 
 fn main() {
     std::env::set_var("RUST_LOG", "info");
@@ -53,6 +53,27 @@ fn run_command() -> i32 {
             #[arg(long)]
             deep: bool,
         },
+        /// Run the agent and the Telegram bot as a service, without a window.
+        Daemon {
+            #[arg(long)]
+            config: Option<std::path::PathBuf>,
+            /// Perform exactly one scheduler tick, then exit.
+            #[arg(long)]
+            once: bool,
+            /// Validate and open everything, start nothing, send nothing.
+            #[arg(long)]
+            dry_run: bool,
+        },
+        /// Create the database and key, seed defaults, write AI settings and the autonomy policy. Safe to repeat.
+        Provision {
+            #[arg(long)]
+            config: Option<std::path::PathBuf>,
+            /// Record cloud-processing consent (the consent text is printed first).
+            #[arg(long)]
+            accept_cloud_processing: bool,
+            #[arg(long)]
+            level: Option<String>,
+        },
     }
 
     let args = std::env::args().skip(1);
@@ -60,6 +81,30 @@ fn run_command() -> i32 {
         Ok(Cli {
             command: Command::Doctor { config, deep },
         }) => app_lib::runtime::doctor::run_cli(config.as_deref(), deep),
+        Ok(Cli {
+            command:
+                Command::Daemon {
+                    config,
+                    once,
+                    dry_run,
+                },
+        }) => app_lib::runtime::headless::run_headless(app_lib::runtime::headless::Options {
+            config,
+            once,
+            dry_run,
+        }),
+        Ok(Cli {
+            command:
+                Command::Provision {
+                    config,
+                    accept_cloud_processing,
+                    level,
+                },
+        }) => app_lib::runtime::provision::run_cli(
+            config.as_deref(),
+            accept_cloud_processing,
+            level.as_deref(),
+        ),
         Err(error) => {
             let code = error.exit_code();
             let _ = error.print();

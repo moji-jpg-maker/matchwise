@@ -1,0 +1,21 @@
+[server]
+data_dir = "/var/lib/matchwise"
+admin_addr = "127.0.0.1:8787"
+admin_token_file = "/etc/matchwise/admin.token"
+
+[ai]
+provider = "openai_compatible"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4.1-mini"
+api_key_env = "MATCHWISE_AI_API_KEY"
+
+[telegram]
+token_env = "MATCHWISE_TELEGRAM_TOKEN"
+admin_chat_id = 0          # required while alerts = true
+alerts = true
+open_registration = true
+
+[autonomy]
+level = "l4"
+model_calls_per_hour = 120
+steps_per_run = 20

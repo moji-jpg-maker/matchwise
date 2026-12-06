@@ -1,0 +1,29 @@
+[Unit]
+Description=Matchwise unattended matchmaking daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=matchwise
+Group=matchwise
+EnvironmentFile=/etc/matchwise/matchwise.env
+ExecStart=/usr/local/bin/matchwise daemon --config /etc/matchwise/matchwise.toml
+Restart=always
+RestartSec=5
+SuccessExitStatus=0
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/matchwise
+MemoryMax=1G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -55,7 +55,7 @@ impl Default for Ai {
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4.1-mini".into(),
             api_key_env: "MATCHWISE_AI_API_KEY".into(),
-            consent_version: 1,
+            consent_version: crate::ai::settings::CLOUD_CONSENT_VERSION,
         }
     }
 }
@@ -68,6 +68,8 @@ pub struct Telegram {
     pub admin_chat_id: i64,
     pub open_registration: bool,
     pub max_registrations_per_day: u32,
+    /// Whether operational alerts go to the admin chat. The daemon refuses to start without a chat when on.
+    pub alerts: bool,
     /// Overridable so a test or a self-hosted Bot API server can be pointed at.
     pub api_base: String,
 }
@@ -80,6 +82,7 @@ impl Default for Telegram {
             admin_chat_id: 0,
             open_registration: true,
             max_registrations_per_day: 50,
+            alerts: true,
             api_base: "https://api.telegram.org".into(),
         }
     }
@@ -299,6 +302,9 @@ impl RuntimeConfig {
         }
         if let Some(value) = env_parse::<i64>(env, "MATCHWISE_TELEGRAM_ADMIN_CHAT_ID", issues) {
             self.telegram.admin_chat_id = value;
+        }
+        if let Some(value) = env_parse::<bool>(env, "MATCHWISE_TELEGRAM_ALERTS", issues) {
+            self.telegram.alerts = value;
         }
         if let Some(value) = env_parse::<bool>(env, "MATCHWISE_TELEGRAM_OPEN_REGISTRATION", issues)
         {
@@ -529,10 +535,17 @@ impl RuntimeConfig {
             Err(error) => issues.push(ConfigIssue::error("telegram_token_unreadable", error)),
         }
         if self.telegram.admin_chat_id == 0 {
-            issues.push(ConfigIssue::warning(
-                "admin_chat_unset",
-                "[telegram].admin_chat_id is 0; operational alerts and admin commands are disabled",
-            ));
+            if self.telegram.alerts {
+                issues.push(ConfigIssue::error(
+                    "admin_chat_unset",
+                    "[telegram].admin_chat_id is 0 while alerts are enabled; set it, or set alerts = false",
+                ));
+            } else {
+                issues.push(ConfigIssue::warning(
+                    "admin_chat_unset",
+                    "[telegram].admin_chat_id is 0; operational alerts and admin commands are disabled",
+                ));
+            }
         }
         if self.telegram.max_registrations_per_day == 0 {
             issues.push(ConfigIssue::warning(
@@ -632,6 +645,26 @@ pub fn env_from_process() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
+/// The database key kept next to the database by `matchwise provision` (mode 0600).
+pub fn db_key_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("db.key")
+}
+
+/// Makes the key in `data_dir/db.key` visible to the database layer when `MATCHWISE_DB_KEY` is not set.
+pub fn export_db_key_from_file(data_dir: &Path, env: &BTreeMap<String, String>) -> Result<(), String> {
+    if env_str(env, DB_KEY_ENV).is_some() {
+        return Ok(());
+    }
+    let file = db_key_file(data_dir);
+    if !file.exists() {
+        return Ok(());
+    }
+    let key = std::fs::read_to_string(&file)
+        .map_err(|error| format!("{} could not be read: {error}", file.display()))?;
+    std::env::set_var(DB_KEY_ENV, key.trim());
+    Ok(())
+}
+
 /// Whether the process environment carries a database key. `doctor` reports its presence, never its value.
 pub fn has_database_key(env: &BTreeMap<String, String>) -> bool {
     env_str(env, DB_KEY_ENV).is_some()
@@ -658,6 +691,7 @@ mod tests {
         assert_eq!(config.server.data_dir, PathBuf::from("/var/lib/matchwise"));
         assert_eq!(config.server.admin_addr, "127.0.0.1:8787");
         assert_eq!(config.ai.provider, "openai_compatible");
+        assert_eq!(config.ai.consent_version, crate::ai::settings::CLOUD_CONSENT_VERSION);
         assert_eq!(config.ai.model, "gpt-4.1-mini");
         assert_eq!(config.ai.api_key_env, "MATCHWISE_AI_API_KEY");
         assert_eq!(config.telegram.token_env, "MATCHWISE_TELEGRAM_TOKEN");
@@ -739,7 +773,8 @@ model_calls_per_hour = 40
 
     #[test]
     fn a_cloud_provider_needs_consent_and_a_key() {
-        let config = RuntimeConfig::default();
+        let mut config = RuntimeConfig::default();
+        config.ai.consent_version = 0;
         let issues = config.validate(&env(&[]));
         assert!(
             codes(&issues).contains(&"cloud_consent_missing"),

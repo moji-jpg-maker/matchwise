@@ -258,7 +258,14 @@ async fn check_database(
     let supplied = env
         .get(DB_KEY_ENV)
         .map(|value| value.trim().to_lowercase())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let file = path.parent().map(config::db_key_file)?;
+            std::fs::read_to_string(file)
+                .ok()
+                .map(|text| text.trim().to_lowercase())
+                .filter(|text| !text.is_empty())
+        });
     if let Some(key) = &supplied {
         if !valid_key(key) {
             return Some(Check {
@@ -532,7 +539,7 @@ async fn probe_model(
                 "model": model,
                 "messages": [{"role": "user", "content": "Reply with OK."}],
                 "stream": false,
-                "options": {"temperature": 0, "num_predict": 1}
+                "options": {"temperature": 0, "num_predict": 16}
             }),
             vec![],
         ),
@@ -540,7 +547,7 @@ async fn probe_model(
             format!("{base}/v1/messages"),
             json!({
                 "model": model,
-                "max_tokens": 1,
+                "max_tokens": 64,
                 "temperature": 0,
                 "messages": [{"role": "user", "content": "Reply with OK."}]
             }),
@@ -559,7 +566,8 @@ async fn probe_model(
                 json!({
                     "model": model,
                     "messages": [{"role": "user", "content": "Reply with OK."}],
-                    "max_tokens": 1,
+                    // Reasoning models spend this budget on their reasoning before writing content.
+                    "max_tokens": 64,
                     "temperature": 0
                 }),
                 headers,
@@ -573,7 +581,7 @@ async fn probe_model(
             let (status, detail) = match answer.status {
                 200..=299
                     if completion_text(provider, &answer.body)
-                        .is_some_and(|text| !text.is_empty()) =>
+                        .is_some() =>
                 {
                     (
                         Status::Ok,
@@ -828,13 +836,19 @@ fn check_clock(remote: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Check {
     }
 }
 
+/// The text the provider produced. A reasoning model that spent the whole probe budget thinking still proves the
+/// endpoint, key and model work, so its `reasoning_content` counts as an answer.
 fn completion_text<'a>(provider: &str, body: &'a Value) -> Option<&'a str> {
-    body.pointer(match provider {
+    let pointer = match provider {
         "ollama" => "/message/content",
         "anthropic" => "/content/0/text",
         _ => "/choices/0/message/content",
-    })
-    .and_then(Value::as_str)
+    };
+    body.pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .or_else(|| body.pointer("/choices/0/message/reasoning_content").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
 }
 
 fn telegram_ok(answer: &Answer) -> bool {

@@ -24,6 +24,8 @@ use std::collections::BTreeMap;
 pub enum Actor {
     Matchmaker,
     System,
+    /// A person acting through the unattended runtime (`matchwise provision`, the config file, the admin API).
+    Operator,
     Agent { run_id: i64 },
 }
 
@@ -39,6 +41,7 @@ impl Actor {
         match self {
             Actor::Matchmaker => "matchmaker".to_string(),
             Actor::System => "system".to_string(),
+            Actor::Operator => "operator".to_string(),
             Actor::Agent { run_id } => format!("agent:{run_id}"),
         }
     }
@@ -47,6 +50,7 @@ impl Actor {
         match text {
             "matchmaker" => Some(Actor::Matchmaker),
             "system" => Some(Actor::System),
+            "operator" => Some(Actor::Operator),
             other => other.strip_prefix("agent:")?.parse().ok().map(|run_id| Actor::Agent { run_id }),
         }
     }

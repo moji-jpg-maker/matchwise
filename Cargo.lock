@@ -3557,6 +3557,7 @@ dependencies = [
  "infer 0.15.0",
  "keyring",
  "lazy_static",
+ "libc",
  "libsqlite3-sys",
  "log",
  "matchmaking-core",
