@@ -1506,7 +1506,8 @@ fn agent_prompt_limits_actions_and_labels_observations_untrusted() {
     assert!(prompt.contains("Use get_profile_redacted requestable_fields to request_info"));
     assert!(prompt.contains("Candidate answers become extraction suggestions, never Interest"));
     assert!(prompt.contains("Proposed actions have NOT executed"));
-    assert!(prompt.contains("approve eligible pairs or reject pairs with a nonempty reason"));
+    assert!(prompt.contains("then transition_match to reviewed, then to approved"));
+    assert!(prompt.contains("Reject pairs with a nonempty reason"));
     assert!(prompt.contains("separate RuleOverride permission"));
     for tool in crate::agent::protocol::TOOLS {
         assert!(prompt.contains(tool.name));
