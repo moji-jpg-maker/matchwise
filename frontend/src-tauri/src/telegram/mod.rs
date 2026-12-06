@@ -4,6 +4,7 @@
 //! Privacy boundary: profile data stays in the local encrypted database, but everything sent to or received from
 //! Telegram passes through Telegram's servers. The bot therefore never displays stored sensitive fields, shares
 //! contact details, or reveals scores, rules or other people's data beyond a matchmaker-approved introduction card.
+pub(crate) mod admin;
 pub mod api;
 pub(crate) mod agent_message;
 pub mod commands;
@@ -11,6 +12,7 @@ pub mod engine;
 pub(crate) mod follow_up;
 pub mod notify;
 pub mod render;
+pub mod supervisor;
 pub mod repo;
 pub mod types;
 pub mod worker;

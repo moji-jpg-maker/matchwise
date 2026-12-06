@@ -40,3 +40,45 @@ For a real Telegram run, also set `MATCHWISE_TELEGRAM_TOKEN` for a dedicated bot
 **Verified installed (this host, systemd):** `packaging/matchwise.service` installed, provisioned as `matchwise`, `doctor --deep` 7/7 ok (admin chat delivery confirmed), `/healthz` 200; `systemctl kill -s KILL` → systemd restarted the unit (new PID) and `/healthz` returned 200 after restart.
 
 **Not verified / claimed only:** `/healthz` has no bearer token yet (other endpoints are Phase 6); `model_calls_per_day`, cooldown and follow-up/close settings have no policy home yet (Phase 4/5).
+
+## Phase 2 — Always-on Telegram control plane
+
+**Built:** supervisor state machine (stopped, starting, running, backoff, fatal; backoff 1s to 60s; restart after any worker exit; 30s pause on 409; 401 is fatal), `mm_telegram_updates` ledger (claim, handle, done, then send; 3 attempts, then set aside) so replays after a restart never double-send, 403 handling (notifications off, `blocked_users`), 429 handling (`retry_after`, one retry), admin chat commands `/status /pause /resume /spend /digest /veto <run_id>` accepted only from `admin_chat_id` in a private chat (pause and resume audited as `operator`), alerts deduplicated to once per hour via `mm_meta` (`alert_at:<key>`) for invalid token, blocked users, 429, 409, pause, closed AI gate, 5 failed runs, plus a daily digest at 09:00 UTC. `/healthz` reports `telegram_*` reasons; `/metrics` exposes `matchwise_telegram_*`.
+
+**Found and fixed:** the headless daemon never started the agent runtime, so `/healthz` stayed `agent_stopped`; `headless.rs` now starts it. The Phase 0 deep-doctor test expected `max_tokens == 1` after the probe moved to 64.
+
+**Verified live (sandbox bot @mmmatchwise_bot, dummy model):** supervisor reaches `running`, `/metrics` serves the telegram series, `/healthz` ok after the fix.
+
+**Unit/integration tested only:** replay idempotency, poison updates, admin-only pause, blocked user, supervisor restart, 409 alert, fatal 401 with a single alert.
+
+**Not yet verified live (needs a human at the Telegram account):** `kill -9` mid-poll with no lost or duplicated update; `/pause` stopping model calls within one tick; a blocked bot producing exactly one alert. Sandbox alert delivery returned "chat not found" until the admin account sends `/start` to the bot.
+
+**Open:** `cargo test --lib` had 2 failures not from Phase 2: `ai::tests::agent_prompt_limits_actions_and_labels_observations_untrusted` (stale assertion against the current system prompt, fixed in the Phase 2 branch by matching the rewritten prompt) and, before the fix here, the deep-doctor test. The production service still runs the pre-Phase-2 build; deploying needs sudo. Live `admin_chat_id` is not the test account. The model circuit breaker and the full metrics set are Phase 6.
+
+**Live checks (sandbox bot, account 5253123094):** `/start`, `/pause`, `/resume` were processed (3 updates). After `kill -9` and a restart, `/healthz` was ok and 0 updates were replayed. Still not verified live: model calls stopping within one tick of `/pause` (dummy model), blocked-bot single alert, 409 conflict.
+
+**Live check, blocked bot (sandbox bot, candidate 8885932634, admin 5253123094):** after the candidate blocked the bot, the first queued send returned 403 and `matchwise_telegram_blocked_users` went to 1. Over more than a minute of polling it stayed at 1 with no retry storm, and the admin account received exactly one alert ("1 candidate(s) blocked the bot; messaging them has stopped."), confirmed by the operator. Agent-level test `admin_pause_stops_the_agent_tick_before_any_model_call_and_resume_keeps_the_work` added; it does not prove the pause check alone is what stops the tick, because its pool has no AI gate.
+
+**Still not verified live:** 409 conflict, pause with a real model, production deploy. Three `#[ignore]` sandbox helpers (`sandbox_*` in `telegram/tests.rs`) remain for repeat runs.
+
+**Live check, 409 conflict (sandbox bot):** a rival `getUpdates` poll on the same token produced a 409, `matchwise_telegram_conflicts` rose to 1, the daemon stayed up and in `running`, and the admin account received the conflict alert (confirmed by the operator).
+
+**Live check, pause with a real model (sandbox DB, cloud consent recorded by the operator via `provision --accept-cloud-processing`, synthetic profiles only, model gapgpt-deepseek-v4.1-flash):** with work queued at L4, model calls rose 9 to 14 over 2 runs. After `/pause` from the admin chat the policy was paused and the count stayed at 14. A second synthetic profile queued while paused produced no calls and no new runs (flat at 14 for about a minute). After `/resume` the agent picked it up: calls 14 to 20 and runs 2 to 4.
+
+**Caveat:** `mm_agent_runs.stop_reason` does not exist yet (Phase 4), so run outcomes were not inspected. The first pause test alone was not conclusive because the agent might have finished by itself; the queued-while-paused and resume steps close that gap.
+
+**Phase 2 live exit checks:** replay after `kill -9` (no replay), `/pause` stops model calls, blocked bot (one alert, no retry storm), 409 conflict (counter, alert, no crash) are all verified. Not done: production deploy.
+
+**Production deploy (this host, systemd):** the Phase 2 build is installed at `/usr/local/bin/matchwise`; `/healthz` ok, `matchwise_telegram_up 1`, state `running`, bot `@mmatchwise_bot`. `admin_chat_id` changed to 5253123094 at the operator's request (previous file saved as `matchwise.toml.bak-20261206`). Deploy tooling: `packaging/deploy.sh` (stop, back up `/var/lib/matchwise`, swap the binary, wait for `/healthz`, roll back on failure) and the `matchwise-deploy` skill.
+
+**What the first attempt taught us:** the live bot token had been replaced, so Telegram returned 401. The new build correctly went `telegram_fatal`, `/healthz` failed and the script rolled back automatically. The old build then crash-looped on the same token until the operator supplied a new one, which was written to `matchwise.env` (0600, not printed). Fixed in `deploy.sh`: the binary check used `--help`, which started the desktop app and hung; it now uses `ldd`.
+
+**Not verified after deploy:** an alert reaching 5253123094 from the production bot, and a production `/pause` round trip (needs 5253123094 to message `@mmatchwise_bot`).
+
+**Production round trip (live bot @mmatchwise_bot, admin 5253123094):** the operator sent `/status`, `/pause` and `/resume`; the daemon's processed-updates counter went to 3, `/healthz` stayed ok, the bot stayed `running` with no blocked users or conflicts. The reply content was confirmed by the operator only; I did not read the paused state from the database.
+
+**Production round trip, replies confirmed by transcript from the operator:** `/status` returned L4Autonomous, not paused, AI gate open, Telegram running, 0 runs in progress, 0 outbox pending; `/pause` returned "Paused. No further model calls will start."; `/resume` returned "Resumed." Phase 2 is verified live on the production bot.
+
+**Test suite after deploy:** `cargo test --lib` gave 572 passed, 1 failed, 10 ignored (the ignored ones include the `sandbox_*` live helpers). The one failure was `ai::tests::agent_prompt_limits_actions_and_labels_observations_untrusted`, a stale assertion against the system prompt in `agent/protocol.rs`; it was not caused by Phase 2. The assertion now matches the rewritten prompt (approve via transitions, reject with a reason), and the suite is 573 passed, 0 failed, 10 ignored.
+
+**Phase 2 status:** built, deployed and verified live on the production bot (`@mmatchwise_bot`). Open items: the leftover `/var/lib/matchwise.failed-20261206T182243Z` copy (delete when the operator agrees; needs sudo) and revoking the tokens, model key and sudo password that were shared in chat. The stale prompt test is fixed.

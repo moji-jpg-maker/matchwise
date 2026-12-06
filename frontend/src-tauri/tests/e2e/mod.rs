@@ -204,7 +204,7 @@ async fn phase_zero_deep_doctor() {
     assert!(wire
         .requests
         .iter()
-        .any(|(method, body)| method == "/chat/completions" && body["max_tokens"] == 1));
+        .any(|(method, body)| method == "/chat/completions" && body["max_tokens"] == 64));
     assert!(wire
         .requests
         .iter()

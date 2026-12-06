@@ -1952,3 +1952,260 @@ async fn request_info_cancellation_validation_and_budget() {
     assert_eq!(suggestions.len(), 1);
     assert_eq!(suggestions[0].field, "age");
 }
+
+// ------------------------------------------------------------------ phase 2: supervision and idempotency
+
+use super::supervisor::{next_backoff, Supervisor, SupervisorConfig};
+use super::worker::{Ctx, SupState};
+
+#[derive(Default)]
+struct ScriptApi {
+    sent: Mutex<Vec<(i64, String)>>,
+    me: Mutex<Vec<Result<BotInfo, TgError>>>,
+    polls: Mutex<Vec<Result<Vec<Update>, TgError>>>,
+    send_error: Mutex<Option<TgError>>,
+}
+
+#[async_trait]
+impl TelegramApi for ScriptApi {
+    async fn get_me(&self) -> Result<BotInfo, TgError> {
+        let mut me = self.me.lock().unwrap();
+        if me.is_empty() { Ok(BotInfo { id: 1, username: "script_bot".into() }) } else { me.remove(0) }
+    }
+    async fn get_updates(&self, _o: i64, _t: u32) -> Result<Vec<Update>, TgError> {
+        let next = { let mut p = self.polls.lock().unwrap(); if p.is_empty() { None } else { Some(p.remove(0)) } };
+        match next {
+            Some(r) => r,
+            None => { tokio::time::sleep(Duration::from_millis(50)).await; Ok(vec![]) }
+        }
+    }
+    async fn send_message(&self, chat_id: i64, html: &str, _k: Option<&Keyboard>) -> Result<i64, TgError> {
+        if let Some(e) = self.send_error.lock().unwrap().clone() { return Err(e); }
+        self.sent.lock().unwrap().push((chat_id, html.to_string()));
+        Ok(1)
+    }
+    async fn answer_callback(&self, _i: &str, _t: Option<&str>) -> Result<(), TgError> { Ok(()) }
+    async fn edit_markup(&self, _c: i64, _m: i64, _k: Option<&Keyboard>) -> Result<(), TgError> { Ok(()) }
+    async fn set_commands(&self) -> Result<(), TgError> { Ok(()) }
+    async fn get_file(&self, _f: &str) -> Result<FileInfo, TgError> { Err(TgError::BadRequest("none".into())) }
+    async fn download_file(&self, _f: &FileInfo) -> Result<Vec<u8>, TgError> { Err(TgError::BadRequest("none".into())) }
+}
+
+fn ctx(admin: i64) -> Ctx {
+    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default() }
+}
+
+fn numbered(update_id: i64, chat: i64, text: &str) -> Update {
+    let mut u = msg(chat, text);
+    u.update_id = update_id;
+    u
+}
+
+async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if ok() { return; }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn fast(admin: i64) -> SupervisorConfig {
+    let mut c = SupervisorConfig::new(admin, true);
+    c.backoff_initial = Duration::from_millis(10);
+    c.backoff_max = Duration::from_millis(40);
+    c.watch_interval = Duration::from_millis(10);
+    c.check_interval = Duration::from_millis(10);
+    c
+}
+
+#[test]
+fn backoff_doubles_to_the_cap() {
+    let max = Duration::from_secs(60);
+    let mut d = Duration::from_secs(1);
+    let mut seen = vec![];
+    for _ in 0..8 { seen.push(d.as_secs()); d = next_backoff(d, max); }
+    assert_eq!(seen, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+}
+
+#[tokio::test]
+async fn an_update_is_handled_once_even_if_delivered_again() {
+    let pool = test_pool().await;
+    let api = ScriptApi::default();
+    let c = ctx(0);
+    super::worker::process_update(&pool, &api, numbered(500, 100, "hello"), &c).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(500, 100, "hello"), &c).await.unwrap();
+    assert_eq!(api.sent.lock().unwrap().len(), 1, "the replay must not answer again");
+}
+
+#[tokio::test]
+async fn an_update_claimed_but_never_finished_is_retried_then_set_aside() {
+    let pool = test_pool().await;
+    assert_eq!(repo::claim_update(&pool, 7).await.unwrap(), repo::Claim::Fresh);
+    assert_eq!(repo::claim_update(&pool, 7).await.unwrap(), repo::Claim::Retry);
+    assert_eq!(repo::claim_update(&pool, 7).await.unwrap(), repo::Claim::Retry);
+    assert_eq!(repo::claim_update(&pool, 7).await.unwrap(), repo::Claim::Done, "a poison update stops replaying");
+    assert_eq!(repo::claim_update(&pool, 8).await.unwrap(), repo::Claim::Fresh);
+    repo::finish_update(&pool, 8).await.unwrap();
+    assert_eq!(repo::claim_update(&pool, 8).await.unwrap(), repo::Claim::Done);
+}
+
+#[tokio::test]
+async fn only_the_admin_chat_can_pause_and_resume() {
+    let pool = test_pool().await;
+    let api = ScriptApi::default();
+    let c = ctx(900);
+    super::worker::process_update(&pool, &api, numbered(1, 100, "/pause"), &c).await.unwrap();
+    assert!(!crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused, "a stranger cannot pause");
+    super::worker::process_update(&pool, &api, numbered(2, 900, "/pause"), &c).await.unwrap();
+    assert!(crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused);
+    super::worker::process_update(&pool, &api, numbered(3, 900, "/resume"), &c).await.unwrap();
+    assert!(!crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused);
+    let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_audit_log WHERE actor='operator' AND action IN ('agent_paused','agent_resumed')").fetch_one(&pool).await.unwrap();
+    assert_eq!(audited, 2);
+}
+
+#[tokio::test]
+async fn a_reply_to_a_user_who_blocked_the_bot_stops_further_messages() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("A"))]).await;
+    link(&pool, "p1", 100).await;
+    let api = ScriptApi::default();
+    *api.send_error.lock().unwrap() = Some(TgError::Forbidden);
+    let c = ctx(0);
+    super::worker::process_update(&pool, &api, numbered(10, 100, "/status"), &c).await.unwrap();
+    assert!(!repo::link_by_profile(&pool, "p1").await.unwrap().unwrap().notifications_enabled);
+    assert_eq!(c.status.lock().unwrap().blocked_users, 1);
+}
+
+#[tokio::test]
+async fn the_supervisor_restarts_after_a_failed_start_and_reaches_running() {
+    let pool = test_pool().await;
+    let api = Arc::new(ScriptApi::default());
+    api.me.lock().unwrap().extend([Err(TgError::Network("down".into())), Err(TgError::Network("down".into()))]);
+    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup"), fast(0));
+    wait_for("running", || sup.state() == SupState::Running).await;
+    sup.stop().await;
+    assert_eq!(sup.state(), SupState::Stopped);
+}
+
+#[tokio::test]
+async fn the_supervisor_restarts_a_worker_that_died_and_alerts_once_for_a_conflict_flood() {
+    let pool = test_pool().await;
+    let api = Arc::new(ScriptApi::default());
+    api.polls.lock().unwrap().push(Err(TgError::Conflict));
+    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup2"), fast(900));
+    wait_for("conflict alert", || api.sent.lock().unwrap().iter().any(|(c, t)| *c == 900 && t.contains("polling this bot"))).await;
+    assert_eq!(sup.runtime().status().conflicts, 1);
+    sup.stop().await;
+    let alerts = api.sent.lock().unwrap().iter().filter(|(_, t)| t.contains("polling this bot")).count();
+    assert_eq!(alerts, 1);
+}
+
+#[tokio::test]
+async fn a_revoked_token_is_fatal_and_alerts_exactly_once() {
+    let pool = test_pool().await;
+    let api = Arc::new(ScriptApi::default());
+    api.polls.lock().unwrap().push(Err(TgError::Unauthorized));
+    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup3"), fast(900));
+    wait_for("fatal", || sup.state() == SupState::Fatal).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let alerts = api.sent.lock().unwrap().iter().filter(|(c, t)| *c == 900 && t.contains("rejected the bot token")).count();
+    assert_eq!(alerts, 1, "no retry storm, one alert");
+    sup.stop().await;
+}
+
+#[tokio::test]
+async fn admin_pause_stops_the_agent_tick_before_any_model_call_and_resume_keeps_the_work() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara Karimi"))]).await;
+    sqlx::query("UPDATE mm_profiles SET status='active' WHERE id='p1'").execute(&pool).await.unwrap();
+    let policy = matchmaking_core::autonomy::AutonomyPolicy::preset(matchmaking_core::autonomy::Level::L4Autonomous);
+    crate::mm::autonomy_repo::AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    crate::agent::scheduler::scan(&pool).await.unwrap();
+    let api = ScriptApi::default();
+    let c = ctx(900);
+    super::worker::process_update(&pool, &api, numbered(1, 900, "/pause"), &c).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    crate::agent::scheduler::tick_once(&pool, &cancel).await.unwrap();
+    let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_model_calls").fetch_one(&pool).await.unwrap();
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_runs").fetch_one(&pool).await.unwrap();
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work").fetch_one(&pool).await.unwrap();
+    assert_eq!((calls, runs, work), (0, 0, 1));
+    super::worker::process_update(&pool, &api, numbered(2, 900, "/resume"), &c).await.unwrap();
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work").fetch_one(&pool).await.unwrap();
+    assert_eq!(work, 1);
+}
+
+async fn sandbox_pool() -> (crate::database::manager::DatabaseManager, SqlitePool) {
+    let path = std::env::var("MW_SANDBOX_CONFIG").expect("MW_SANDBOX_CONFIG");
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let loaded = crate::runtime::config::load(Some(std::path::Path::new(&path)), &env);
+    let config = loaded.config;
+    crate::runtime::config::export_db_key_from_file(&config.server.data_dir, &env).unwrap();
+    let manager = crate::runtime::provision::open_and_seed(&config).await.unwrap();
+    let pool = manager.pool().clone();
+    (manager, pool)
+}
+
+#[tokio::test]
+#[ignore]
+async fn sandbox_seed_blocked_bot_candidate() {
+    let (manager, pool) = sandbox_pool().await;
+    make_profile(&pool, "blocktest", &[("full_name", txt("Block Test"))]).await;
+    let invite = repo::create_invite(&pool, "blocktest").await.unwrap();
+    println!("INVITE {}", invite.code);
+    let _ = manager.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sandbox_enqueue_for_blocked_bot_candidate() {
+    let (manager, pool) = sandbox_pool().await;
+    for n in 0..3 {
+        repo::enqueue(&pool, "blocktest", "note", &format!("blocked-bot check {n}"), None, None).await.unwrap();
+    }
+    println!("ENQUEUED 3");
+    let _ = manager.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sandbox_show_blocked_bot_candidate_link() {
+    let (manager, pool) = sandbox_pool().await;
+    let link = repo::link_by_profile(&pool, "blocktest").await.unwrap();
+    println!("LINK chat={:?} consented={:?}", link.as_ref().map(|l| l.chat_id), link.as_ref().map(|l| l.consented));
+    let _ = manager.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sandbox_seed_agent_work() {
+    let (manager, pool) = sandbox_pool().await;
+    let probe = std::env::var("MW_PROBE_ID").unwrap_or_else(|_| "agentprobe".into());
+    let mut profile = Profile::new(&probe);
+    profile.set("full_name", txt("Synthetic Probe"), Provenance::Matchmaker);
+    crate::mm::intake_repo::IntakeRepo::insert_profile_with_note(&pool, &profile, &format!("{probe}-batch"), "Synthetic test person, 30 years old, likes hiking and cooking, looking for a calm partner.", "probe").await.unwrap();
+    crate::agent::scheduler::enqueue_batch(&pool, &format!("{probe}-batch")).await.unwrap();
+    println!("SEEDED");
+    let _ = manager.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sandbox_count_model_calls() {
+    let (manager, pool) = sandbox_pool().await;
+    let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_model_calls").fetch_one(&pool).await.unwrap();
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_runs").fetch_one(&pool).await.unwrap();
+    println!("CALLS {calls} RUNS {runs}");
+    let _ = manager.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn sandbox_show_run_state() {
+    let (manager, pool) = sandbox_pool().await;
+    let paused = crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused;
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT status, stop_reason FROM mm_agent_runs ORDER BY rowid").fetch_all(&pool).await.unwrap_or_default();
+    println!("STATE paused={paused} runs={rows:?}");
+    let _ = manager.cleanup().await;
+}

@@ -12,6 +12,8 @@ pub enum TgError {
     Unauthorized,
     /// The user blocked the bot or deleted the chat (HTTP 403).
     Forbidden,
+    /// Another process is polling this bot with the same token (HTTP 409).
+    Conflict,
     /// Too many requests; wait this long.
     RateLimited { retry_after_secs: u64 },
     /// Telegram rejected the request itself; retrying will not help.
@@ -26,6 +28,7 @@ impl std::fmt::Display for TgError {
         match self {
             TgError::Unauthorized => write!(f, "Telegram rejected the bot token"),
             TgError::Forbidden => write!(f, "the person blocked the bot or left the chat"),
+            TgError::Conflict => write!(f, "another process is polling this bot"),
             TgError::RateLimited { retry_after_secs } => write!(f, "rate limited, retry in {retry_after_secs}s"),
             TgError::BadRequest(m) => write!(f, "Telegram rejected the request: {m}"),
             TgError::Network(m) => write!(f, "network problem: {m}"),
@@ -113,6 +116,7 @@ impl HttpTelegramApi {
         Err(match code {
             401 => TgError::Unauthorized,
             403 => TgError::Forbidden,
+            409 => TgError::Conflict,
             429 => TgError::RateLimited {
                 retry_after_secs: json.pointer("/parameters/retry_after").and_then(|v| v.as_u64()).unwrap_or(5),
             },

@@ -35,6 +35,8 @@ pub struct FlushStats {
     pub failed: usize,
     pub retried: usize,
     pub cancelled: usize,
+    pub blocked: usize,
+    pub rate_limited: usize,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -170,17 +172,19 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<Fl
                 repo::mark_failed(pool, row.id, "the person blocked the bot", None).await.map_err(err)?;
                 repo::set_notifications(pool, &row.profile_id, false).await.map_err(err)?;
                 stats.failed += 1;
+                stats.blocked += 1;
             }
             Err(TgError::RateLimited { retry_after_secs }) => {
                 repo::mark_failed(pool, row.id, "rate limited", Some(retry_after_secs as i64 + 1)).await.map_err(err)?;
                 stats.retried += 1;
+                stats.rate_limited += 1;
                 break; // the whole bot is being throttled: try again on the next round
             }
             Err(TgError::BadRequest(m)) => {
                 repo::mark_failed(pool, row.id, &m, None).await.map_err(err)?;
                 stats.failed += 1;
             }
-            Err(e @ (TgError::Network(_) | TgError::Other(_))) => {
+            Err(e @ (TgError::Network(_) | TgError::Other(_) | TgError::Conflict)) => {
                 if row.attempts + 1 >= MAX_ATTEMPTS {
                     repo::mark_failed(pool, row.id, &e.to_string(), None).await.map_err(err)?;
                     stats.failed += 1;
@@ -200,23 +204,60 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<Fl
     Ok(stats)
 }
 
-/// Update ids are persisted so a restart does not process the same update twice.
-async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, update: Update) {
+#[derive(Clone)]
+pub(super) struct Ctx {
+    pub status: Arc<Mutex<RuntimeStatus>>,
+    pub admin_chat_id: i64,
+    pub state: SharedState,
+}
+
+/// Handle one update at most once. The update is claimed in `mm_telegram_updates` first and marked done as soon as
+/// the handler has returned and before any reply goes out: a crash while handling replays the handler (nothing was
+/// sent yet), a crash while replying never replays, so nobody receives a reply twice. Err means the ledger itself
+/// failed and the update must not be skipped.
+pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, update: Update, ctx: &Ctx) -> Result<(), String> {
+    let id = update.update_id;
+    match repo::claim_update(pool, id).await.map_err(err)? {
+        repo::Claim::Done => {
+            log::debug!("update {id} was already handled; skipped");
+            return Ok(());
+        }
+        repo::Claim::Fresh | repo::Claim::Retry => {}
+    }
     let chat = update.message.as_ref().map(|m| m.chat.id).or_else(|| update.callback_query.as_ref().map(|c| c.from.id));
-    let replies = match engine::handle_update(pool, update).await {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("Telegram update failed: {e}");
-            chat.map(|c| vec![Reply::text(c, "Sorry, something went wrong on my side. Please try again in a moment.")]).unwrap_or_default()
-        }
-    };
-    for r in &replies {
-        if let Err(e) = perform(api, r).await {
-            // cosmetic failures (a toast, tidying buttons) are not worth a warning
-            if matches!(r, Reply::Send { .. }) {
-                log::warn!("could not send a reply: {e}");
+    let replies = match super::admin::intercept(pool, &update, ctx).await {
+        Some(replies) => replies,
+        None => match engine::handle_update(pool, update).await {
+            Ok(r) => r,
+            Err(e) => {
+                log::error!("Telegram update failed: {e}");
+                chat.map(|c| vec![Reply::text(c, "Sorry, something went wrong on my side. Please try again in a moment.")]).unwrap_or_default()
             }
+        },
+    };
+    repo::finish_update(pool, id).await.map_err(err)?;
+    for r in &replies {
+        deliver_reply(pool, api, r, ctx).await;
+    }
+    Ok(())
+}
+
+async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
+    let mut result = perform(api, reply).await;
+    if let Err(TgError::RateLimited { retry_after_secs }) = result {
+        touch(&ctx.status, |s| s.rate_limited += 1);
+        tokio::time::sleep(Duration::from_secs(retry_after_secs.min(30) + 1)).await;
+        result = perform(api, reply).await;
+    }
+    let Err(e) = result else { return };
+    match (&e, reply) {
+        (TgError::Forbidden, Reply::Send { chat_id, .. }) => {
+            // The person blocked the bot: no more messages to them, and one count for the operator alert.
+            let _ = repo::set_notifications_by_chat(pool, *chat_id, false).await;
+            touch(&ctx.status, |s| s.blocked_users += 1);
         }
+        (_, Reply::Send { .. }) => log::warn!("could not send a reply: {e}"),
+        _ => {}
     }
 }
 
@@ -228,6 +269,11 @@ pub struct RuntimeStatus {
     pub last_activity: Option<String>,
     pub processed_updates: u64,
     pub sent_messages: u64,
+    pub blocked_users: u64,
+    pub rate_limited: u64,
+    pub conflicts: u64,
+    /// The token was rejected: restarting cannot help.
+    pub fatal_auth: bool,
     /// Identifies the run that wrote this status. Tasks carry the id they were started with so a task that
     /// outlives the 5 s join timeout cannot mark a newer run as stopped.
     #[serde(skip)]
@@ -275,14 +321,56 @@ impl Drop for RunGuard {
 pub struct TelegramRuntime {
     running: tokio::sync::Mutex<Option<Running>>,
     status: Arc<Mutex<RuntimeStatus>>,
+    state: SharedState,
 }
+
+/// Where the supervisor is in its life cycle. The desktop app never sets it and leaves it `Stopped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SupState {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Backoff,
+    Fatal,
+}
+
+impl SupState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SupState::Stopped => "stopped",
+            SupState::Starting => "starting",
+            SupState::Running => "running",
+            SupState::Backoff => "backoff",
+            SupState::Fatal => "fatal",
+        }
+    }
+}
+
+pub type SharedState = Arc<Mutex<SupState>>;
 
 impl TelegramRuntime {
     pub fn status(&self) -> RuntimeStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    pub fn sup_state(&self) -> SupState {
+        self.state.lock().map(|s| *s).unwrap_or_default()
+    }
+
+    pub(super) fn set_sup_state(&self, next: SupState) {
+        if let Ok(mut s) = self.state.lock() {
+            *s = next;
+        }
+    }
+
     pub async fn start(&self, pool: SqlitePool, api: Arc<dyn TelegramApi>, photos_dir: PathBuf) -> Result<BotInfo, String> {
+        self.start_with(pool, api, photos_dir, 0).await.map_err(|e| e.to_string())
+    }
+
+    /// `admin_chat_id` is the one chat that may use the operator commands; 0 turns them off.
+    pub async fn start_with(&self, pool: SqlitePool, api: Arc<dyn TelegramApi>, photos_dir: PathBuf, admin_chat_id: i64) -> Result<BotInfo, TgError> {
         let mut guard = self.running.lock().await;
         if let Some(running) = guard.as_ref() {
             // A revoked token ends the poll loop on its own, which leaves a dead handle behind while the
@@ -292,7 +380,7 @@ impl TelegramRuntime {
             let stopped = self.status.lock().map(|s| !s.running).unwrap_or(false);
             let dead = stopped || running.tasks.iter().any(|t| t.is_finished());
             if !dead {
-                return Err("The bot is already running".into());
+                return Err(TgError::Other("The bot is already running".into()));
             }
             if let Some(r) = guard.take() {
                 r.cancel.cancel();
@@ -301,16 +389,17 @@ impl TelegramRuntime {
                 }
             }
         }
-        let me = api.get_me().await.map_err(|e| e.to_string())?;
+        let me = api.get_me().await?;
         let _ = api.set_commands().await; // cosmetic
-        repo::set_meta(&pool, "telegram_bot_username", &me.username).await.map_err(err)?;
+        repo::set_meta(&pool, "telegram_bot_username", &me.username).await.map_err(|e| TgError::Other(e.to_string()))?;
         let run = self.status.lock().map(|s| s.run).unwrap_or(0) + 1;
         if let Ok(mut s) = self.status.lock() {
             *s = RuntimeStatus { running: true, bot_username: Some(me.username.clone()), run, ..Default::default() };
         }
         let cancel = CancellationToken::new();
         let store = PhotoStore::new(photos_dir);
-        let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store, cancel.clone(), self.status.clone(), run));
+        let ctx = Ctx { status: self.status.clone(), admin_chat_id, state: self.state.clone() };
+        let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store, cancel.clone(), ctx, run));
         let outbox = tokio::spawn(outbox_loop(pool, api, cancel.clone(), self.status.clone(), run));
         *guard = Some(Running { cancel, tasks: vec![poll, outbox] });
         Ok(me)
@@ -341,7 +430,11 @@ async fn sleep_or_cancel(cancel: &CancellationToken, d: Duration) -> bool {
     tokio::select! { _ = cancel.cancelled() => true, _ = tokio::time::sleep(d) => false }
 }
 
-async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStore, cancel: CancellationToken, status: Arc<Mutex<RuntimeStatus>>, run: u64) {
+/// How long polling pauses when Telegram reports another process polling with the same token (HTTP 409).
+pub const CONFLICT_PAUSE: Duration = Duration::from_secs(30);
+
+async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStore, cancel: CancellationToken, ctx: Ctx, run: u64) {
+    let status = ctx.status.clone();
     let _guard = RunGuard::new(status.clone(), run, cancel.clone());
     let mut offset = repo::last_update_id(&pool).await.unwrap_or(0) + 1;
     loop {
@@ -352,12 +445,24 @@ async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStor
         match res {
             Ok(updates) => {
                 touch(&status, |s| s.last_error = None);
+                let mut ledger_failed = false;
                 for u in updates {
-                    offset = offset.max(u.update_id + 1);
                     let id = u.update_id;
-                    process_update(&pool, api.as_ref(), u).await;
+                    if let Err(e) = process_update(&pool, api.as_ref(), u, &ctx).await {
+                        log::error!("update ledger unavailable: {e}");
+                        touch(&status, |s| s.last_error = Some("The update ledger is unavailable.".into()));
+                        ledger_failed = true;
+                        break;
+                    }
+                    offset = offset.max(id + 1);
                     let _ = repo::set_last_update_id(&pool, id).await;
                     touch(&status, |s| s.processed_updates += 1);
+                }
+                if ledger_failed {
+                    if sleep_or_cancel(&cancel, Duration::from_secs(5)).await {
+                        break;
+                    }
+                    continue;
                 }
                 // After each batch (an empty one included, which is what a quiet long poll returns) fetch the photos
                 // those updates queued, and any that an earlier round could not get.
@@ -369,13 +474,24 @@ async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStor
                 touch(&status, |s| {
                     s.last_error = Some("Telegram rejected the bot token. Check it in the Telegram settings.".into());
                     s.running = false;
+                    s.fatal_auth = true;
                 });
                 // Nothing can work with a revoked token: stop the outbox loop too, and leave the handle
                 // for start() to reap (see above).
                 cancel.cancel();
                 break;
             }
+            Err(TgError::Conflict) => {
+                touch(&status, |s| {
+                    s.conflicts += 1;
+                    s.last_error = Some("Another process is polling this bot; pausing before trying again.".into());
+                });
+                if sleep_or_cancel(&cancel, CONFLICT_PAUSE).await {
+                    break;
+                }
+            }
             Err(TgError::RateLimited { retry_after_secs }) => {
+                touch(&status, |s| s.rate_limited += 1);
                 if sleep_or_cancel(&cancel, Duration::from_secs(retry_after_secs + 1)).await {
                     break;
                 }
@@ -396,9 +512,21 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, cancel: Cancel
     loop {
         match flush_outbox(&pool, api.as_ref()).await {
             Ok(st) => {
-                if st.sent > 0 {
-                    touch(&status, |s| s.sent_messages += st.sent as u64);
+                if st.sent + st.blocked + st.rate_limited > 0 {
+                    touch(&status, |s| {
+                        s.sent_messages += st.sent as u64;
+                        s.blocked_users += st.blocked as u64;
+                        s.rate_limited += st.rate_limited as u64;
+                    });
                 }
+            }
+            Err(e) if e == TgError::Unauthorized.to_string() => {
+                touch(&status, |s| {
+                    s.last_error = Some("Telegram rejected the bot token. Check it in the Telegram settings.".into());
+                    s.running = false;
+                    s.fatal_auth = true;
+                });
+                break;
             }
             Err(e) => touch(&status, |s| s.last_error = Some(e)),
         }
@@ -410,6 +538,7 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, cancel: Cancel
         }
         if ticks % 1800 == 0 {
             let _ = repo::purge_outbox(&pool, 30).await;
+            let _ = repo::purge_updates(&pool, 7).await;
         }
         ticks += 1;
         if sleep_or_cancel(&cancel, Duration::from_secs(2)).await {

@@ -163,7 +163,7 @@ pub async fn run_once(pool: &SqlitePool) -> Result<(), String> {
     tick_once(pool, &CancellationToken::new()).await
 }
 
-pub(super) async fn tick_once(pool: &SqlitePool, cancel: &CancellationToken) -> Result<(), String> {
+pub(crate) async fn tick_once(pool: &SqlitePool, cancel: &CancellationToken) -> Result<(), String> {
     let Ok(_guard) = runtime_lock().try_lock() else {
         return Ok(());
     };

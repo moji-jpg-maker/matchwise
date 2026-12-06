@@ -9,3 +9,7 @@
 6. `curl http://127.0.0.1:8787/healthz` → `ok` (200) or `unhealthy: <reasons>` (503).
 
 Flags: `daemon --once` does one tick and exits 0; `daemon --dry-run` validates and opens the DB only. Exit 75: another instance holds the lock. Exit 78: configuration refused (systemd will not restart it). Stop with `systemctl stop` (SIGTERM; Telegram, then agent, then DB close).
+
+## Telegram control plane
+
+The daemon supervises the bot: a crashed or failed worker restarts with backoff (1s to 60s). A 409 (another poller) pauses polling for 30s; an invalid token (401) is fatal and `/healthz` reports `telegram_fatal`. `/metrics` exposes `matchwise_telegram_up`, `matchwise_telegram_state{state=...}` and the counters. Only the chat in `admin_chat_id` may use `/status /pause /resume /spend /digest /veto <run_id>`; message the bot with `/start` from that account first so it can deliver alerts. Each alert fires at most once per hour.

@@ -17,7 +17,8 @@ use super::config::{self, RuntimeConfig};
 use super::{provision, recovery};
 use crate::agent::scheduler::AgentRuntime;
 use crate::telegram::api::HttpTelegramApi;
-use crate::telegram::worker::TelegramRuntime;
+use crate::telegram::supervisor::{Supervisor, SupervisorConfig};
+use crate::telegram::worker::{SupState, TelegramRuntime};
 
 /// `EX_TEMPFAIL`: another daemon already owns this database.
 pub const EXIT_LOCKED: i32 = 75;
@@ -80,8 +81,12 @@ async fn unhealthy_reasons(health: &Health) -> Vec<&'static str> {
         if !health.agent.is_running().await {
             reasons.push("agent_stopped");
         }
-        if !health.telegram.status().running {
-            reasons.push("telegram_stopped");
+        match health.telegram.sup_state() {
+            SupState::Running if health.telegram.status().running => {}
+            SupState::Fatal => reasons.push("telegram_fatal"),
+            SupState::Backoff => reasons.push("telegram_backoff"),
+            SupState::Starting => reasons.push("telegram_starting"),
+            _ => reasons.push("telegram_stopped"),
         }
     }
     reasons
@@ -98,6 +103,27 @@ async fn handle(health: Health, request: Request<Body>) -> Result<Response<Body>
                 *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
                 response
             }
+        }
+        "/metrics" => {
+            let status = health.telegram.status();
+            let state = health.telegram.sup_state();
+            let mut text = String::new();
+            let mut line = |name: &str, help: &str, value: u64| {
+                text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"));
+            };
+            line("matchwise_telegram_up", "1 when the Telegram worker is running", u64::from(state == SupState::Running && status.running));
+            line("matchwise_telegram_processed_updates", "Updates handled since start", status.processed_updates);
+            line("matchwise_telegram_sent_messages", "Outbox messages delivered since start", status.sent_messages);
+            line("matchwise_telegram_blocked_users", "Blocked-bot events since start", status.blocked_users);
+            line("matchwise_telegram_rate_limited", "Telegram 429 responses since start", status.rate_limited);
+            line("matchwise_telegram_conflicts", "Telegram 409 responses since start", status.conflicts);
+            text.push_str("# HELP matchwise_telegram_state Supervisor state (1 for the current state)\n# TYPE matchwise_telegram_state gauge\n");
+            for name in ["stopped", "starting", "running", "backoff", "fatal"] {
+                text.push_str(&format!("matchwise_telegram_state{{state=\"{name}\"}} {}\n", u8::from(state.as_str() == name)));
+            }
+            let mut response = Response::new(Body::from(text));
+            response.headers_mut().insert(hyper::header::CONTENT_TYPE, "text/plain; version=0.0.4".parse().unwrap());
+            response
         }
         _ => {
             let mut response = Response::new(Body::from("not found\n"));
@@ -262,19 +288,16 @@ async fn daemon(options: Options) -> i32 {
     }
 
     let agent = Arc::new(AgentRuntime::default());
-    let telegram = Arc::new(TelegramRuntime::default());
     agent.start(pool.clone()).await;
     let api = Arc::new(HttpTelegramApi::with_base(&config.telegram.api_base, &token));
     let photos = crate::mm::photo_repo::photos_dir(&config.server.data_dir);
-    match telegram.start(pool.clone(), api, photos).await {
-        Ok(bot) => log::info!("telegram bot @{} started", bot.username),
-        Err(error) => {
-            eprintln!("matchwise daemon: telegram did not start: {error}");
-            agent.stop().await;
-            let _ = manager.cleanup().await;
-            return 1;
-        }
-    }
+    let supervisor = Supervisor::spawn(
+        pool.clone(),
+        api,
+        photos,
+        SupervisorConfig::new(config.telegram.admin_chat_id, config.telegram.alerts),
+    );
+    let telegram = supervisor.runtime();
 
     let health = Health { pool: pool.clone(), agent: agent.clone(), telegram: telegram.clone(), workers: true };
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -288,7 +311,7 @@ async fn daemon(options: Options) -> i32 {
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("matchwise daemon: {error}");
-            telegram.stop().await;
+            supervisor.stop().await;
             agent.stop().await;
             let _ = manager.cleanup().await;
             return 1;
@@ -300,7 +323,7 @@ async fn daemon(options: Options) -> i32 {
 
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
-    telegram.stop().await;
+    supervisor.stop().await;
     agent.stop().await;
     let _ = manager.cleanup().await;
     log::info!("matchwise daemon stopped");

@@ -68,6 +68,53 @@ pub async fn set_last_update_id(pool: &SqlitePool, id: i64) -> Result<(), sqlx::
     set_meta(pool, "telegram_last_update_id", &id.to_string()).await
 }
 
+// ------------------------------------------------------------------ update ledger
+
+/// A claimed update is replayed at most this many times before it is set aside, so one update that crashes its
+/// handler cannot keep the bot in a restart loop.
+pub const MAX_UPDATE_ATTEMPTS: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    Fresh,
+    /// A previous run claimed it and never finished.
+    Retry,
+    Done,
+}
+
+pub async fn claim_update(pool: &SqlitePool, update_id: i64) -> Result<Claim, sqlx::Error> {
+    let inserted = sqlx::query("INSERT OR IGNORE INTO mm_telegram_updates (update_id, state, attempts, at) VALUES (?, 'claimed', 1, ?)")
+        .bind(update_id).bind(now_str()).execute(pool).await?.rows_affected();
+    if inserted == 1 {
+        return Ok(Claim::Fresh);
+    }
+    let (state, attempts): (String, i64) = sqlx::query_as("SELECT state, attempts FROM mm_telegram_updates WHERE update_id = ?").bind(update_id).fetch_one(pool).await?;
+    if state != "claimed" {
+        return Ok(Claim::Done);
+    }
+    if attempts >= MAX_UPDATE_ATTEMPTS {
+        sqlx::query("UPDATE mm_telegram_updates SET state = 'poison' WHERE update_id = ?").bind(update_id).execute(pool).await?;
+        return Ok(Claim::Done);
+    }
+    sqlx::query("UPDATE mm_telegram_updates SET attempts = attempts + 1 WHERE update_id = ?").bind(update_id).execute(pool).await?;
+    Ok(Claim::Retry)
+}
+
+pub async fn finish_update(pool: &SqlitePool, update_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE mm_telegram_updates SET state = 'done' WHERE update_id = ? AND state = 'claimed'").bind(update_id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn purge_updates(pool: &SqlitePool, days: i64) -> Result<u64, sqlx::Error> {
+    let cutoff = (Utc::now() - Duration::days(days)).to_rfc3339();
+    Ok(sqlx::query("DELETE FROM mm_telegram_updates WHERE at < ?").bind(cutoff).execute(pool).await?.rows_affected())
+}
+
+/// The person blocked the bot: stop messaging them. Their profile and link stay.
+pub async fn set_notifications_by_chat(pool: &SqlitePool, chat_id: i64, enabled: bool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("UPDATE mm_telegram_links SET notifications_enabled = ? WHERE chat_id = ?").bind(enabled).bind(chat_id).execute(pool).await?.rows_affected())
+}
+
 // ------------------------------------------------------------------ links
 
 #[derive(Debug, Clone)]
