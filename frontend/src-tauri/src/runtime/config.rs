@@ -1,0 +1,800 @@
+//! The configuration a headless Matchwise reads at boot.
+//!
+//! Precedence is CLI flag, then the environment, then the file, then the built-in defaults. Phase 0 only needs to
+//! parse and validate it (`matchwise doctor`); the daemon applies the resolved values in Phase 1.
+//!
+//! Every value has a default that matches `docs/matchmaking/M13_STATUS.md`, so a fresh host can be checked before
+//! its operator writes a file. Unknown keys are rejected: a typo in `data_dir` must not silently start a second,
+//! empty database somewhere else.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use matchmaking_core::autonomy::Level;
+use serde::Deserialize;
+
+/// Where the daemon looks for its configuration when nothing else says otherwise.
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/matchwise/matchwise.toml";
+
+const CONFIG_ENV: &str = "MATCHWISE_CONFIG";
+const DB_KEY_ENV: &str = "MATCHWISE_DB_KEY";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Server {
+    pub data_dir: PathBuf,
+    pub admin_addr: String,
+    pub admin_token_file: PathBuf,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("/var/lib/matchwise"),
+            admin_addr: "127.0.0.1:8787".into(),
+            admin_token_file: PathBuf::from("/etc/matchwise/admin.token"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ai {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    /// The consent text version the operator accepted during provisioning.
+    pub consent_version: i64,
+}
+
+impl Default for Ai {
+    fn default() -> Self {
+        Self {
+            provider: "openai_compatible".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4.1-mini".into(),
+            api_key_env: "MATCHWISE_AI_API_KEY".into(),
+            consent_version: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Telegram {
+    pub token_env: String,
+    pub token_file: PathBuf,
+    pub admin_chat_id: i64,
+    pub open_registration: bool,
+    pub max_registrations_per_day: u32,
+    /// Overridable so a test or a self-hosted Bot API server can be pointed at.
+    pub api_base: String,
+}
+
+impl Default for Telegram {
+    fn default() -> Self {
+        Self {
+            token_env: "MATCHWISE_TELEGRAM_TOKEN".into(),
+            token_file: PathBuf::new(),
+            admin_chat_id: 0,
+            open_registration: true,
+            max_registrations_per_day: 50,
+            api_base: "https://api.telegram.org".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Autonomy {
+    pub level: String,
+    pub model_calls_per_hour: u32,
+    pub model_calls_per_day: u32,
+    pub steps_per_run: u32,
+    pub profile_cooldown_minutes: u32,
+    pub profile_runs_per_day: u32,
+    pub open_introductions_per_profile: u32,
+    pub messages_per_candidate_per_day: u32,
+    pub follow_up_after_days: u32,
+    pub close_after_days: u32,
+}
+
+impl Default for Autonomy {
+    fn default() -> Self {
+        Self {
+            level: "l4".into(),
+            model_calls_per_hour: 120,
+            model_calls_per_day: 1200,
+            steps_per_run: 20,
+            profile_cooldown_minutes: 15,
+            profile_runs_per_day: 12,
+            open_introductions_per_profile: 1,
+            messages_per_candidate_per_day: 3,
+            follow_up_after_days: 3,
+            close_after_days: 21,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeConfig {
+    pub server: Server,
+    pub ai: Ai,
+    pub telegram: Telegram,
+    pub autonomy: Autonomy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigIssue {
+    pub severity: Severity,
+    /// Stable machine name, used by tests and the status document.
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ConfigIssue {
+    pub fn error(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn warning(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// `None` means no file was read and the built-in defaults apply.
+    pub path: Option<PathBuf>,
+    pub config: RuntimeConfig,
+    /// Problems found while locating or parsing the file, and while applying environment overrides.
+    pub issues: Vec<ConfigIssue>,
+}
+
+impl LoadedConfig {
+    pub fn errors(&self) -> impl Iterator<Item = &ConfigIssue> {
+        self.issues.iter().filter(|issue| issue.is_error())
+    }
+}
+
+/// Read the configuration `cli_path` asks for, overlaying `env`.
+///
+/// Path precedence: an explicit CLI path, then `MATCHWISE_CONFIG`, then the default location when it exists.
+pub fn load(cli_path: Option<&Path>, env: &BTreeMap<String, String>) -> LoadedConfig {
+    let mut issues = Vec::new();
+    let (path, explicit) = match cli_path {
+        Some(path) => (Some(path.to_path_buf()), true),
+        None => match env
+            .get(CONFIG_ENV)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => (Some(PathBuf::from(value)), true),
+            None => {
+                let default = PathBuf::from(DEFAULT_CONFIG_PATH);
+                let exists = default.exists();
+                (exists.then_some(default), false)
+            }
+        },
+    };
+
+    let mut config = RuntimeConfig::default();
+    if let Some(path) = &path {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<RuntimeConfig>(&text) {
+                Ok(parsed) => config = parsed,
+                Err(error) => issues.push(ConfigIssue::error(
+                    "config_parse",
+                    format!("{} could not be parsed: {error}", path.display()),
+                )),
+            },
+            Err(error) => {
+                let message = if explicit {
+                    format!("{} could not be read: {error}", path.display())
+                } else {
+                    format!(
+                        "{} could not be read ({error}); using built-in defaults",
+                        path.display()
+                    )
+                };
+                let issue = if explicit {
+                    ConfigIssue::error("config_unreadable", message)
+                } else {
+                    ConfigIssue::warning("config_unreadable", message)
+                };
+                issues.push(issue);
+            }
+        }
+    }
+
+    config.apply_env(env, &mut issues);
+    LoadedConfig {
+        path,
+        config,
+        issues,
+    }
+}
+
+fn env_str<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_parse<T: std::str::FromStr>(
+    env: &BTreeMap<String, String>,
+    key: &str,
+    issues: &mut Vec<ConfigIssue>,
+) -> Option<T> {
+    let raw = env_str(env, key)?;
+    match raw.parse::<T>() {
+        Ok(parsed) => Some(parsed),
+        Err(_) => {
+            issues.push(ConfigIssue::error(
+                "env_invalid",
+                format!(
+                    "{key} is not a valid {}: {raw:?}",
+                    std::any::type_name::<T>()
+                ),
+            ));
+            None
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Apply `MATCHWISE_*` variables. Every parse failure is recorded: a bad override must never be ignored.
+    pub fn apply_env(&mut self, env: &BTreeMap<String, String>, issues: &mut Vec<ConfigIssue>) {
+        if let Some(value) = env_str(env, "MATCHWISE_DATA_DIR") {
+            self.server.data_dir = PathBuf::from(value);
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_ADMIN_ADDR") {
+            self.server.admin_addr = value.to_string();
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_ADMIN_TOKEN_FILE") {
+            self.server.admin_token_file = PathBuf::from(value);
+        }
+
+        if let Some(value) = env_str(env, "MATCHWISE_AI_PROVIDER") {
+            self.ai.provider = value.to_string();
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_AI_BASE_URL") {
+            self.ai.base_url = value.to_string();
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_AI_MODEL") {
+            self.ai.model = value.to_string();
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_AI_API_KEY_ENV") {
+            self.ai.api_key_env = value.to_string();
+        }
+        if let Some(value) = env_parse::<i64>(env, "MATCHWISE_AI_CONSENT_VERSION", issues) {
+            self.ai.consent_version = value;
+        }
+
+        if let Some(value) = env_str(env, "MATCHWISE_TELEGRAM_TOKEN_ENV") {
+            self.telegram.token_env = value.to_string();
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_TELEGRAM_TOKEN_FILE") {
+            self.telegram.token_file = PathBuf::from(value);
+        }
+        if let Some(value) = env_parse::<i64>(env, "MATCHWISE_TELEGRAM_ADMIN_CHAT_ID", issues) {
+            self.telegram.admin_chat_id = value;
+        }
+        if let Some(value) = env_parse::<bool>(env, "MATCHWISE_TELEGRAM_OPEN_REGISTRATION", issues)
+        {
+            self.telegram.open_registration = value;
+        }
+        if let Some(value) =
+            env_parse::<u32>(env, "MATCHWISE_TELEGRAM_MAX_REGISTRATIONS_PER_DAY", issues)
+        {
+            self.telegram.max_registrations_per_day = value;
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_TELEGRAM_API_BASE") {
+            self.telegram.api_base = value.to_string();
+        }
+
+        if let Some(value) = env_str(env, "MATCHWISE_AUTONOMY_LEVEL") {
+            self.autonomy.level = value.to_string();
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_MODEL_CALLS_PER_HOUR", issues) {
+            self.autonomy.model_calls_per_hour = value;
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_MODEL_CALLS_PER_DAY", issues) {
+            self.autonomy.model_calls_per_day = value;
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_STEPS_PER_RUN", issues) {
+            self.autonomy.steps_per_run = value;
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_PROFILE_COOLDOWN_MINUTES", issues) {
+            self.autonomy.profile_cooldown_minutes = value;
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_PROFILE_RUNS_PER_DAY", issues) {
+            self.autonomy.profile_runs_per_day = value;
+        }
+        if let Some(value) =
+            env_parse::<u32>(env, "MATCHWISE_OPEN_INTRODUCTIONS_PER_PROFILE", issues)
+        {
+            self.autonomy.open_introductions_per_profile = value;
+        }
+        if let Some(value) =
+            env_parse::<u32>(env, "MATCHWISE_MESSAGES_PER_CANDIDATE_PER_DAY", issues)
+        {
+            self.autonomy.messages_per_candidate_per_day = value;
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_FOLLOW_UP_AFTER_DAYS", issues) {
+            self.autonomy.follow_up_after_days = value;
+        }
+        if let Some(value) = env_parse::<u32>(env, "MATCHWISE_CLOSE_AFTER_DAYS", issues) {
+            self.autonomy.close_after_days = value;
+        }
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        self.server.data_dir.join("matchwise.sqlite")
+    }
+
+    pub fn level(&self) -> Result<Level, String> {
+        parse_level(&self.autonomy.level)
+    }
+
+    /// The key a cloud provider needs, read from the variable named in `[ai].api_key_env`.
+    pub fn api_key(&self, env: &BTreeMap<String, String>) -> Option<String> {
+        env_str(env, &self.ai.api_key_env).map(str::to_string)
+    }
+
+    /// The bot token, from `token_file` when set, otherwise from `token_env`.
+    pub fn telegram_token(&self, env: &BTreeMap<String, String>) -> Result<Option<String>, String> {
+        if !self.telegram.token_file.as_os_str().is_empty() {
+            let text = std::fs::read_to_string(&self.telegram.token_file).map_err(|error| {
+                format!(
+                    "{} could not be read: {error}",
+                    self.telegram.token_file.display()
+                )
+            })?;
+            let token = text.trim();
+            return Ok((!token.is_empty()).then(|| token.to_string()));
+        }
+        Ok(env_str(env, &self.telegram.token_env).map(str::to_string))
+    }
+
+    /// Everything `doctor` should report about this configuration. Errors are reasons a daemon must not start;
+    /// warnings are things an operator should know before it does.
+    pub fn validate(&self, env: &BTreeMap<String, String>) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+
+        if self.server.data_dir.as_os_str().is_empty() {
+            issues.push(ConfigIssue::error(
+                "data_dir_empty",
+                "[server].data_dir must not be empty",
+            ));
+        } else if !self.server.data_dir.is_absolute() {
+            issues.push(ConfigIssue::warning(
+                "data_dir_relative",
+                format!(
+                    "[server].data_dir {} is relative; use an absolute path",
+                    self.server.data_dir.display()
+                ),
+            ));
+        }
+
+        match self.server.admin_addr.parse::<std::net::SocketAddr>() {
+            Ok(addr) if addr.ip().is_loopback() => {}
+            Ok(addr) => issues.push(ConfigIssue::error(
+                "admin_addr_not_loopback",
+                format!("[server].admin_addr {addr} is not a loopback address; the admin API must stay local"),
+            )),
+            Err(_) => issues.push(ConfigIssue::error(
+                "admin_addr_invalid",
+                format!("[server].admin_addr {:?} is not an IP:port pair", self.server.admin_addr),
+            )),
+        }
+
+        if !self.server.admin_token_file.as_os_str().is_empty() {
+            if self.server.admin_token_file.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    match std::fs::metadata(&self.server.admin_token_file) {
+                        Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+                            issues.push(ConfigIssue::error(
+                                "admin_token_permissions",
+                                format!(
+                                    "{} is readable by other users; chmod 600 it",
+                                    self.server.admin_token_file.display()
+                                ),
+                            ))
+                        }
+                        Ok(_) => {}
+                        Err(error) => issues.push(ConfigIssue::warning(
+                            "admin_token_unreadable",
+                            format!(
+                                "{} could not be inspected: {error}",
+                                self.server.admin_token_file.display()
+                            ),
+                        )),
+                    }
+                }
+            } else {
+                issues.push(ConfigIssue::warning(
+                    "admin_token_missing",
+                    format!(
+                        "{} does not exist yet; `matchwise provision` creates it",
+                        self.server.admin_token_file.display()
+                    ),
+                ));
+            }
+        } else {
+            issues.push(ConfigIssue::warning(
+                "admin_token_unset",
+                "[server].admin_token_file is empty; the loopback admin API will be disabled",
+            ));
+        }
+
+        match self.ai.provider.as_str() {
+            "none" | "builtin" | "ollama" | "openai_compatible" | "anthropic" => {}
+            other => issues.push(ConfigIssue::error(
+                "ai_provider_unknown",
+                format!("[ai].provider {other:?} is not one of none, builtin, ollama, openai_compatible, anthropic"),
+            )),
+        }
+        if !(self.ai.base_url.starts_with("http://") || self.ai.base_url.starts_with("https://")) {
+            issues.push(ConfigIssue::error(
+                "ai_base_url_invalid",
+                format!(
+                    "[ai].base_url {:?} must start with http:// or https://",
+                    self.ai.base_url
+                ),
+            ));
+        }
+        if self.ai.model.trim().is_empty() {
+            issues.push(ConfigIssue::error(
+                "ai_model_empty",
+                "[ai].model must not be empty",
+            ));
+        }
+        if self.ai.api_key_env.trim().is_empty() {
+            issues.push(ConfigIssue::error(
+                "ai_key_env_empty",
+                "[ai].api_key_env must name an environment variable",
+            ));
+        }
+
+        let cloud = self.ai.provider != "none"
+            && self.ai.provider != "builtin"
+            && !crate::ai::backend::is_local_url(&self.ai.base_url);
+        if cloud {
+            let required = crate::ai::settings::CLOUD_CONSENT_VERSION;
+            if self.ai.consent_version < required {
+                issues.push(ConfigIssue::error(
+                    "cloud_consent_missing",
+                    format!(
+                        "cloud processing of candidate text is not consented: [ai].consent_version is {} but consent version {required} is required; run `matchwise provision --accept-cloud-processing`",
+                        self.ai.consent_version
+                    ),
+                ));
+            }
+            if self.api_key(env).is_none() {
+                issues.push(ConfigIssue::error(
+                    "ai_key_missing",
+                    format!(
+                        "cloud provider needs an API key in ${} (or set [ai].api_key_env)",
+                        self.ai.api_key_env
+                    ),
+                ));
+            }
+        }
+        if self.ai.provider == "none" {
+            issues.push(ConfigIssue::warning(
+                "ai_disabled",
+                "[ai].provider is \"none\"; the autonomous loop will have no model to call",
+            ));
+        }
+
+        match self.telegram_token(env) {
+            Ok(None) => issues.push(ConfigIssue::warning(
+                "telegram_disabled",
+                format!(
+                    "no bot token in ${} and [telegram].token_file is empty; the Telegram control plane will stay off",
+                    self.telegram.token_env
+                ),
+            )),
+            Ok(Some(token)) => {
+                if !valid_bot_token(&token) {
+                    issues.push(ConfigIssue::error(
+                        "telegram_token_malformed",
+                        "the bot token is not shaped like <digits>:<secret>; check the BotFather value",
+                    ));
+                }
+            }
+            Err(error) => issues.push(ConfigIssue::error("telegram_token_unreadable", error)),
+        }
+        if self.telegram.admin_chat_id == 0 {
+            issues.push(ConfigIssue::warning(
+                "admin_chat_unset",
+                "[telegram].admin_chat_id is 0; operational alerts and admin commands are disabled",
+            ));
+        }
+        if self.telegram.max_registrations_per_day == 0 {
+            issues.push(ConfigIssue::warning(
+                "registrations_disabled",
+                "[telegram].max_registrations_per_day is 0; open registration accepts nobody",
+            ));
+        }
+        if !self.telegram.api_base.starts_with("http") {
+            issues.push(ConfigIssue::error(
+                "telegram_api_base_invalid",
+                format!(
+                    "[telegram].api_base {:?} must be an http(s) URL",
+                    self.telegram.api_base
+                ),
+            ));
+        }
+
+        if let Err(error) = self.level() {
+            issues.push(ConfigIssue::error("autonomy_level_invalid", error));
+        }
+        let a = &self.autonomy;
+        if a.model_calls_per_hour == 0 {
+            issues.push(ConfigIssue::error(
+                "budget_zero",
+                "[autonomy].model_calls_per_hour must be at least 1",
+            ));
+        }
+        if a.model_calls_per_day < a.model_calls_per_hour {
+            issues.push(ConfigIssue::error(
+                "budget_inconsistent",
+                "[autonomy].model_calls_per_day must be at least model_calls_per_hour",
+            ));
+        }
+        if a.steps_per_run == 0 || a.steps_per_run > 200 {
+            issues.push(ConfigIssue::error(
+                "steps_per_run_out_of_range",
+                "[autonomy].steps_per_run must be between 1 and 200",
+            ));
+        }
+        if a.profile_runs_per_day == 0 {
+            issues.push(ConfigIssue::error(
+                "profile_runs_zero",
+                "[autonomy].profile_runs_per_day must be at least 1",
+            ));
+        }
+        if a.open_introductions_per_profile == 0 {
+            issues.push(ConfigIssue::error(
+                "open_introductions_zero",
+                "[autonomy].open_introductions_per_profile must be at least 1",
+            ));
+        }
+        if a.messages_per_candidate_per_day == 0 {
+            issues.push(ConfigIssue::error(
+                "messages_zero",
+                "[autonomy].messages_per_candidate_per_day must be at least 1",
+            ));
+        }
+        if a.follow_up_after_days >= a.close_after_days {
+            issues.push(ConfigIssue::error(
+                "follow_up_after_close",
+                "[autonomy].follow_up_after_days must be smaller than close_after_days",
+            ));
+        }
+
+        issues
+    }
+}
+
+fn parse_level(value: &str) -> Result<Level, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "l0" | "l0_manual" => Ok(Level::L0Manual),
+        "l1" | "l1_assisted" => Ok(Level::L1Assisted),
+        "l2" | "l2_supervised" => Ok(Level::L2Supervised),
+        "l3" | "l3_delegated" => Ok(Level::L3Delegated),
+        "l4" | "l4_autonomous" => Ok(Level::L4Autonomous),
+        other => Err(format!(
+            "[autonomy].level {other:?} is not one of l0, l1, l2, l3, l4 (or l0_manual … l4_autonomous)"
+        )),
+    }
+}
+
+/// BotFather tokens are `<bot id>:<secret>`. Only the shape is checked here; `doctor --deep` asks Telegram.
+pub fn valid_bot_token(token: &str) -> bool {
+    let Some((id, secret)) = token.split_once(':') else {
+        return false;
+    };
+    id.len() >= 6
+        && id.chars().all(|c| c.is_ascii_digit())
+        && secret.len() >= 30
+        && secret
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Environment as a map, so tests never have to mutate the process environment.
+pub fn env_from_process() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+/// Whether the process environment carries a database key. `doctor` reports its presence, never its value.
+pub fn has_database_key(env: &BTreeMap<String, String>) -> bool {
+    env_str(env, DB_KEY_ENV).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn codes(issues: &[ConfigIssue]) -> Vec<&'static str> {
+        issues.iter().map(|issue| issue.code).collect()
+    }
+
+    #[test]
+    fn defaults_match_the_status_document() {
+        let config = RuntimeConfig::default();
+        assert_eq!(config.server.data_dir, PathBuf::from("/var/lib/matchwise"));
+        assert_eq!(config.server.admin_addr, "127.0.0.1:8787");
+        assert_eq!(config.ai.provider, "openai_compatible");
+        assert_eq!(config.ai.model, "gpt-4.1-mini");
+        assert_eq!(config.ai.api_key_env, "MATCHWISE_AI_API_KEY");
+        assert_eq!(config.telegram.token_env, "MATCHWISE_TELEGRAM_TOKEN");
+        assert_eq!(config.telegram.max_registrations_per_day, 50);
+        assert_eq!(config.autonomy.level, "l4");
+        assert_eq!(config.autonomy.model_calls_per_hour, 120);
+        assert_eq!(config.autonomy.model_calls_per_day, 1200);
+        assert_eq!(config.autonomy.steps_per_run, 20);
+        assert_eq!(config.autonomy.profile_cooldown_minutes, 15);
+        assert_eq!(config.autonomy.profile_runs_per_day, 12);
+        assert_eq!(config.autonomy.open_introductions_per_profile, 1);
+        assert_eq!(config.autonomy.messages_per_candidate_per_day, 3);
+        assert_eq!(config.autonomy.follow_up_after_days, 3);
+        assert_eq!(config.autonomy.close_after_days, 21);
+        assert_eq!(config.level(), Ok(Level::L4Autonomous));
+    }
+
+    #[test]
+    fn file_values_are_overridden_by_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matchwise.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+data_dir = "/srv/matchwise"
+admin_addr = "127.0.0.1:9000"
+
+[ai]
+model = "from-file"
+base_url = "http://127.0.0.1:1234"
+
+[autonomy]
+level = "l2"
+model_calls_per_hour = 40
+"#,
+        )
+        .unwrap();
+
+        let loaded = load(
+            Some(&path),
+            &env(&[
+                ("MATCHWISE_AI_MODEL", "from-env"),
+                ("MATCHWISE_MODEL_CALLS_PER_HOUR", "55"),
+            ]),
+        );
+        assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+        assert_eq!(
+            loaded.config.server.data_dir,
+            PathBuf::from("/srv/matchwise")
+        );
+        assert_eq!(loaded.config.server.admin_addr, "127.0.0.1:9000");
+        assert_eq!(loaded.config.ai.model, "from-env");
+        assert_eq!(loaded.config.autonomy.model_calls_per_hour, 55);
+        assert_eq!(loaded.config.autonomy.model_calls_per_day, 1200);
+        assert_eq!(loaded.config.autonomy.level, "l2");
+    }
+
+    #[test]
+    fn a_missing_explicit_file_is_an_error_not_a_silent_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.toml");
+        let loaded = load(Some(&missing), &env(&[]));
+        assert_eq!(codes(&loaded.issues), vec!["config_unreadable"]);
+        assert!(loaded.issues[0].is_error());
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matchwise.toml");
+        std::fs::write(&path, "[server]\ndata_dirs = \"/x\"\n").unwrap();
+        let loaded = load(Some(&path), &env(&[]));
+        assert_eq!(codes(&loaded.issues), vec!["config_parse"]);
+
+        let loaded = load(Some(&path), &env(&[("MATCHWISE_STEPS_PER_RUN", "many")]));
+        assert!(codes(&loaded.issues).contains(&"env_invalid"));
+    }
+
+    #[test]
+    fn a_cloud_provider_needs_consent_and_a_key() {
+        let config = RuntimeConfig::default();
+        let issues = config.validate(&env(&[]));
+        assert!(
+            codes(&issues).contains(&"cloud_consent_missing"),
+            "{issues:?}"
+        );
+        assert!(codes(&issues).contains(&"ai_key_missing"), "{issues:?}");
+
+        let mut ok = config.clone();
+        ok.ai.consent_version = crate::ai::settings::CLOUD_CONSENT_VERSION;
+        let issues = ok.validate(&env(&[("MATCHWISE_AI_API_KEY", "sk-test")]));
+        assert!(!codes(&issues).contains(&"cloud_consent_missing"));
+        assert!(!codes(&issues).contains(&"ai_key_missing"));
+    }
+
+    #[test]
+    fn a_loopback_model_needs_no_cloud_consent() {
+        let mut config = RuntimeConfig::default();
+        config.ai.base_url = "http://127.0.0.1:8080/v1".into();
+        let issues = config.validate(&env(&[]));
+        assert!(!codes(&issues).contains(&"cloud_consent_missing"));
+        assert!(!codes(&issues).contains(&"ai_key_missing"));
+    }
+
+    #[test]
+    fn the_admin_api_must_stay_on_loopback() {
+        let mut config = RuntimeConfig::default();
+        config.ai.base_url = "http://127.0.0.1:8080".into();
+        config.server.admin_addr = "0.0.0.0:8787".into();
+        assert!(codes(&config.validate(&env(&[]))).contains(&"admin_addr_not_loopback"));
+
+        config.server.admin_addr = "not-an-address".into();
+        assert!(codes(&config.validate(&env(&[]))).contains(&"admin_addr_invalid"));
+    }
+
+    #[test]
+    fn a_malformed_bot_token_is_blocking() {
+        let mut config = RuntimeConfig::default();
+        config.ai.base_url = "http://127.0.0.1:8080".into();
+        let issues = config.validate(&env(&[("MATCHWISE_TELEGRAM_TOKEN", "123:short")]));
+        assert!(codes(&issues).contains(&"telegram_token_malformed"));
+        assert!(!valid_bot_token("123:short"));
+        assert!(valid_bot_token("123456789:AAH6yq3nb2gS9l0vXW1pQ7rT4uY8zK"));
+    }
+
+    #[test]
+    fn level_aliases_are_the_presets_they_name() {
+        for (text, level) in [
+            ("l0", Level::L0Manual),
+            ("L1", Level::L1Assisted),
+            ("l2_supervised", Level::L2Supervised),
+            ("l3", Level::L3Delegated),
+            ("l4_autonomous", Level::L4Autonomous),
+        ] {
+            assert_eq!(parse_level(text), Ok(level));
+        }
+        assert!(parse_level("l9").is_err());
+    }
+}

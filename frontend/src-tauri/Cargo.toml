@@ -83,6 +83,9 @@ clap = { version = "4.3", features = ["derive"] }
 # Dates
 chrono = { version = "0.4.31", features = ["serde"] }
 
+# Configuration file format for the unattended runtime
+toml = "0.8"
+
 # Log
 log = "0.4"
 env_logger = "0.11"
@@ -208,6 +211,7 @@ whisper-rs = { version = "0.13.2", features = ["raw-api"] }
 futures-channel = "0.3.31"
 
 [dev-dependencies]
+hyper = { version = "0.14", features = ["server", "http1", "tcp"] }
 tempfile = "3.3.0"
 criterion = { version = "0.5.1", features = ["async_tokio"] }
 memory-stats = "1.0"

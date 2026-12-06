@@ -26,6 +26,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+#[path = "../../tests/e2e/mod.rs"]
+mod e2e;
+
 struct ScriptedLlmBackend {
     actions: Mutex<VecDeque<Json>>,
     prompts: Mutex<Vec<String>>,
@@ -725,6 +728,50 @@ async fn extraction_uses_existing_pipeline_and_waits_for_the_accept_tool() {
             .await
             .unwrap();
     assert_eq!(actors, vec![format!("agent:{run_id}")]);
+}
+
+#[tokio::test]
+async fn list_work_reports_intake_state_and_suggestion_fields() {
+    let _serial = serial().await;
+    let (pool, _) = setup(Level::L2Supervised).await;
+    IntakeRepo::insert_profile_with_note(
+        &pool,
+        &profile("intake"),
+        "list-work",
+        "Smoking: never",
+        "entry",
+    )
+    .await
+    .unwrap();
+    let backend = ScriptedLlmBackend::new(vec![call("list_work", json!({})), finish()]);
+    let run_id = super::run(&pool, &session(&backend), "intake", None)
+        .await
+        .unwrap();
+    let traces = repo::traces(&pool, Some(run_id), false).await.unwrap();
+    assert_eq!(traces[0].observation["intake"]["note_present"], true);
+    assert_eq!(
+        traces[0].observation["intake"]["extraction_attempted"],
+        false
+    );
+
+    let backend = ScriptedLlmBackend::new(vec![
+        call("run_extraction", json!({})),
+        call("list_work", json!({})),
+        finish(),
+    ]);
+    let run_id = super::run(&pool, &session(&backend), "intake", None)
+        .await
+        .unwrap();
+    let traces = repo::traces(&pool, Some(run_id), false).await.unwrap();
+    assert_eq!(
+        traces[1].observation["intake"]["extraction_attempted"],
+        true
+    );
+    assert!(traces[1].observation["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|suggestion| suggestion["field"] == "smoking" && suggestion["source"] == "rule"));
 }
 
 #[tokio::test]
@@ -4503,6 +4550,7 @@ async fn scripted_feedback_to_closed_records_outcome_and_agent_attribution() {
     let (pool, rules) = setup(Level::L2Supervised).await;
     let id = pair_at(&pool, &rules, MatchStatus::Feedback).await;
     let backend = ScriptedLlmBackend::new(vec![
+        call("list_work", json!({})),
         call(
             "record_outcome",
             json!({"match_id":id,"outcome":"first_meeting"}),
@@ -4517,8 +4565,12 @@ async fn scripted_feedback_to_closed_records_outcome_and_agent_attribution() {
         .await
         .unwrap();
     let traces = repo::traces(&pool, Some(run), false).await.unwrap();
-    assert_eq!(traces.len(), 3);
-    assert!(traces[..2].iter().all(|trace| trace.status == "executed"));
+    assert_eq!(traces.len(), 4);
+    let listed = &traces[0].observation["matches"][0];
+    assert_eq!(listed["status"], "feedback");
+    assert_eq!(listed["outcome"], Json::Null);
+    assert_eq!(listed["awaiting_outcome"], true);
+    assert!(traces[1..].iter().all(|trace| trace.status == "executed"));
     let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
     assert_eq!(m.status, MatchStatus::Closed);
     assert_eq!(m.outcome, Some(Outcome::FirstMeeting));

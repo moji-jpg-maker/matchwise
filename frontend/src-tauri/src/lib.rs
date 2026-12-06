@@ -45,6 +45,7 @@ pub mod ai;
 pub mod agent;
 pub mod mm;
 pub mod questionnaires;
+pub mod runtime;
 pub mod telegram;
 pub mod ollama;
 pub mod onboarding;

@@ -195,17 +195,39 @@ pub async fn execute(
             let suggestions = ai_repo::pending_suggestions(pool, target)
                 .await
                 .map_err(|error| error.to_string())?;
+            let intake_note = crate::mm::intake_repo::IntakeRepo::note_for_profile(pool, target)
+                .await
+                .map_err(|error| error.to_string())?;
+            let extraction_attempted = ai_repo::latest_profile_run(pool, target)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some();
             let matches = MatchRepo::list(pool)
                 .await
                 .map_err(|error| error.to_string())?;
             let rules = MmRepository::list_rule_sets(pool, false)
                 .await
                 .map_err(|error| error.to_string())?;
+            let target_matches: Vec<_> = matches
+                .iter()
+                .filter(|(pair, _)| pair.profile_a == target || pair.profile_b == target)
+                .collect();
+            let next = if intake_note.is_some() && !extraction_attempted {
+                json!({"tool":"run_extraction","args":{}})
+            } else if let Some(suggestion) = suggestions.first() {
+                json!({"tool":"accept_suggestion","args":{"suggestion_id":suggestion.id}})
+            } else if target_matches.is_empty() && !rules.is_empty() {
+                json!({"tool":"find_matches","args":{"rule_set_id":rules[0].0.id}})
+            } else {
+                Json::Null
+            };
             Ok(
-                json!({"suggestions":suggestions.iter().take(100).map(|suggestion| json!({"suggestion_id":suggestion.id,"confidence":suggestion.confidence})).collect::<Vec<_>>(),
-                "matches":matches.iter().filter(|(pair, _)| pair.profile_a == target || pair.profile_b == target).take(100).map(|(pair, card)| json!({"match_id":pair.id,"profile_a":pair.profile_a,"profile_b":pair.profile_b,"a_response":pair.a_response,"b_response":pair.b_response,"status":pair.status,"outcome":pair.outcome.map(|outcome| outcome.as_str()),"eligible":card.as_ref().and_then(|c| c["eligible"].as_bool()).unwrap_or(false)})).collect::<Vec<_>>(),
+                json!({"intake":{"note_present":intake_note.is_some(),"extraction_attempted":extraction_attempted},
+                "suggestions":suggestions.iter().take(100).map(|suggestion| json!({"suggestion_id":suggestion.id,"field":suggestion.field,"source":suggestion.source,"confidence":suggestion.confidence,"conflict":suggestion.conflict})).collect::<Vec<_>>(),
+                "matches":target_matches.iter().take(100).map(|(pair, card)| json!({"match_id":pair.id,"profile_a":pair.profile_a,"profile_b":pair.profile_b,"a_response":pair.a_response,"b_response":pair.b_response,"status":pair.status,"outcome":pair.outcome.map(|outcome| outcome.as_str()),"awaiting_outcome":pair.outcome.is_none() && pair.status == MatchStatus::Feedback,"eligible":card.as_ref().and_then(|c| c["eligible"].as_bool()).unwrap_or(false)})).collect::<Vec<_>>(),
                 "follow_ups":crate::telegram::follow_up::due_for_target(pool, target).await?,
-                "rule_sets":rules.iter().map(|(rule, _)| json!({"rule_set_id":rule.id})).collect::<Vec<_>>()}),
+                "rule_sets":rules.iter().map(|(rule, _)| json!({"rule_set_id":rule.id})).collect::<Vec<_>>(),
+                "next":next}),
             )
         }
         "get_profile_redacted" => {
@@ -305,9 +327,16 @@ pub async fn execute(
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| left.0.cmp(&right.0))
             });
-            Ok(
-                json!({"candidates":matches.into_iter().take(20).map(|(id, score)| json!({"profile_id":id,"score":score})).collect::<Vec<_>>()}),
-            )
+            let candidates: Vec<_> = matches
+                .into_iter()
+                .take(20)
+                .map(|(id, score)| json!({"profile_id":id,"score":score}))
+                .collect();
+            let next = candidates
+                .first()
+                .map(|top| json!({"tool":"create_match","args":{"profile_id":top["profile_id"],"rule_set_id":rule_id}}))
+                .unwrap_or(Json::Null);
+            Ok(json!({"target":target,"rule_set_id":rule_id,"candidates":candidates,"next":next}))
         }
         "create_match" => {
             let id = create_match_as(
