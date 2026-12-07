@@ -78,8 +78,9 @@ fn validation_and_completeness() {
     assert_eq!(issues.len(), 3);
     assert!(p.completeness(&reg).unwrap() < 0.5);
     assert!(p.missing_required(&reg).contains(&"city".to_string()));
-    // sensitive flags drive redaction/visibility
-    assert!(reg.is_sensitive("religion") && !reg.is_sensitive("city"));
+    // only the three identity fields are sensitive by default; classification no longer gates sharing/AI
+    assert!(reg.is_sensitive("full_name") && reg.is_sensitive("phone") && reg.is_sensitive("telegram_username"));
+    assert!(!reg.is_sensitive("religion") && !reg.is_sensitive("city") && !reg.is_sensitive("health_notes"));
     assert!(reg.is_sensitive("not_registered")); // unknown => sensitive by default
 }
 

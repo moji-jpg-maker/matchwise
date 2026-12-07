@@ -28,7 +28,7 @@ fn free_text_is_sent_verbatim() {
 }
 
 #[test]
-fn profile_text_keeps_identifiers_but_respects_the_sensitive_and_never_shared_gates() {
+fn profile_text_keeps_identifiers_and_sends_every_field_except_the_three_identity_fields() {
     let reg = default_registry();
     let prof = p(&[
         ("full_name", txt("Sara Karimi")), ("about", txt("I am Sara. I love hiking, call me on 09123456789.")),
@@ -36,14 +36,15 @@ fn profile_text_keeps_identifiers_but_respects_the_sensitive_and_never_shared_ga
         ("phone", txt("09123456789")), ("age", n(29.0)),
     ]);
     let local = profile_text_for_ai(&prof, &reg, Some("She said her email is sara@mail.com"), true);
-    assert!(local.contains("hiking") && local.contains("Vegetarian") && local.contains("medication X"));
+    assert!(local.contains("hiking") && local.contains("Vegetarian") && local.contains("medication X") && local.contains("debt"));
     assert!(local.contains("09123456789") && local.contains("sara@mail.com"), "free text is not scrubbed: {local}");
     assert!(!local.contains("Primary phone"), "the phone field itself is never sent: {local}");
     assert!(!local.contains("Sara Karimi"), "the full_name field itself is never sent: {local}");
-    // the default (cloud-safe) view leaves sensitive text out entirely
+    // the cloud view now sends every stored field except the three identity fields; `include_sensitive` is ignored
     let cloud = profile_text_for_ai(&prof, &reg, None, false);
-    assert!(!cloud.contains("medication") && !cloud.contains("debt") && cloud.contains("hiking"));
-    assert!(!cloud.contains("Age"), "numbers and choices are not free text");
+    assert!(cloud.contains("medication") && cloud.contains("debt") && cloud.contains("hiking"));
+    assert!(cloud.contains("Age: 29"), "numbers are rendered now: {cloud}");
+    assert!(!cloud.contains("Primary phone") && !cloud.contains("Sara Karimi"));
 }
 
 #[test]
@@ -119,7 +120,7 @@ fn invented_or_invalid_suggestions_are_dropped_with_a_reason() {
       {"field":"height_cm","value":"tall","evidence":"I work as a nurse","confidence":0.9},
       {"field":"favourite_colour","value":"blue","evidence":"I work as a nurse","confidence":0.9},
       {"field":"phone","value":"0912","evidence":"I work as a nurse","confidence":0.9},
-      {"field":"religion","value":"X","evidence":"I work as a nurse","confidence":0.9},
+      {"field":"big5_openness","value":12,"evidence":"I work as a nurse","confidence":0.9},
       {"field":"children","value":[],"evidence":"I work as a nurse","confidence":0.9},
       {"field":"occupation","value":"Nurse","evidence":"","confidence":0.9}],
      "contradictions":[{"description":"claims two things","evidence":["never said this"]}],
@@ -153,19 +154,24 @@ fn conflicts_with_human_entered_values_are_flagged_and_duplicates_collapse() {
 }
 
 #[test]
-fn sensitive_fields_need_explicit_permission_and_garbage_is_an_error() {
+fn only_the_three_identity_fields_are_blocked_from_extraction_and_garbage_is_an_error() {
     let reg = default_registry();
     let text = "She follows her religion strictly.";
     let reply = r#"{"suggestions":[{"field":"religiosity","value":"high","evidence":"follows her religion strictly","confidence":0.7}]}"#;
-    assert!(parse_extraction(reply, &reg, text, &p(&[]), false).unwrap().suggestions.is_empty());
+    // religion/religiosity are no longer sensitive, so they are extractable regardless of include_sensitive
+    assert_eq!(parse_extraction(reply, &reg, text, &p(&[]), false).unwrap().suggestions.len(), 1);
     assert_eq!(parse_extraction(reply, &reg, text, &p(&[]), true).unwrap().suggestions.len(), 1);
+    // the three identity fields are still blocked
+    let name = r#"{"suggestions":[{"field":"full_name","value":"Sara","evidence":"follows her religion strictly","confidence":0.7}]}"#;
+    assert!(parse_extraction(name, &reg, text, &p(&[]), true).unwrap().suggestions.is_empty());
     assert!(parse_extraction("I cannot help with that.", &reg, text, &p(&[]), true).is_err());
     assert!(parse_extraction("{\"suggestions\": [ {broken", &reg, text, &p(&[]), true).is_err());
     // the prompt offers only allowed fields
     let (_, user) = extraction_prompt(&reg, text, false);
-    assert!(user.contains("- smoking") && !user.contains("- religiosity") && !user.contains("- phone") && !user.contains("- full_name") && !user.contains("- children ("));
+    assert!(user.contains("- smoking") && user.contains("- religiosity") && !user.contains("- phone") && !user.contains("- full_name") && !user.contains("- children (") && !user.contains("- Extraversion"));
+    // include_sensitive no longer changes which fields are offered
     let (_, user) = extraction_prompt(&reg, text, true);
-    assert!(user.contains("- religiosity") && !user.contains("- phone"));
+    assert!(user.contains("- religiosity") && !user.contains("- phone") && !user.contains("- Extraversion"));
 }
 
 #[test]
@@ -272,24 +278,26 @@ fn facts_carry_free_text_as_written_and_leave_the_never_shared_fields_out() {
     let card = card_for(&a, &b);
     let facts = build_pair_facts(&a, &b, &[], &[], &card, &reg, false);
     let all = facts.iter().map(|f| f.text.clone()).collect::<Vec<_>>().join("\n");
-    // never-shared fields and sensitive text stay out of the default view
-    for gone in ["Karimi", "Ali Rezaei", "ali_r", "secret condition"] {
+    // only the three never-shared fields stay out of the default view
+    for gone in ["Karimi", "Ali Rezaei", "ali_r"] {
         assert!(!all.contains(gone), "{gone} leaked: {all}");
     }
+    // health notes are non-sensitive now and always reach the model
+    assert!(all.contains("secret condition"), "health notes are sent: {all}");
     // free text is not scrubbed
     assert!(all.contains("Sara") && all.contains("hiking") && all.contains("09123456789") && all.contains("Age: 29") && all.contains("Age: 33"));
     // ids are unique, grouped by source, and the scorecard is included
     let ids: std::collections::BTreeSet<_> = facts.iter().map(|f| f.id.clone()).collect();
     assert_eq!(ids.len(), facts.len());
     assert!(facts.iter().any(|f| f.id == "A1") && facts.iter().any(|f| f.id == "B1") && facts.iter().any(|f| f.source == "S"));
-    // sensitive facts appear only when explicitly included
+    // `include_sensitive` is ignored; the three identity fields never appear
     let with = build_pair_facts(&a, &b, &[], &[], &card, &reg, true);
     assert!(with.iter().any(|f| f.text.contains("secret condition")));
     assert!(!with.iter().any(|f| f.text.contains("ali_r")), "the telegram username field is never sent");
 }
 
 #[test]
-fn preferences_become_citable_facts_without_sensitive_ones_by_default() {
+fn preferences_become_citable_facts_except_the_three_identity_fields() {
     let reg = default_registry();
     let (a, b) = pair();
     let card = card_for(&a, &b);
@@ -300,7 +308,7 @@ fn preferences_become_citable_facts_without_sensitive_ones_by_default() {
     ];
     let facts = build_pair_facts(&a, &b, &prefs, &[], &card, &reg, false);
     let ps: Vec<&AiFact> = facts.iter().filter(|f| f.source == "P").collect();
-    assert_eq!(ps.len(), 1);
+    assert_eq!(ps.len(), 2, "religion preferences are no longer filtered");
     assert!(ps[0].text.starts_with("Person A looks for: Smoking is never"));
 }
 

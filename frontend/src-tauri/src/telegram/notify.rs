@@ -7,7 +7,7 @@ use super::render;
 use super::types::{button, Keyboard};
 use crate::mm::match_repo::{MatchRepo, MatchRow};
 use crate::mm::repository::{MmRepository, StoredProfile};
-use matchmaking_core::{build_introduction_card_for, first_name_for, IntroCard, Locale, MatchStatus};
+use matchmaking_core::{anonymous_name, build_introduction_card_for, CompletionContext, IntroCard, Locale, MatchStatus};
 use sqlx::SqlitePool;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -22,8 +22,7 @@ pub async fn reachable_link(pool: &SqlitePool, profile_id: &str) -> Result<Optio
 pub async fn card_for(pool: &SqlitePool, profile: &StoredProfile, locale: Locale) -> Result<IntroCard, String> {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let fields = repo::introduction_fields(pool).await.map_err(err)?;
-    let first = repo::show_first_name(pool).await.map_err(err)?;
-    Ok(build_introduction_card_for(&profile.profile, &reg, &fields, first, locale))
+    Ok(build_introduction_card_for(&profile.profile, &reg, &fields, false, locale))
 }
 
 pub fn intro_keyboard(locale: Locale, match_id: &str) -> Keyboard {
@@ -70,8 +69,7 @@ async fn after_status_change_inner(pool: &SqlitePool, match_id: &str, from: Matc
         MatchStatus::BothInterested => {
             for me in [&m.profile_a, &m.profile_b] {
                 let Some(link) = reachable_link(pool, me).await? else { continue };
-                let other = MmRepository::get_profile(pool, other_of(&m, me)).await.map_err(err)?.ok_or("Profile not found")?;
-                let name = first_name_for(&other.profile, repo::show_first_name(pool).await.map_err(err)?, link.locale);
+                let name = anonymous_name(link.locale).to_string();
                 repo::enqueue(pool, me, "both_interested", &render::both_interested_text(link.locale, &name), None, Some(&m.id)).await.map_err(err)?;
             }
         }
@@ -144,18 +142,25 @@ pub async fn queue_reminders(pool: &SqlitePool) -> Result<usize, String> {
             if sent >= MAX_INTRO_REMINDERS || !older_than(&last, REMIND_AFTER_DAYS) {
                 continue;
             }
-            let other = MmRepository::get_profile(pool, other_of(&m, me)).await.map_err(err)?.ok_or("Profile not found")?;
-            let name = first_name_for(&other.profile, repo::show_first_name(pool).await.map_err(err)?, link.locale);
+            let name = anonymous_name(link.locale).to_string();
             repo::enqueue(pool, me, "intro_reminder", &render::reminder_intro_text(link.locale, &name), Some(&intro_keyboard(link.locale, &m.id)), Some(&m.id)).await.map_err(err)?;
             queued += 1;
         }
     }
     // profiles that still lack required information
     let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
     for sp in MmRepository::list_profiles(pool, false).await.map_err(err)? {
-        let missing = sp.profile.missing_required(&reg);
-        if missing.is_empty() {
+        let ctx = CompletionContext { big5_applies: big5.contains(&sp.profile.id) };
+        let report = sp.profile.completion_report(&reg, &ctx);
+        if report.is_complete() {
             continue;
+        }
+        let mut missing: Vec<String> = vec![];
+        for issue in &report.issues {
+            if !missing.contains(&issue.field) {
+                missing.push(issue.field.clone());
+            }
         }
         let Some(link) = reachable_link(pool, &sp.profile.id).await? else { continue };
         // The first reminder is due a few days after linking, not straight away.

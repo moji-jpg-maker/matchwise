@@ -39,7 +39,6 @@ export function AiSettingsPanel() {
   const [baseUrl, setBaseUrl] = useState('');
   const [localSensitive, setLocalSensitive] = useState(true);
   const [key, setKey] = useState('');
-  const [consentSensitive, setConsentSensitive] = useState(false);
   const [log, setLog] = useState<AiLogRow[]>([]);
   const [showLog, setShowLog] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -50,7 +49,6 @@ export function AiSettingsPanel() {
     setModel(v.config.model);
     setBaseUrl(v.config.base_url);
     setLocalSensitive(v.config.local_include_sensitive);
-    setConsentSensitive(v.consent?.include_sensitive ?? false);
   }, []);
 
   const load = useCallback(async () => {
@@ -156,12 +154,6 @@ export function AiSettingsPanel() {
               <Input className="col-span-2" dir="ltr" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
             </div>
           )}
-          {provider !== 'none' && !urlIsCloud && (
-            <label className="flex items-start gap-2 text-sm">
-              <input type="checkbox" className="mt-1" checked={localSensitive} onChange={(e) => setLocalSensitive(e.target.checked)} />
-              <span>{t('ai.localSensitive')}</span>
-            </label>
-          )}
           {provider !== 'none' && (
             <div className={`text-sm rounded p-2 border ${urlIsCloud ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-green-50 border-green-200 text-green-900'}`}>
               {urlIsCloud ? t('ai.urlCloud') : (isBuiltin ? t('ai.builtinLocal') : t('ai.urlLocal'))}
@@ -178,16 +170,12 @@ export function AiSettingsPanel() {
             <pre className="whitespace-pre-wrap text-sm bg-gray-50 border rounded p-3 font-sans">{s.consent_text}</pre>
             {s.consent && s.consent.version === s.consent_version ? (
               <div className="flex items-center gap-3 text-sm">
-                <span className="px-2 py-0.5 rounded bg-green-100 text-green-800">{t('ai.consentAccepted', { date: fmt.date(s.consent.at) })}{s.consent.include_sensitive ? t('ai.consentSensitiveIncluded') : ''}</span>
+                <span className="px-2 py-0.5 rounded bg-green-100 text-green-800">{t('ai.consentAccepted', { date: fmt.date(s.consent.at) })}</span>
                 <Button size="sm" variant="outline" disabled={busy} onClick={() => run(() => invoke<AiSettings>('ai_set_cloud_consent', { accept: false, includeSensitive: false, locale }), t('ai.consentWithdrawn'))}>{t('ai.withdraw')}</Button>
               </div>
             ) : (
               <div className="space-y-2">
-                <label className="flex items-start gap-2 text-sm">
-                  <input type="checkbox" className="mt-1" checked={consentSensitive} onChange={(e) => setConsentSensitive(e.target.checked)} />
-                  <span>{t('ai.consentSensitiveOption')}</span>
-                </label>
-                <Button size="sm" disabled={busy} onClick={() => run(() => invoke<AiSettings>('ai_set_cloud_consent', { accept: true, includeSensitive: consentSensitive, locale }), t('ai.consentRecorded'))}>{t('ai.consentAccept')}</Button>
+                <Button size="sm" disabled={busy} onClick={() => run(() => invoke<AiSettings>('ai_set_cloud_consent', { accept: true, includeSensitive: false, locale }), t('ai.consentRecorded'))}>{t('ai.consentAccept')}</Button>
               </div>
             )}
           </div>

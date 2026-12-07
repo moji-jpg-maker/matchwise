@@ -55,7 +55,10 @@ export function RecordsInput({ defs, entries, entryLabel, addLabel, onChange }: 
               const v = entry[d.key];
               return (
                 <label key={d.key} className="text-xs text-gray-600 space-y-1 block">
-                  <span>{fieldLabel(d, locale)}</span>
+                  <span>
+                    {fieldLabel(d, locale)}
+                    {d.required && <span className="text-red-500"> *</span>}
+                  </span>
                   {kind === 'number' && (
                     <Input
                       type="number"
@@ -65,10 +68,19 @@ export function RecordsInput({ defs, entries, entryLabel, addLabel, onChange }: 
                     />
                   )}
                   {kind === 'text' && (
-                    <Input
-                      value={typeof v === 'string' ? v : ''}
-                      onChange={(e) => setSub(i, d.key, e.target.value === '' ? null : e.target.value)}
-                    />
+                    <div className="space-y-1">
+                      <Input
+                        value={typeof v === 'string' ? v : ''}
+                        onChange={(e) => setSub(i, d.key, e.target.value === '' ? null : e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="text-[11px] text-blue-600 hover:underline"
+                        onClick={() => setSub(i, d.key, t('profile.notApplicableValue'))}
+                      >
+                        {t('profile.notApplicableHint')}
+                      </button>
+                    </div>
                   )}
                   {kind === 'bool' && (
                     <select

@@ -40,7 +40,7 @@ fn collect_field(
     definition: Option<&FieldDef>,
     protected: &mut Vec<String>,
 ) {
-    if NEVER_SHARED.contains(&key) || definition.is_none_or(|definition| definition.sensitive) {
+    if NEVER_SHARED.contains(&key) {
         collect_value(value, protected);
     } else if let (
         Value::Records(rows),
@@ -226,7 +226,7 @@ pub(crate) async fn info_field_on(
     let definition: Option<String> = sqlx::query_scalar("SELECT definition FROM mm_field_definitions WHERE org_id=? AND key=?")
         .bind(ORG).bind(field).fetch_optional(&mut *connection).await.map_err(err)?;
     let definition: FieldDef = serde_json::from_str(&definition.ok_or("Unknown field")?).map_err(err)?;
-    if definition.sensitive || matches!(definition.kind, FieldKind::Records(_)) {
+    if matches!(definition.kind, FieldKind::Records(_)) {
         return Err("Field is not available for an information request".into());
     }
     let data: Option<String> = sqlx::query_scalar("SELECT data FROM mm_profiles WHERE id=? AND org_id=? AND status='active'")

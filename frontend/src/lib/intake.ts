@@ -93,6 +93,17 @@ export const bulkFieldPlan = (
   };
 };
 
+/** The three identity fields are never shared or sent to a model. */
+export const NEVER_SHARED_KEYS = ['full_name', 'telegram_username', 'phone'];
+
+/**
+ * Whether a field may be an extraction target. Records, Big Five scores and runtime questionnaire scores come from
+ * structured instruments, never model inference; only the three identity fields are hard-blocked. `sensitive` no
+ * longer gates AI, so it is ignored here beyond the runtime score fields it still marks.
+ */
+export const isExtractionField = (field: ExtractionPresetField): boolean =>
+  !NEVER_SHARED_KEYS.includes(field.key) && !field.key.startsWith('big5_') && !field.sensitive;
+
 /** The fields a one-by-one run may offer: every eligible key the provider/consent gate allows. */
-export const allowedFieldKeys = (fields: ExtractionPresetField[], includeSensitive: boolean): string[] =>
-  fields.filter((field) => includeSensitive || !field.sensitive).map((field) => field.key);
+export const allowedFieldKeys = (fields: ExtractionPresetField[], _includeSensitive: boolean): string[] =>
+  fields.filter(isExtractionField).map((field) => field.key);

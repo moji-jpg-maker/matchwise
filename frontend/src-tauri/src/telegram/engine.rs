@@ -480,7 +480,8 @@ async fn show_status(pool: &SqlitePool, link: &Link) -> R {
     let p = load_profile(pool, &link.profile_id).await?;
     let loc = link.locale;
     let mut text = String::from(loc.pick("<b>Status</b>\n", "<b>وضعیت</b>\n"));
-    match p.profile.completeness(&reg) {
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    match p.profile.completion_report(&reg, &ctx).completeness {
         Some(c) if c < 1.0 => {
             let percent = num(loc, (c * 100.0).round());
             text.push_str(&match loc {
@@ -613,23 +614,237 @@ async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, res
 
 // ------------------------------------------------------------------ editing the profile
 
+/// What the bot may collect from a candidate: everything except Big Five scores and runtime
+/// questionnaire score fields (sensitive numeric fields). Child records are collected by the
+/// staged editor, not as a single free-text answer.
 pub(super) fn editable(def: &FieldDef) -> bool {
-    !matches!(def.kind, FieldKind::Records(_))
+    !def.key.starts_with("big5_") && !(def.sensitive && matches!(def.kind, FieldKind::Number))
+}
+
+/// Big Five applicability for one profile, from any questionnaire response targeting a Big Five field.
+pub(super) async fn completion_ctx(pool: &SqlitePool, profile_id: &str) -> Result<matchmaking_core::CompletionContext, String> {
+    let ids = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    Ok(matchmaking_core::CompletionContext { big5_applies: ids.contains(profile_id) })
+}
+
+/// Required fields that still need work, in registry order, filtered to what the bot can edit.
+pub(super) fn editable_queue(profile: &Profile, reg: &FieldRegistry, ctx: &matchmaking_core::CompletionContext) -> Vec<String> {
+    let report = profile.completion_report(reg, ctx);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for issue in report.issues {
+        if seen.insert(issue.field.clone()) && reg.get(&issue.field).map_or(false, editable) {
+            out.push(issue.field);
+        }
+    }
+    out
+}
+
+fn child_state(flow: &str, queue: Vec<String>, rows: &[std::collections::BTreeMap<String, Value>], row: usize, sub: usize, count: usize) -> Json {
+    json!({
+        "flow": flow,
+        "queue": queue,
+        "current": "children",
+        "child": {
+            "rows": serde_json::to_value(rows).unwrap_or(Json::Null),
+            "row": row,
+            "sub": sub,
+            "count": count,
+        }
+    })
+}
+
+fn ask_child_field(chat_id: i64, loc: Locale, parent: &FieldDef, sub: &FieldDef, row_idx: usize, count: usize) -> Reply {
+    let mut text = format!("<b>{}</b>\n", render::esc(parent.label_for(loc)));
+    text.push_str(&match loc {
+        Locale::En => format!("Child {} of {}\n", row_idx + 1, count),
+        Locale::Fa => format!("فرزند {} از {}\n", num(loc, row_idx + 1), num(loc, count)),
+    });
+    text.push_str(&format!("<b>{}</b>\n", render::esc(sub.label_for(loc))));
+    match &sub.kind {
+        FieldKind::Choice(opts) => {
+            text.push_str(loc.pick("Choose one:", "یکی را انتخاب کنید:"));
+            let kb = rows(opts.iter().enumerate().map(|(i, o)| button(pretty(o), format!("edit:c:{i}"))).collect(), 2);
+            Reply::with_keyboard(chat_id, text, kb)
+        }
+        FieldKind::Bool => Reply::with_keyboard(
+            chat_id,
+            format!("{text}{}", loc.pick("Yes or no?", "بله یا خیر؟")),
+            vec![vec![button(loc.pick("Yes", "بله"), "edit:b:1"), button(loc.pick("No", "خیر"), "edit:b:0")]],
+        ),
+        FieldKind::Number => Reply::with_keyboard(chat_id, format!("{text}{}", loc.pick("Send a number.", "یک عدد بفرستید.")), vec![]),
+        _ => {
+            let mut kb = vec![];
+            if sub.key == "notes" {
+                kb.push(vec![button(not_applicable_phrase(loc), "edit:na")]);
+            }
+            Reply::with_keyboard(chat_id, format!("{text}{}", loc.pick("Type your answer.", "پاسخ خود را بنویسید.")), kb)
+        }
+    }
+}
+
+/// Begin the staged child-record editor: collect exactly `children_count` complete rows.
+async fn start_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, queue: Vec<String>) -> R {
+    let def = reg.get("children").ok_or("children field missing")?.clone();
+    let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
+    let p = load_profile(pool, &link.profile_id).await?;
+    let count = match p.profile.get("children_count") {
+        Some(Value::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+        _ => 0,
+    };
+    let mut rows: Vec<std::collections::BTreeMap<String, Value>> = match p.profile.get("children") {
+        Some(Value::Records(r)) => r.clone(),
+        _ => vec![],
+    };
+    rows.resize(count, std::collections::BTreeMap::new());
+    if count == 0 || subs.is_empty() {
+        return advance_after_child(pool, link, reg, flow, queue, vec![]).await;
+    }
+    repo::set_state(pool, link.chat_id, &child_state(flow, queue, &rows, 0, 0, count)).await.map_err(err)?;
+    Ok(vec![ask_child_field(link.chat_id, link.locale, &def, &subs[0], 0, count)])
+}
+
+/// Record one child sub-field value, then ask the next sub-field or finish the editor.
+async fn apply_child_value(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut st: Json, value: Value) -> R {
+    let def = reg.get("children").ok_or("children field missing")?.clone();
+    let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
+    let mut rows: Vec<std::collections::BTreeMap<String, Value>> =
+        st["child"]["rows"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
+    let row = st["child"]["row"].as_u64().unwrap_or(0) as usize;
+    let sub = st["child"]["sub"].as_u64().unwrap_or(0) as usize;
+    let count = st["child"]["count"].as_u64().unwrap_or(0) as usize;
+    if let (Some(r), Some(sd)) = (rows.get_mut(row), subs.get(sub)) {
+        r.insert(sd.key.clone(), value);
+    }
+    let mut next_row = row;
+    let mut next_sub = sub + 1;
+    if next_sub >= subs.len() {
+        next_row += 1;
+        next_sub = 0;
+    }
+    if next_row >= count {
+        return finish_child_editor(pool, link, reg, st, rows).await;
+    }
+    st["child"]["rows"] = serde_json::to_value(&rows).unwrap_or(Json::Null);
+    st["child"]["row"] = json!(next_row);
+    st["child"]["sub"] = json!(next_sub);
+    repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
+    let mut out = vec![Reply::text(link.chat_id, link.locale.pick("Saved.", "ذخیره شد."))];
+    out.push(ask_child_field(link.chat_id, link.locale, &def, &subs[next_sub], next_row, count));
+    Ok(out)
+}
+
+/// Save all collected child rows atomically and continue the queue.
+async fn finish_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: Json, rows: Vec<std::collections::BTreeMap<String, Value>>) -> R {
+    let def = reg.get("children").cloned().ok_or("children field missing")?;
+    let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
+    for (i, row) in rows.iter().enumerate() {
+        for sd in subs {
+            if !row.contains_key(&sd.key) {
+                return Ok(vec![Reply::text(
+                    link.chat_id,
+                    match link.locale {
+                        Locale::En => format!("Child {} still needs {}.", i + 1, sd.label),
+                        Locale::Fa => format!("فرزند {} هنوز به «{}» نیاز دارد.", num(link.locale, i + 1), sd.label_fa.as_deref().unwrap_or(&sd.label)),
+                    },
+                )]);
+            }
+        }
+    }
+    let value = Value::Records(rows);
+    if let Err(e) = reg.validate_value_for("children", &value, link.locale) {
+        return Ok(vec![Reply::text(link.chat_id, format!("{} {}", link.locale.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&e)))]);
+    }
+    let mut p = load_profile(pool, &link.profile_id).await?;
+    let registering = state_str(&st, "flow").as_deref() == Some("register");
+    let actor = if registering { matchmaking_core::autonomy::Actor::Candidate } else { matchmaking_core::autonomy::Actor::Matchmaker };
+    if !p.profile.set("children", value, Provenance::User) {
+        return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your matchmaker has already filled this in, so only they can change it.", "مشاورتان قبلاً این را پر کرده است، پس فقط او می‌تواند آن را تغییر دهد."))]);
+    }
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    MmRepository::audit_as(pool, actor, "update", "profile", &link.profile_id, Some("children")).await;
+    let flow = state_str(&st, "flow").unwrap_or_else(|| "edit".to_string());
+    let queue = state_list(&st, "queue");
+    let out = vec![Reply::text(link.chat_id, link.locale.pick("Saved.", "ذخیره شد."))];
+    advance_after_child(pool, link, reg, &flow, queue, out).await
+}
+
+async fn advance_after_child(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, mut queue: Vec<String>, out: Vec<Reply>) -> R {
+    if queue.first().map(|k| k == "children").unwrap_or(false) {
+        queue.remove(0);
+    }
+    if flow == "register" {
+        Box::pin(super::registration::next_question(pool, link, reg, queue, out)).await
+    } else {
+        Box::pin(continue_edit_queue(pool, link, reg, queue, out)).await
+    }
+}
+
+async fn child_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let def = reg.get("children").cloned().ok_or("children field missing")?;
+    let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
+    let sub = st["child"]["sub"].as_u64().unwrap_or(0) as usize;
+    let row = st["child"]["row"].as_u64().unwrap_or(0) as usize;
+    let count = st["child"]["count"].as_u64().unwrap_or(0) as usize;
+    let Some(sd) = subs.get(sub) else { return Ok(vec![]) };
+    let Some(value) = parse_typed(sd, text) else {
+        return Ok(vec![Reply::text(link.chat_id, link.locale.pick("I could not read that.", "نتوانستم این را بخوانم.")), ask_child_field(link.chat_id, link.locale, &def, sd, row, count)]);
+    };
+    apply_child_value(pool, link, &reg, st, value).await
+}
+
+async fn child_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, st: Json, mut out: Vec<Reply>) -> R {
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let def = reg.get("children").cloned().ok_or("children field missing")?;
+    let FieldKind::Records(subs) = &def.kind else { return Ok(out) };
+    let sub = st["child"]["sub"].as_u64().unwrap_or(0) as usize;
+    let Some(sd) = subs.get(sub) else { return Ok(out) };
+    let value: Option<Value> = match (rest.split_once(':'), &sd.kind) {
+        (Some(("c", i)), FieldKind::Choice(opts)) => i.parse::<usize>().ok().and_then(|i| opts.get(i)).map(|o| Value::Text(o.clone())),
+        (Some(("b", v)), FieldKind::Bool) => Some(Value::Bool(v == "1")),
+        _ if rest == "na" && matches!(sd.kind, FieldKind::Text) => Some(Value::Text(not_applicable_phrase(link.locale).to_string())),
+        _ => None,
+    };
+    let Some(value) = value else {
+        out.push(Reply::text(link.chat_id, link.locale.pick("Please answer with the buttons.", "لطفاً با دکمه‌ها پاسخ دهید.")));
+        return Ok(out);
+    };
+    let _ = cb_id;
+    out.extend(apply_child_value(pool, link, &reg, st, value).await?);
+    Ok(out)
+}
+
+/// If the next queued field is the children records group, start the staged editor instead of asking it as text.
+pub(super) async fn maybe_start_children(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, queue: &[String]) -> Result<Option<Vec<Reply>>, String> {
+    let Some(next) = queue.first() else { return Ok(None) };
+    let Some(def) = reg.get(next) else { return Ok(None) };
+    if !matches!(def.kind, FieldKind::Records(_)) {
+        return Ok(None);
+    }
+    Ok(Some(start_child_editor(pool, link, reg, flow, queue.to_vec()).await?))
 }
 
 async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = load_profile(pool, &link.profile_id).await?;
-    let queue: Vec<String> = p.profile.missing_required(&reg).into_iter().filter(|k| reg.get(k).map_or(false, editable)).collect();
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    let queue = editable_queue(&p.profile, &reg, &ctx);
+    let intro = Reply::text(
+        link.chat_id,
+        link.locale.pick(
+            "Let's complete your profile. You can skip any question, or send /cancel to stop.",
+            "بیایید پروفایل شما را کامل کنیم. می‌توانید هر پرسشی را رد کنید یا برای توقف /cancel را بفرستید.",
+        ),
+    );
+    if let Some(replies) = maybe_start_children(pool, link, &reg, "edit", &queue).await? {
+        let mut out = vec![intro];
+        out.extend(replies);
+        return Ok(out);
+    }
     if let Some(first) = queue.first().cloned() {
         repo::set_state(pool, link.chat_id, &json!({"flow": "edit", "queue": queue, "current": first, "multi": []})).await.map_err(err)?;
-        let mut out = vec![Reply::text(
-            link.chat_id,
-            link.locale.pick(
-                "Let's complete your profile. You can skip any question, or send /cancel to stop.",
-                "بیایید پروفایل شما را کامل کنیم. می‌توانید هر پرسشی را رد کنید یا برای توقف /cancel را بفرستید.",
-            ),
-        )];
+        let mut out = vec![intro];
         out.push(ask_field(link.chat_id, link.locale, reg.get(&first).ok_or("field missing")?, &[]));
         return Ok(out);
     }
@@ -680,9 +895,28 @@ pub(super) fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[S
         }
         _ => {
             text.push_str(loc.pick("Type your answer.", "پاسخ خود را بنویسید."));
-            Reply::with_keyboard(chat_id, text, vec![vec![skip]])
+            let mut kb = vec![];
+            if has_not_applicable(&def.key) {
+                kb.push(vec![button(not_applicable_phrase(loc), "edit:na")]);
+            }
+            kb.push(vec![skip]);
+            Reply::with_keyboard(chat_id, text, kb)
         }
     }
+}
+
+/// Free-text fields where "None / not applicable" is a real, storable answer.
+const NOT_APPLICABLE_FIELDS: &[&str] = &[
+    "health_notes", "lifestyle_notes", "birthplace", "province", "family_origin", "financial_situation",
+    "religion", "occupation", "father_occupation", "mother_occupation",
+];
+
+fn has_not_applicable(key: &str) -> bool {
+    NOT_APPLICABLE_FIELDS.contains(&key)
+}
+
+fn not_applicable_phrase(loc: Locale) -> &'static str {
+    loc.pick("None / not applicable", "هیچ‌کدام / نامرتبط")
 }
 
 pub(super) fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
@@ -746,23 +980,32 @@ pub(super) async fn save_answer_as(
 }
 
 /// Move to the next question, or finish.
-async fn advance_edit(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, mut out: Vec<Reply>) -> R {
-    let flow = state_str(st, "flow").unwrap_or_else(|| "edit".to_string());
+async fn advance_edit(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, out: Vec<Reply>) -> R {
     let mut queue = state_list(st, "queue");
     if !queue.is_empty() {
         queue.remove(0);
     }
+    continue_edit_queue(pool, link, reg, queue, out).await
+}
+
+async fn continue_edit_queue(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, queue: Vec<String>, mut out: Vec<Reply>) -> R {
+    if let Some(replies) = maybe_start_children(pool, link, reg, "edit", &queue).await? {
+        out.extend(replies);
+        return Ok(out);
+    }
     if let Some(next) = queue.first().cloned() {
-        repo::set_state(pool, link.chat_id, &json!({"flow": flow, "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
+        repo::set_state(pool, link.chat_id, &json!({"flow": "edit", "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
         out.push(ask_field(link.chat_id, link.locale, reg.get(&next).ok_or("field missing")?, &[]));
         return Ok(out);
     }
     repo::clear_state(pool, link.chat_id).await.map_err(err)?;
     let p = load_profile(pool, &link.profile_id).await?;
     let loc = link.locale;
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    let report = p.profile.completion_report(reg, &ctx);
     out.push(Reply::text(
         link.chat_id,
-        match p.profile.completeness(reg) {
+        match report.completeness {
             Some(c) if c < 1.0 => {
                 let percent = num(loc, (c * 100.0).round());
                 match loc {
@@ -779,6 +1022,9 @@ async fn advance_edit(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &
 async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
+    if st.get("child").is_some() {
+        return child_text(pool, link, st, text).await;
+    }
     match state_str(&st, "flow").as_deref() {
         Some("request_info") => requested_answer(pool, link, st, text).await,
         Some("register") => super::registration::text(pool, link, st, text).await,
@@ -1152,6 +1398,11 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     // "edit:f:<key>" starts a single-field edit from the menu
     if let Some(key) = rest.strip_prefix("f:") {
         let Some(def) = reg.get(key).filter(|d| editable(d)) else { return Ok(vec![toast(cb_id, invalid)]) };
+        if matches!(def.kind, FieldKind::Records(_)) {
+            let mut out = vec![done(cb_id)];
+            out.extend(start_child_editor(pool, link, &reg, "edit", vec![key.to_string()]).await?);
+            return Ok(out);
+        }
         repo::set_state(pool, chat_id, &json!({"flow": "edit", "queue": [key], "current": key, "multi": []})).await.map_err(err)?;
         out.push(ask_field(chat_id, loc, def, &[]));
         return Ok(out);
@@ -1161,6 +1412,9 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         return Ok(vec![toast(cb_id, loc.pick("This question is no longer open. Send /edit to start again.", "این پرسش دیگر باز نیست. برای شروع دوباره /edit را بفرستید."))]);
     };
     let registering = state_str(&st, "flow").as_deref() == Some("register");
+    if st.get("child").is_some() {
+        return child_callback(pool, link, cb_id, rest, st, out).await;
+    }
     let Some(key) = state_str(&st, "current") else { return Ok(vec![toast(cb_id, closed)]) };
     let def = reg.get(&key).ok_or("field missing")?.clone();
 
@@ -1192,6 +1446,9 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         _ if rest == "done" && matches!(def.kind, FieldKind::MultiChoice(_)) => {
             let sel = state_list(&st, "multi");
             if sel.is_empty() { None } else { Some(Value::List(sel)) }
+        }
+        _ if rest == "na" && matches!(def.kind, FieldKind::Text) && has_not_applicable(&key) => {
+            Some(Value::Text(not_applicable_phrase(loc).to_string()))
         }
         _ => None,
     };

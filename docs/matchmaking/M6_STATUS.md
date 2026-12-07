@@ -12,9 +12,9 @@ behind a recorded consent, an API key in the credential store, HTTPS and a previ
 - **Pair analysis must cite the facts.** The model receives numbered facts (A1.., B1.., stated preferences P1.., rule results S1..) and every statement except questions must cite listed fact
   ids; statements citing nothing, or ids that do not exist, are removed. The analysis is stored, marked **out of date** when profiles, preferences, rules or weights change, and explicitly cannot
   change a score or status.
-- **Data that is sent.** Since M11 the rule is: phone, Telegram username, full name and date of birth are never sent as fields, and free text goes to the model exactly as written — names,
-  phone numbers, e-mail addresses, @handles, links, numbers and dates included — because the provider is trusted and the model can use them. Sensitive fields are left out unless allowed (local
-  model: a setting, default on, because the data stays on the machine; cloud: only if the consent says so). Text inside the `<data>` tags is treated as untrusted (prompt-injection guard), and a
+- **Data that is sent.** The rule is: only the three identity fields (full name, Telegram username, phone) are never sent as fields, and free text goes to the model exactly as written — names,
+  phone numbers, e-mail addresses, @handles, links, numbers and dates included — because the provider is trusted and the model can use them. Every other stored field (date of birth, health,
+  finances, religion, children, scores) is sent; `sensitive` no longer gates AI. Text inside the `<data>` tags is treated as untrusted (prompt-injection guard), and a
   model that obeys an injected instruction still cannot do more than produce a suggestion.
 - **The gate runs before every call.** Provider off, no cloud consent (or an outdated notice), a missing key, or plain http to another machine means the model is never contacted. Only loopback
   addresses count as local; a LAN machine counts as outside this computer.

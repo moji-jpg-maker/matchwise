@@ -8,7 +8,7 @@
 //! Abuse is bounded per chat (messages per minute), per organization (new chats per hour) and per day, and a chat can
 //! be blocked outright. An unfinished registration is reminded twice and archived after a week.
 
-use super::engine::{ask_field, editable, parse_typed, save_answer_as, state_list, state_str};
+use super::engine::{ask_field, completion_ctx, editable_queue, maybe_start_children, parse_typed, save_answer_as, state_list, state_str};
 use super::render;
 use super::repo::{self, Link};
 use super::types::{button, Reply};
@@ -359,12 +359,17 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str) -
 async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
-    let queue: Vec<String> = p.profile.missing_required(&reg).into_iter().filter(|k| reg.get(k).map_or(false, editable)).collect();
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    let queue = editable_queue(&p.profile, &reg, &ctx);
     let out = vec![Reply::text(link.chat_id, render::registration_welcome_text(link.locale))];
     next_question(pool, link, &reg, queue, out).await
 }
 
-async fn next_question(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut queue: Vec<String>, mut out: Vec<Reply>) -> R {
+pub(super) async fn next_question(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut queue: Vec<String>, mut out: Vec<Reply>) -> R {
+    if let Some(replies) = maybe_start_children(pool, link, reg, "register", &queue).await? {
+        out.extend(replies);
+        return Ok(out);
+    }
     if let Some(next) = queue.first().cloned() {
         repo::set_state(pool, link.chat_id, &json!({"flow": "register", "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
         out.push(ask_field(link.chat_id, link.locale, reg.get(&next).ok_or("field missing")?, &[]));
@@ -400,6 +405,38 @@ pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
 
 async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>) -> R {
     let chat_id = link.chat_id;
+    let loc = link.locale;
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    let report = p.profile.completion_report(&reg, &ctx);
+    if !report.is_complete() {
+        repo::clear_state(pool, chat_id).await.map_err(err)?;
+        let only_big5 = !report.issues.is_empty() && report.issues.iter().all(|issue| issue.field.starts_with("big5_"));
+        if only_big5 {
+            out.push(Reply::text(
+                chat_id,
+                loc.pick(
+                    "Your profile is almost complete. Please answer the questionnaire with /questionnaires so your matchmaker can finish it.",
+                    "پروفایل شما تقریباً کامل است. لطفاً با /questionnaires به پرسشنامه پاسخ دهید تا مشاورتان بتواند آن را کامل کند.",
+                ),
+            ));
+        } else {
+            let labels: Vec<String> = report
+                .issues
+                .iter()
+                .filter_map(|issue| reg.get(&issue.field).map(|d| d.label_for(loc).to_string()))
+                .collect();
+            out.push(Reply::text(
+                chat_id,
+                match loc {
+                    Locale::En => format!("Some details are still missing ({}). Send /edit to add them.", labels.join(", ")),
+                    Locale::Fa => format!("برخی اطلاعات هنوز ناقص است ({}). برای افزودن آن‌ها /edit را بفرستید.", labels.join("، ")),
+                },
+            ));
+        }
+        return Ok(out);
+    }
     let now = repo::now_str();
     MmRepository::set_status(pool, &link.profile_id, "active").await.map_err(err)?;
     sqlx::query("UPDATE mm_registrations SET state = 'complete', completed_at = ?, updated_at = ? WHERE chat_id = ?")
@@ -410,8 +447,8 @@ async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>) -> R {
     MmRepository::audit_as(pool, Actor::Candidate, "register_profile", "profile", &link.profile_id, None).await;
     out.push(Reply::with_keyboard(
         chat_id,
-        render::registration_complete_text(link.locale),
-        vec![vec![button(link.locale.pick("Skip", "رد کردن"), "reg:photo:skip")]],
+        render::registration_complete_text(loc),
+        vec![vec![button(loc.pick("Skip", "رد کردن"), "reg:photo:skip")]],
     ));
     Ok(out)
 }

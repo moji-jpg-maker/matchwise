@@ -80,7 +80,15 @@ async fn prepare(
             return Ok(None);
         }
         let registry = MmRepository::registry(pool).await.map_err(err)?;
-        let missing = profiles[0].profile.missing_required(&registry);
+        let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+        let ctx = matchmaking_core::CompletionContext { big5_applies: big5.contains(&profiles[0].profile.id) };
+        let report = profiles[0].profile.completion_report(&registry, &ctx);
+        let mut missing: Vec<String> = vec![];
+        for issue in &report.issues {
+            if !missing.contains(&issue.field) {
+                missing.push(issue.field.clone());
+            }
+        }
         if missing.is_empty() {
             return Ok(None);
         }

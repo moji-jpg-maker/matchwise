@@ -39,7 +39,7 @@ finish, and always return something; the model is optional and is only asked abo
     that describe the desired partner, so "looking for a woman" never sets the person's own gender. The
     clause starts after the nearest conjunction, so "41 years old and looking for a woman" keeps the age.
   - Two different values for one field make it ambiguous: no suggestion, field reported for the model tier.
-  - Skips `NEVER_SHARED` and `Records` fields. It may read sensitive fields, because it runs locally.
+  - Skips the three `NEVER_SHARED` identity fields, `Records`, Big Five and runtime score fields. It reads every other field, including ones flagged sensitive, because it runs locally.
   - `extract_with_rules(registry, text, targets, profile)` returns `RuleExtraction { suggestions, ambiguous }`;
     `FieldSuggestion` gained `source: SuggestionSource { Ai, Rule }`, defaulting to `Ai` on deserialisation.
 - `matchmaking-core/src/ai.rs`:
@@ -199,10 +199,11 @@ downloader will drain.
   state one), and nothing from the partner block. The test also asserts the field set is exactly the
   expected one, that every piece of evidence is an exact substring, and that no evidence comes from the
   partner block.
-- `NEVER_SHARED` (`phone`, `telegram_username`, `full_name`, `date_of_birth`), `llm_eligible` and
-  `llm_targets` are unchanged: the rules read names and birth dates locally, and
-  `ai/tests.rs::names_and_birth_dates_are_read_locally_and_never_sent_to_a_model` pins that a model is never
-  asked for them, even when the matchmaker selects them.
+- `NEVER_SHARED` is now exactly the three identity fields (`phone`, `telegram_username`, `full_name`);
+  `date_of_birth` is no longer hard-blocked, so it is card/AI eligible (it stays out of the default card
+  fields). `llm_eligible`/`llm_targets` still exclude the three identity fields, records, Big Five and
+  runtime score fields; `ai/tests.rs` pins that a model is never asked for the identity fields even when the
+  matchmaker selects them.
 - `CLAUDE.md` records the label-cleaner/alias convention and the line-ownership rule next to the rest of the
   rule-tier constraints.
 

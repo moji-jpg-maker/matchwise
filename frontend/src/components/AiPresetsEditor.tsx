@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useI18n } from '@/i18n';
+import { isExtractionField } from '@/lib/intake';
 import type { ExtractionPreset, ExtractionPresetField, ExtractionPresetsView } from '@/types/matchmaking';
 
 type Draft = {
@@ -19,7 +20,7 @@ type Draft = {
 const newDraft = (fields: ExtractionPresetField[]): Draft => ({
   id: null,
   name: '',
-  fields: new Set(fields.filter((field) => !field.sensitive).map((field) => field.key)),
+  fields: new Set(fields.filter(isExtractionField).map((field) => field.key)),
   withPreferences: false,
   isDefault: false,
 });

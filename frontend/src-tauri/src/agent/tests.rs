@@ -134,9 +134,12 @@ impl LlmBackend for ScriptedLlmBackend {
                         .as_array()
                         .and_then(|ids| ids.first())
                         .and_then(Json::as_i64)
-                })
-                .unwrap();
-            action = call("accept_suggestion", json!({"suggestion_id":suggestion_id}));
+                });
+            // A fully self-registered profile may leave nothing to extract; move straight to the next step.
+            action = match suggestion_id {
+                Some(suggestion_id) => call("accept_suggestion", json!({"suggestion_id":suggestion_id})),
+                None => self.actions.lock().unwrap().pop_front().expect("script exhausted"),
+            };
         }
         if action["args"]["match_id"] == json!("created") {
             let input: Json = serde_json::from_str(user).unwrap();
@@ -3475,7 +3478,7 @@ async fn request_info_scripted_policy_scope_and_screening() {
         }
         let backend = ScriptedLlmBackend::new(vec![
             call("request_info", json!({"field":"city","text":"Where do you live?"})),
-            call("request_info", json!({"field":"health_notes","text":"How is your health?"})),
+            call("request_info", json!({"field":"phone","text":"What is your phone number?"})),
             call("request_info", json!({"field":"occupation","text":"Contact @private"})),
             call("request_info", json!({"field":"occupation","text":"What is your occupation?"})),
             finish(),

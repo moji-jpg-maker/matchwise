@@ -7,8 +7,9 @@ Step one of the psychology and learning milestone (M7). Step two (M7b: outcome d
   scores. Three levels keep the application honest: *Published, validated instrument* (only questionnaires shipped with Matchwise), *Adapted from a published instrument* (must cite the original; its
   evidence does not carry over), and *Written by the matchmaker (not validated)*. A custom questionnaire can never claim the first level, and must state its limitations before it can be saved.
 - **Instruments are versioned and never edited in place**: a new version is a new row, so every response can be read against exactly the questions that produced it. Archiving is respected.
-- **Scores become ordinary profile fields** with *questionnaire* provenance (rank: above AI, below anything a person entered). They are numeric and **sensitive** by default, so they stay out of introduction
-  cards, out of cloud-AI prompts unless allowed, and are not shown back to candidates. A retake replaces the earlier score (both responses are kept); a value a person entered is never overwritten (reported
+- **Scores become ordinary profile fields** with *questionnaire* provenance (rank: above AI, below anything a person entered). The built-in Big Five fields are numeric and non-sensitive now, so they appear on
+  introduction cards only when the matchmaker selects them and are always part of AI context; they are still not shown back to candidates. Runtime score fields created for custom instruments remain sensitive.
+  A retake replaces the earlier score (both responses are kept); a value a person entered is never overwritten (reported
   as "not applied"). Deleting a response can also clear the scores it wrote, and only those.
 - **Shipped with the app:** the 20-item **Mini-IPIP** (Big Five; Donnellan, Oswald, Baird & Lucas, 2006; items from the public-domain IPIP) filling five new fields (4-20 per trait).
 - **Custom questionnaires:** a builder (name, dimension it informs, 2-7 point scale, scores with sum or average, questions with reverse scoring, evidence record). Each score creates a numeric field automatically.

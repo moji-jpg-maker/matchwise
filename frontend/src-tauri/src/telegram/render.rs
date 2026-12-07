@@ -196,10 +196,9 @@ pub fn consent_text(locale: Locale) -> String {
      Please read how your information is handled:\n\n\
      • Messages in this chat pass through Telegram's servers. Do not send anything here you are not comfortable with Telegram handling.\n\
      • Your profile is kept by your matchmaker, who can see everything you send here.\n\
-     • What you type can be processed by an AI model to fill in your profile. When that model runs in the cloud, the text leaves this computer; names, phone numbers, e-mail addresses and other identifying details are removed before it is sent.\n\
-     • Your profile is shared with a possible match only as an introduction card: the few fields your matchmaker chose, and your first name. Contact details, sensitive details, scores and rules are never shared.\n\
-     • I will never show other people your contact details. If you are introduced to someone, they see only the facts your matchmaker chose to share, and your first name.\n\
-     • I will not display sensitive details you have given (for example health or finances) back to you in this chat.\n\
+     • What you type can be processed by an AI model to fill in your profile. When that model runs in the cloud, the text leaves this computer. Every stored field is sent except your full name, Telegram username and phone number.\n\
+     • Your profile is shared with a possible match only as an introduction card: the few fields your matchmaker chose. Your full name, Telegram username and phone number are never shared, and I never show other people your contact details.\n\
+     • Your matchmaker can see everything you send here. Rules and match scores are never shared with other people.\n\
      • Photos you send here are kept with your profile, for your matchmaker, exactly as they arrive.\n\
      • You can stop at any time (/stop), unlink this chat (/unlink) or ask for your data to be deleted (/forget).\n\n\
      Do you agree?"
@@ -208,10 +207,9 @@ pub fn consent_text(locale: Locale) -> String {
      لطفاً بخوانید اطلاعات شما چگونه نگهداری می‌شود:\n\n\
      • پیام‌های این گفتگو از سرورهای تلگرام عبور می‌کنند. چیزی را اینجا نفرستید که راضی نیستید تلگرام آن را پردازش کند.\n\
      • پروفایل شما نزد مشاورتان نگهداری می‌شود و او هر چه را اینجا بفرستید می‌بیند.\n\
-     • آنچه می‌نویسید ممکن است برای تکمیل پروفایل توسط یک مدل هوش مصنوعی پردازش شود. وقتی این مدل در فضای ابری اجرا می‌شود، متن از این رایانه خارج می‌شود؛ نام‌ها، شماره تلفن، نشانی ایمیل و دیگر نشانه‌های هویتی پیش از ارسال حذف می‌شوند.\n\
-     • پروفایل شما فقط در قالب یک کارت معرفی با فرد احتمالی به اشتراک گذاشته می‌شود: همان چند موردی که مشاورتان انتخاب کرده و نام کوچک شما. اطلاعات تماس، اطلاعات حساس، امتیازها و قواعد هرگز به اشتراک گذاشته نمی‌شوند.\n\
-     • من هرگز اطلاعات تماس شما را به دیگران نشان نمی‌دهم. اگر به کسی معرفی شوید، او فقط اطلاعاتی را می‌بیند که مشاورتان برای اشتراک انتخاب کرده و نام کوچک شما را.\n\
-     • من اطلاعات حساسی را که داده‌اید (مثلاً سلامت یا امور مالی) در این گفتگو دوباره به شما نشان نمی‌دهم.\n\
+     • آنچه می‌نویسید ممکن است برای تکمیل پروفایل توسط یک مدل هوش مصنوعی پردازش شود. وقتی این مدل در فضای ابری اجرا می‌شود، متن از این رایانه خارج می‌شود. همه فیلدهای ذخیره‌شده فرستاده می‌شوند به‌جز نام کامل، نام کاربری تلگرام و شماره تلفن شما.\n\
+     • پروفایل شما فقط در قالب یک کارت معرفی با فرد احتمالی به اشتراک گذاشته می‌شود: همان چند موردی که مشاورتان انتخاب کرده است. نام کامل، نام کاربری تلگرام و شماره تلفن شما هرگز به اشتراک گذاشته نمی‌شوند و من هرگز اطلاعات تماس شما را به دیگران نشان نمی‌دهم.\n\
+     • مشاورتان هر چه را اینجا بفرستید می‌بیند. قواعد و امتیازهای تطبیق هرگز با دیگران به اشتراک گذاشته نمی‌شوند.\n\
      • عکس‌هایی که اینجا می‌فرستید در کنار پروفایل شما و برای مشاورتان نگهداری می‌شوند، همان‌گونه که می‌رسند.\n\
      • هر زمان بخواهید می‌توانید متوقف شوید (/stop)، اتصال این گفتگو را قطع کنید (/unlink) یا درخواست حذف اطلاعاتتان را بدهید (/forget).\n\n\
      موافقید؟"
@@ -271,19 +269,21 @@ pub fn welcome_text(locale: Locale, name: &str) -> String {
     }
 }
 
-/// A person's own profile, without any sensitive value: those are only counted.
+/// A person's own profile. The three identity fields and psychological scores stay out; every other stored
+/// field (health, finances, religion, children, ...) is shown, because sensitivity no longer gates visibility.
 pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegistry) -> String {
     let mut lines = vec![];
-    let mut hidden = 0;
     for def in registry.defs() {
         let Some(v) = profile.get(&def.key) else { continue };
+        if matchmaking_core::NEVER_SHARED.contains(&def.key.as_str())
+            || def.key.starts_with("big5_")
+            || (def.sensitive && matches!(def.kind, matchmaking_core::FieldKind::Number))
+        {
+            continue;
+        }
         let label = esc(def.label_for(locale));
         if matches!(def.kind, matchmaking_core::FieldKind::Records(_)) {
             lines.push(format!("{label}: {}", locale.pick("saved", "ذخیره شد")));
-            continue;
-        }
-        if def.sensitive {
-            hidden += 1;
             continue;
         }
         if let Some(t) = display_value(v) {
@@ -297,13 +297,13 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
     for l in lines {
         out.push_str(&format!("• {l}\n"));
     }
-    if hidden > 0 {
-        out.push_str(&match locale {
-            Locale::En => format!("\n{hidden} sensitive detail(s) are saved but not shown here."),
-            Locale::Fa => format!("\n{} مورد اطلاعات حساس ذخیره شده اما اینجا نشان داده نمی‌شود.", number(locale, hidden)),
-        });
+    let report = profile.completion_report(registry, &matchmaking_core::CompletionContext::default());
+    let mut missing: Vec<String> = vec![];
+    for issue in &report.issues {
+        if !missing.contains(&issue.field) {
+            missing.push(issue.field.clone());
+        }
     }
-    let missing = profile.missing_required(registry);
     if !missing.is_empty() {
         let labels: Vec<String> = missing.iter().filter_map(|k| registry.get(k).map(|d| esc(d.label_for(locale)))).collect();
         let separator = locale.pick(", ", "، ");
@@ -311,7 +311,7 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
             Locale::En => format!("\n\nStill needed: {}. Send /edit to add them.", labels.join(separator)),
             Locale::Fa => format!("\n\nهنوز لازم است: {}. برای افزودن آن‌ها /edit را بفرستید.", labels.join(separator)),
         });
-    } else if let Some(c) = profile.completeness(registry) {
+    } else if let Some(c) = report.completeness {
         let percent = (c * 100.0).round();
         out.push_str(&match locale {
             Locale::En => format!("\n\nYour profile is {percent}% complete."),

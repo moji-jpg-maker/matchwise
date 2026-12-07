@@ -28,6 +28,21 @@ export interface ProfileEntry {
   source: Provenance;
 }
 
+export type CompletionIssueKind = 'missing' | 'blank' | 'invalid' | 'incomplete_record' | 'count_mismatch' | 'contradiction';
+
+export interface CompletionIssue {
+  field: string;
+  kind: CompletionIssueKind;
+  detail?: string | null;
+}
+
+export interface CompletionReport {
+  applicable: number;
+  filled: number;
+  completeness: number | null;
+  issues: CompletionIssue[];
+}
+
 export interface ProfileView {
   id: string;
   status: 'active' | 'deactivated';
@@ -36,6 +51,7 @@ export interface ProfileView {
   fields: Record<string, ProfileEntry>;
   completeness: number | null;
   missing_required: string[];
+  completion: CompletionReport;
   issues: { field: string; message: string }[];
 }
 

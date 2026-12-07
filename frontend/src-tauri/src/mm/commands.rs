@@ -1,8 +1,8 @@
 use super::repository::{MmRepository, StoredProfile};
 use crate::state::AppState;
 use matchmaking_core::{
-    conditions_to_expr, evaluate_preferences, preferences_to_ruleset, search, validate_preference_for, Condition, FieldDef,
-    FieldKind, Locale, MatchOutcome, Preference, Profile, Provenance, ValidationIssue, Value,
+    conditions_to_expr, evaluate_preferences, preferences_to_ruleset, search, validate_preference_for, CompletionContext,
+    CompletionReport, Condition, FieldDef, FieldKind, Locale, MatchOutcome, Preference, Profile, Provenance, ValidationIssue, Value,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -72,6 +72,7 @@ pub struct ProfileView {
     pub fields: BTreeMap<String, matchmaking_core::profile::Entry>,
     pub completeness: Option<f64>,
     pub missing_required: Vec<String>,
+    pub completion: CompletionReport,
     pub issues: Vec<ValidationIssue>,
 }
 
@@ -80,7 +81,7 @@ pub struct ProfileSummary {
     pub id: String,
     pub status: String,
     pub updated_at: String,
-    /// Only non-sensitive fields are shown in lists.
+    /// The matchmaker's own list shows the full name; it is never used in candidate-facing cards or messages.
     pub name: Option<String>,
     pub age: Option<f64>,
     pub city: Option<String>,
@@ -95,10 +96,12 @@ pub struct SearchResultRow {
     pub match_result: String,
 }
 
-fn view(sp: StoredProfile, reg: &matchmaking_core::FieldRegistry) -> ProfileView {
+fn view(sp: StoredProfile, reg: &matchmaking_core::FieldRegistry, ctx: &CompletionContext) -> ProfileView {
+    let report = sp.profile.completion_report(reg, ctx);
     ProfileView {
-        completeness: sp.profile.completeness(reg),
+        completeness: report.completeness,
         missing_required: sp.profile.missing_required(reg),
+        completion: report,
         issues: sp.profile.validate(reg),
         id: sp.profile.id,
         status: sp.status,
@@ -108,7 +111,7 @@ fn view(sp: StoredProfile, reg: &matchmaking_core::FieldRegistry) -> ProfileView
     }
 }
 
-pub(crate) fn summary(sp: &StoredProfile, reg: &matchmaking_core::FieldRegistry) -> ProfileSummary {
+pub(crate) fn summary(sp: &StoredProfile, reg: &matchmaking_core::FieldRegistry, ctx: &CompletionContext) -> ProfileSummary {
     // The display name is a sensitive field by default; show it in the matchmaker's own list but never
     // use sensitive fields anywhere that could leave the device.
     let text = |k: &str| match sp.profile.get(k) {
@@ -125,8 +128,14 @@ pub(crate) fn summary(sp: &StoredProfile, reg: &matchmaking_core::FieldRegistry)
             _ => None,
         },
         city: text("city"),
-        completeness: sp.profile.completeness(reg),
+        completeness: sp.profile.completion_report(reg, ctx).completeness,
     }
+}
+
+/// Big Five applicability for one profile, from any questionnaire response whose instrument targets a Big Five field.
+async fn completion_ctx(pool: &sqlx::SqlitePool, profile_id: &str) -> Result<CompletionContext, String> {
+    let ids = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    Ok(CompletionContext { big5_applies: ids.contains(profile_id) })
 }
 
 #[tauri::command]
@@ -164,7 +173,8 @@ pub async fn mm_create_profile(
     MmRepository::insert_profile(pool, &profile).await.map_err(err)?;
     MmRepository::audit(pool, "create", "profile", &profile.id, Some(&keys.join(","))).await;
     let sp = MmRepository::get_profile(pool, &profile.id).await.map_err(err)?.ok_or(locale.pick("Profile not found", "پروفایل پیدا نشد"))?;
-    Ok(view(sp, &reg))
+    let ctx = completion_ctx(pool, &profile.id).await?;
+    Ok(view(sp, &reg, &ctx))
 }
 
 /// Set or clear fields. A `null` value clears the field. Returns the updated profile plus the keys
@@ -211,7 +221,8 @@ pub async fn mm_update_profile_fields(
         MmRepository::audit(pool, "update", "profile", &id, Some(&changed.join(","))).await;
     }
     let sp = MmRepository::get_profile(pool, &id).await.map_err(err)?.ok_or_else(|| profile_not_found(locale))?;
-    Ok(UpdateResult { profile: view(sp, &reg), rejected })
+    let ctx = completion_ctx(pool, &id).await?;
+    Ok(UpdateResult { profile: view(sp, &reg, &ctx), rejected })
 }
 
 #[tauri::command]
@@ -220,7 +231,8 @@ pub async fn mm_get_profile(state: State<'_, AppState>, id: String, locale: Opti
     let pool = state.db_manager.pool();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let sp = MmRepository::get_profile(pool, &id).await.map_err(err)?.ok_or_else(|| profile_not_found(locale))?;
-    Ok(view(sp, &reg))
+    let ctx = completion_ctx(pool, &id).await?;
+    Ok(view(sp, &reg, &ctx))
 }
 
 #[tauri::command]
@@ -231,7 +243,11 @@ pub async fn mm_list_profiles(
     let pool = state.db_manager.pool();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let all = MmRepository::list_profiles(pool, include_deactivated.unwrap_or(false)).await.map_err(err)?;
-    Ok(all.iter().map(|sp| summary(sp, &reg)).collect())
+    let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    Ok(all
+        .iter()
+        .map(|sp| summary(sp, &reg, &CompletionContext { big5_applies: big5.contains(&sp.profile.id) }))
+        .collect())
 }
 
 #[tauri::command]
@@ -267,11 +283,12 @@ pub async fn mm_search_profiles(
     let profiles: Vec<Profile> = stored.iter().map(|s| s.profile.clone()).collect();
     let hits = search(&profiles, &filter, include_unknown.unwrap_or(false));
     let by_id: BTreeMap<&str, &StoredProfile> = stored.iter().map(|s| (s.profile.id.as_str(), s)).collect();
+    let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
     Ok(hits
         .into_iter()
         .filter_map(|h| {
             by_id.get(h.profile_id.as_str()).map(|sp| SearchResultRow {
-                summary: summary(sp, &reg),
+                summary: summary(sp, &reg, &CompletionContext { big5_applies: big5.contains(&sp.profile.id) }),
                 match_result: format!("{:?}", h.result).to_lowercase(),
             })
         })

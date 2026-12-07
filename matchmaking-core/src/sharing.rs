@@ -1,8 +1,9 @@
 //! What may be shown to the *other* person in an introduction.
 //!
 //! An introduction card is built only from fields the matchmaker has chosen to share, never from anything else
-//! in the profile. A few fields can never appear on a card whatever the setting says: contact details, the full
-//! name and the exact date of birth. Contact details are exchanged by the matchmaker, never automatically.
+//! in the profile. The three contact/identity fields can never appear on a card whatever the setting says.
+//! Contact details are exchanged by the matchmaker, never automatically. The card title is always the anonymous
+//! placeholder: the full name stays matchmaker-only.
 
 use crate::field::{FieldKind, FieldRegistry};
 use crate::locale::{localize_digits, Locale};
@@ -15,24 +16,17 @@ pub const DEFAULT_INTRODUCTION_FIELDS: &[&str] = &[
 ];
 
 /// Never shown on a card, even if listed.
-pub const NEVER_SHARED: &[&str] = &["phone", "telegram_username", "full_name", "date_of_birth"];
+pub const NEVER_SHARED: &[&str] = &["full_name", "telegram_username", "phone"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IntroCard {
-    /// First name only (or a neutral placeholder).
+    /// Always the neutral placeholder. Kept as a field so callers do not need to special-case it.
     pub title: String,
     pub lines: Vec<(String, String)>,
 }
 
-/// First word of the full name, if the organization shows first names and one is recorded.
-pub fn first_name_opt(profile: &Profile, show_first_name: bool) -> Option<String> {
-    if show_first_name {
-        if let Some(Value::Text(full)) = profile.get("full_name") {
-            if let Some(first) = full.split_whitespace().next() {
-                return Some(first.chars().take(40).collect());
-            }
-        }
-    }
+/// Deprecated: candidate-facing first names are no longer derived from the full name. Always `None`.
+pub fn first_name_opt(_profile: &Profile, _show_first_name: bool) -> Option<String> {
     None
 }
 
@@ -45,7 +39,7 @@ pub fn first_name_for(profile: &Profile, show_first_name: bool, locale: Locale) 
     first_name_opt(profile, show_first_name).unwrap_or_else(|| anonymous_name(locale).to_string())
 }
 
-/// First word of the full name, or "Someone".
+/// Always "Someone" (deprecated first-name derivation).
 pub fn first_name(profile: &Profile, show_first_name: bool) -> String {
     first_name_for(profile, show_first_name, Locale::En)
 }
@@ -84,12 +78,24 @@ pub fn build_introduction_card_for(profile: &Profile, registry: &FieldRegistry, 
             continue;
         }
         let Some(def) = registry.get(key) else { continue };
-        if matches!(def.kind, FieldKind::Records(_)) {
+        if let FieldKind::Records(subs) = &def.kind {
+            if let Some(Value::Records(rows)) = profile.get(key) {
+                for row in rows {
+                    let parts: Vec<String> = subs
+                        .iter()
+                        .filter_map(|sub| row.get(&sub.key).and_then(|v| display_value_for(v, locale)))
+                        .collect();
+                    if !parts.is_empty() {
+                        lines.push((def.label_for(locale).to_string(), parts.join(locale.pick(", ", "، "))));
+                    }
+                }
+            }
             continue;
         }
         if let Some(text) = profile.get(key).and_then(|v| display_value_for(v, locale)) {
             lines.push((def.label_for(locale).to_string(), text));
         }
     }
-    IntroCard { title: first_name_for(profile, show_first_name, locale), lines }
+    let _ = show_first_name;
+    IntroCard { title: anonymous_name(locale).to_string(), lines }
 }

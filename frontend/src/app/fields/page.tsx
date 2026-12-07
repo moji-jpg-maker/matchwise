@@ -190,6 +190,7 @@ export default function FieldsPage() {
                 {t('fields.sensitiveLabel')}
               </label>
             </div>
+            <p className="text-xs text-gray-500">{t('fields.sensitiveNote')}</p>
             <div className="flex gap-2">
               <Button onClick={save} disabled={saving}>{saving ? t('fields.saving') : t('common.save')}</Button>
               <Button variant="ghost" onClick={() => setDraft(null)} disabled={saving}>{t('common.cancel')}</Button>

@@ -4,8 +4,10 @@ use sqlx::{Row, SqlitePool};
 
 pub const ORG: &str = "default";
 
-/// Version of the default field set. v1 = first M1 release (no `children`), v2 = adds `children`, curated order, v3 = adds the Big Five score fields written by the Mini-IPIP questionnaire, v4 = backfills Persian labels (`label_fa`) on stored default fields.
-const FIELD_SEED_VERSION: i64 = 4;
+/// Version of the default field set. v1 = first M1 release (no `children`), v2 = adds `children`, curated order, v3 = adds the Big Five score fields written by the Mini-IPIP questionnaire, v4 = backfills Persian labels (`label_fa`) on stored default fields, v5 = reclassifies sensitivity (only full_name/telegram_username/phone) and required flags, and appends `not_applicable` options.
+const FIELD_SEED_VERSION: i64 = 5;
+
+const NOT_APPLICABLE: &str = "not_applicable";
 
 fn backfill_persian_labels(stored: &mut FieldDef, default: &FieldDef) -> bool {
     let mut changed = false;
@@ -17,6 +19,37 @@ fn backfill_persian_labels(stored: &mut FieldDef, default: &FieldDef) -> bool {
         for sub in stored_subs.iter_mut() {
             if let Some(default_sub) = default_subs.iter().find(|candidate| candidate.key == sub.key) {
                 changed |= backfill_persian_labels(sub, default_sub);
+            }
+        }
+    }
+    changed
+}
+
+/// Overwrite the default keys' `sensitive`/`required` flags with the current policy, append the
+/// `not_applicable` option where the policy adds it, and recurse into nested record definitions.
+/// Labels, kinds, custom options and matchmaker-created fields are left untouched.
+fn backfill_default_flags(stored: &mut FieldDef, default: &FieldDef) -> bool {
+    let mut changed = false;
+    if stored.sensitive != default.sensitive {
+        stored.sensitive = default.sensitive;
+        changed = true;
+    }
+    if stored.required != default.required {
+        stored.required = default.required;
+        changed = true;
+    }
+    if matches!(stored.key.as_str(), "employment_status" | "religiosity") {
+        if let FieldKind::Choice(opts) = &mut stored.kind {
+            if !opts.iter().any(|o| o == NOT_APPLICABLE) {
+                opts.push(NOT_APPLICABLE.to_string());
+                changed = true;
+            }
+        }
+    }
+    if let (FieldKind::Records(stored_subs), FieldKind::Records(default_subs)) = (&mut stored.kind, &default.kind) {
+        for sub in stored_subs.iter_mut() {
+            if let Some(default_sub) = default_subs.iter().find(|candidate| candidate.key == sub.key) {
+                changed |= backfill_default_flags(sub, default_sub);
             }
         }
     }
@@ -73,7 +106,9 @@ impl MmRepository {
                     .await?;
                 if let Some(stored_json) = stored_json {
                     if let Ok(mut stored) = serde_json::from_str::<FieldDef>(&stored_json) {
-                        if backfill_persian_labels(&mut stored, def) {
+                        let labels = backfill_persian_labels(&mut stored, def);
+                        let flags = backfill_default_flags(&mut stored, def);
+                        if labels || flags {
                             let updated = serde_json::to_string(&stored).map_err(|e| bad(e.to_string()))?;
                             sqlx::query("UPDATE mm_field_definitions SET definition = ? WHERE org_id = ? AND key = ?")
                                 .bind(updated)
@@ -299,6 +334,30 @@ pub struct VersionRow {
 }
 
 impl MmRepository {
+    /// Profiles that have a questionnaire response whose instrument targets a Big Five field. Used to
+    /// decide Big Five applicability for completion without a per-profile query.
+    pub async fn big5_applicable_profile_ids(pool: &SqlitePool) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT r.profile_id, i.definition FROM mm_questionnaire_responses r
+             JOIN mm_instruments i ON i.key = r.instrument_key AND i.version = r.instrument_version
+             WHERE i.org_id = ?",
+        )
+        .bind(ORG)
+        .fetch_all(pool)
+        .await?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            let profile_id: String = r.get("profile_id");
+            let def: String = r.get("definition");
+            if let Ok(instrument) = serde_json::from_str::<matchmaking_core::Instrument>(&def) {
+                if instrument.subscales.iter().any(|s| s.field.starts_with("big5_")) {
+                    out.insert(profile_id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Preferences of every profile, keyed by profile id (used when ranking many candidates).
     pub async fn all_preferences(pool: &SqlitePool) -> Result<std::collections::HashMap<String, Vec<Preference>>, sqlx::Error> {
         let rows = sqlx::query("SELECT profile_id, data FROM mm_preferences WHERE org_id = ?").bind(ORG).fetch_all(pool).await?;
@@ -456,5 +515,118 @@ impl MmRepository {
             .bind(archived).bind(Utc::now().to_rfc3339()).bind(id).bind(ORG)
             .execute(pool).await?;
         Ok(r.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod backfill_tests {
+    use super::*;
+    use matchmaking_core::default_registry;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[test]
+    fn flags_are_reclassified_and_labels_preserved() {
+        let reg = default_registry();
+        let default = reg.get("religion").unwrap().clone();
+        let mut stored = default.clone();
+        stored.sensitive = true;
+        stored.required = false;
+        stored.label = "Custom label".into();
+        assert!(backfill_default_flags(&mut stored, &default));
+        assert!(!stored.sensitive && stored.required);
+        assert_eq!(stored.label, "Custom label", "labels are preserved");
+        assert!(!backfill_default_flags(&mut stored, &default), "idempotent");
+    }
+
+    #[test]
+    fn nested_child_flags_update() {
+        let reg = default_registry();
+        let default = reg.get("children").unwrap().clone();
+        let mut stored = default.clone();
+        stored.sensitive = true;
+        stored.required = false;
+        if let FieldKind::Records(subs) = &mut stored.kind {
+            for sub in subs {
+                sub.sensitive = true;
+                sub.required = false;
+            }
+        }
+        assert!(backfill_default_flags(&mut stored, &default));
+        assert!(!stored.sensitive && stored.required);
+        if let FieldKind::Records(subs) = &stored.kind {
+            assert!(subs.iter().all(|sub| !sub.sensitive && sub.required));
+        } else {
+            panic!("children should stay a records field");
+        }
+        assert!(!backfill_default_flags(&mut stored, &default));
+    }
+
+    #[test]
+    fn not_applicable_option_is_appended_once() {
+        let reg = default_registry();
+        for key in ["employment_status", "religiosity"] {
+            let default = reg.get(key).unwrap().clone();
+            let mut stored = default.clone();
+            if let FieldKind::Choice(opts) = &mut stored.kind {
+                opts.retain(|o| o != NOT_APPLICABLE);
+            }
+            assert!(backfill_default_flags(&mut stored, &default), "{key}");
+            if let FieldKind::Choice(opts) = &stored.kind {
+                assert!(opts.iter().any(|o| o == NOT_APPLICABLE), "{key}");
+            }
+            assert!(!backfill_default_flags(&mut stored, &default), "{key} idempotent");
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_backfills_an_old_seed_version_and_keeps_custom_fields() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let defaults = default_registry();
+        let mut old_religion = defaults.get("religion").unwrap().clone();
+        old_religion.sensitive = true;
+        old_religion.required = false;
+        let mut old_employment = defaults.get("employment_status").unwrap().clone();
+        if let FieldKind::Choice(opts) = &mut old_employment.kind {
+            opts.retain(|o| o != NOT_APPLICABLE);
+        }
+        let custom = FieldDef {
+            key: "hobby".into(),
+            label: "Hobby".into(),
+            label_fa: None,
+            kind: FieldKind::Text,
+            sensitive: true,
+            required: false,
+        };
+        for (i, def) in [&old_religion, &old_employment, &custom].into_iter().enumerate() {
+            sqlx::query("INSERT INTO mm_field_definitions (org_id, key, definition, sort_order) VALUES (?, ?, ?, ?)")
+                .bind(ORG)
+                .bind(&def.key)
+                .bind(serde_json::to_string(def).unwrap())
+                .bind(i as i64)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO mm_meta (org_id, key, value) VALUES (?, 'fields_seed_version', '4')")
+            .bind(ORG)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let reg = MmRepository::registry(&pool).await.unwrap();
+        let religion = reg.get("religion").unwrap();
+        assert!(!religion.sensitive && religion.required, "old flags are reclassified");
+        if let FieldKind::Choice(opts) = &reg.get("employment_status").unwrap().kind {
+            assert!(opts.iter().any(|o| o == NOT_APPLICABLE), "not_applicable is appended");
+        }
+        let hobby = reg.get("hobby").unwrap();
+        assert!(hobby.sensitive && !hobby.required, "matchmaker-created fields are untouched");
+        let version: String = sqlx::query_scalar("SELECT value FROM mm_meta WHERE org_id = ? AND key = 'fields_seed_version'")
+            .bind(ORG)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(version, FIELD_SEED_VERSION.to_string());
     }
 }

@@ -198,14 +198,15 @@ async fn extraction_sends_the_text_as_written_and_only_creates_suggestions() {
 }
 
 #[tokio::test]
-async fn cloud_mode_leaves_sensitive_text_out_and_keeps_the_exact_prompt_in_the_log() {
+async fn cloud_mode_sends_every_field_except_the_three_identity_fields_and_keeps_the_prompt() {
     let pool = test_pool().await;
     sara(&pool).await;
     let m = Mock::with(vec![SLIM]);
     service::extract_profile(&pool, Some(&session(&m, true, false)), "p1", None, None, false).await.unwrap();
     let sent = m.first_user();
-    assert!(!sent.contains("medication"), "sensitive text stays out of a cloud prompt");
-    assert!(!sent.contains("- religion (") && !sent.contains("- health_notes ("));
+    assert!(sent.contains("medication"), "health notes are sent now: {sent}");
+    assert!(sent.contains("- religion ("), "religion is now an extraction target: {sent}");
+    assert!(!sent.contains("- full_name (") && !sent.contains("- phone ("), "the identity fields stay out: {sent}");
     let log = repo::log_rows(&pool, 10).await.unwrap();
     assert!(log[0].is_cloud && !log[0].include_sensitive);
     let kept = log[0].prompt.clone().expect("cloud prompts are kept for the audit");
@@ -325,7 +326,7 @@ async fn the_preview_reports_when_nothing_would_be_sent() {
 }
 
 #[tokio::test]
-async fn names_and_birth_dates_are_read_locally_and_never_sent_to_a_model() {
+async fn names_are_read_locally_and_never_sent_but_birth_dates_now_are() {
     let pool = test_pool().await;
     sara(&pool).await;
     let reg = MmRepository::registry(&pool).await.unwrap();
@@ -336,11 +337,12 @@ async fn names_and_birth_dates_are_read_locally_and_never_sent_to_a_model() {
         "the local rules may read a name and a birth date"
     );
     let mode = Mode { is_cloud: false, include_sensitive: true };
-    assert_eq!(
-        service::preview_extraction(&pool, "p1", None, mode, matchmaking_core::Locale::En, asked, false).await.unwrap(),
-        None,
-        "NEVER_SHARED fields are never model targets, so there is nothing to send even with a model available"
-    );
+    let (_, user) = service::preview_extraction(&pool, "p1", None, mode, matchmaking_core::Locale::En, asked, false)
+        .await
+        .unwrap()
+        .expect("date of birth is no longer hard-blocked from the model");
+    assert!(user.contains("- date_of_birth ("), "{user}");
+    assert!(!user.contains("- full_name ("), "the name field is never a model target: {user}");
 }
 
 /// With the gate closed the panel still opens the preview: it must say why nothing would be sent, and never
@@ -522,9 +524,10 @@ async fn pair_analysis_is_grounded_stored_and_goes_stale() {
     let view = service::analyse_pair(&pool, &session(&m, true, false), &match_id).await.unwrap();
 
     let sent = m.last_user();
-    for secret in ["Sara", "Karimi", "Ali", "Rezaei", "medication"] {
+    for secret in ["Sara", "Karimi", "Ali", "Rezaei"] {
         assert!(!sent.contains(secret), "{secret} reached the model");
     }
+    assert!(sent.contains("medication"), "health notes are non-sensitive and now reach the model");
     assert!(sent.contains("A1:") && sent.contains("B1:") && sent.contains("S1:"));
     // the analysis keeps only claims that cite listed facts
     assert_eq!(view.analysis.why_it_may_work.len(), 1);
@@ -1719,7 +1722,7 @@ async fn ai_only_failure_is_retryable() {
 #[tokio::test]
 async fn ai_only_without_text_errors_before_calling() {
     let pool = test_pool().await;
-    make_profile(&pool, "empty", &[("age", Value::Num(30.0))]).await;
+    make_profile(&pool, "empty", &[]).await;
     let m = Mock::default();
     assert!(service::extract_profile_in_mode(
         &pool,

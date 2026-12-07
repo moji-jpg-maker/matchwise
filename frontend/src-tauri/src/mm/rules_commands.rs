@@ -325,6 +325,7 @@ pub async fn find_matches_with_total(
     let me = MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let all = MmRepository::list_profiles(pool, false).await.map_err(err)?;
     let prefs = MmRepository::all_preferences(pool).await.map_err(err)?;
+    let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
     let none = vec![];
     let my_prefs = prefs.get(profile_id).unwrap_or(&none);
 
@@ -337,7 +338,7 @@ pub async fn find_matches_with_total(
             blocking.push(format!("Score below the minimum of {}", set.min_score.unwrap_or(0.0)));
         }
         out.push(MatchCandidate {
-            summary: summary(cand, &reg),
+            summary: summary(cand, &reg, &matchmaking_core::CompletionContext { big5_applies: big5.contains(&cand.profile.id) }),
             eligible: card.eligible,
             needs_info: card.hard_constraints.status == HardStatus::NeedsInfo,
             score: card.ranking_score,

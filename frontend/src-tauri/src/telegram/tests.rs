@@ -149,7 +149,7 @@ async fn invitation_consent_and_single_use() {
     assert!(texts(&r).contains("not valid or has expired"));
 
     let r = press(&pool, 100, "consent:y").await;
-    assert!(texts(&r).contains("Welcome, Sara"));
+    assert!(texts(&r).contains("Welcome, there"));
     assert!(r.iter().any(|x| matches!(x, Reply::EditMarkup { keyboard: None, message_id: 77, .. })), "buttons are removed");
     let l = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
     assert!(l.consented && l.notifications_enabled);
@@ -204,14 +204,14 @@ async fn guessing_is_limited_expired_and_revoked_codes_fail() {
 }
 
 #[tokio::test]
-async fn profile_view_never_shows_sensitive_values() {
+async fn profile_view_hides_only_identity_fields_and_scores() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[("full_name", txt("Sara Karimi")), ("age", Value::Num(29.0)), ("city", txt("Shiraz")), ("religion", txt("TopSecretFaith")), ("health_notes", txt("TopSecretDiagnosis")), ("phone", txt("+989000000"))]).await;
     link(&pool, "p1", 100).await;
     let r = texts(&say(&pool, 100, "/profile").await);
     assert!(r.contains("Age: 29") && r.contains("Current city: Shiraz"), "{r}");
-    assert!(!r.contains("TopSecret") && !r.contains("+989") && !r.contains("Karimi"), "{r}");
-    assert!(r.contains("sensitive detail(s) are saved but not shown"), "{r}");
+    assert!(r.contains("TopSecretFaith") && r.contains("TopSecretDiagnosis"), "non-sensitive fields are shown now: {r}");
+    assert!(!r.contains("+989") && !r.contains("Karimi"), "identity fields stay hidden: {r}");
     assert!(r.contains("Still needed"), "missing required fields are listed");
 }
 
@@ -229,13 +229,20 @@ async fn editing_walks_through_missing_fields() {
     let r = say(&pool, 100, "twenty-nine").await;
     assert!(texts(&r).contains("could not read that") && texts(&r).contains("Age"));
     let r = say(&pool, 100, "29").await;
-    assert!(texts(&r).contains("Saved") && texts(&r).contains("Current city"), "{}", texts(&r));
+    assert!(texts(&r).contains("Saved"), "{}", texts(&r));
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(p.profile.get("age"), Some(&Value::Num(29.0)));
     assert_eq!(p.profile.fields["age"].source, Provenance::User);
-    // free text answer finishes the profile
-    let r = say(&pool, 100, "Shiraz").await;
-    assert!(texts(&r).contains("profile is complete"), "{}", texts(&r));
+    // answer everything else the completion report still wants
+    let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    let mut last = vec![];
+    for (key, value) in required_answers() {
+        if p.profile.get(key).is_some() {
+            continue;
+        }
+        last = answer(&pool, 100, key, value).await;
+    }
+    assert!(texts(&last).contains("profile is complete"), "{}", texts(&last));
     assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
     // with everything filled in, /edit offers a menu; changing a choice field uses buttons
     let r = say(&pool, 100, "/edit").await;
@@ -347,9 +354,9 @@ async fn introduction_flow_both_say_yes() {
     let b_msgs = outbox(&pool, "pb").await;
     assert_eq!(a_msgs.len(), 1);
     assert_eq!(b_msgs.len(), 1);
-    // pa is introduced to Ali, pb to Sara: first names and shared facts only
-    assert!(a_msgs[0].text.contains("Ali") && a_msgs[0].text.contains("Doctor") && a_msgs[0].text.contains("33"));
-    assert!(b_msgs[0].text.contains("Sara") && b_msgs[0].text.contains("Shiraz") && b_msgs[0].text.contains("29"));
+    // pa is introduced to "Someone", pb to "Someone": anonymous titles and shared facts only
+    assert!(a_msgs[0].text.contains("Someone") && a_msgs[0].text.contains("Doctor") && a_msgs[0].text.contains("33"));
+    assert!(b_msgs[0].text.contains("Someone") && b_msgs[0].text.contains("Shiraz") && b_msgs[0].text.contains("29"));
     for t in [&a_msgs[0].text, &b_msgs[0].text] {
         for secret in ["Karimi", "Rezaei", "PrivateFaith", "PrivateHealth", "+989111", "sara_k"] {
             assert!(!t.contains(secret), "introduction leaked {secret}: {t}");
@@ -359,24 +366,24 @@ async fn introduction_flow_both_say_yes() {
 
     // /matches shows only what a person may know
     let r = texts(&say(&pool, 100, "/matches").await);
-    assert!(r.contains("1. Ali - Waiting for your answer"), "{r}");
+    assert!(r.contains("1. Someone - Waiting for your answer"), "{r}");
     assert!(!r.contains("Doctor"), "the list does not repeat the card");
     let r = texts(&say(&pool, 100, "/match 1").await);
     assert!(r.contains("Doctor") && r.contains("Would you like to be introduced"));
 
     // pa says yes: still waiting for Ali; the match has not moved
     let r = press(&pool, 100, &format!("intro:y:{m}")).await;
-    assert!(texts(&r).contains("I will let you know when Ali has answered"), "{}", texts(&r));
+    assert!(texts(&r).contains("I will let you know when Someone has answered"), "{}", texts(&r));
     assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::IntroductionProposed);
     assert!(texts(&press(&pool, 100, &format!("intro:y:{m}")).await).contains("Already recorded"));
-    assert!(texts(&say(&pool, 100, "/matches").await).contains("Waiting for Ali to answer"));
+    assert!(texts(&say(&pool, 100, "/matches").await).contains("Waiting for Someone to answer"));
 
     // pb says yes: both interested, both told through the outbox, without contact details
     let r = press(&pool, 200, &format!("intro:y:{m}")).await;
     assert!(!texts(&r).contains("will let you know"), "no duplicate chatter");
     let row = MatchRepo::get(&pool, &m).await.unwrap().unwrap();
     assert_eq!(row.status, MatchStatus::BothInterested);
-    for (who, other) in [("pa", "Ali"), ("pb", "Sara")] {
+    for (who, other) in [("pa", "Someone"), ("pb", "Someone")] {
         let msgs = outbox(&pool, who).await;
         let good = msgs.iter().find(|r| r.kind == "both_interested").expect("both-interested notice");
         assert!(good.text.contains(other) && !good.text.contains("+989") && !good.text.contains("sara_k"));
@@ -456,7 +463,7 @@ async fn unreachable_people_are_skipped() {
     say(&pool, 100, "/resume").await;
     assert_eq!(notify::reachable_sides(&pool, &row).await.unwrap(), (true, false));
     // /match still works, so a person who turned notifications off can look
-    assert!(texts(&say(&pool, 100, "/matches").await).contains("1. Ali"));
+    assert!(texts(&say(&pool, 100, "/matches").await).contains("1. Someone"));
 }
 
 #[tokio::test]
@@ -1174,7 +1181,7 @@ async fn persian_input_and_sensitive_values() {
     press(&pool, 100, "lang:fa").await;
 
     let r = texts(&say(&pool, 100, "/profile").await);
-    assert!(has_persian(&r) && !r.contains("Secretive"), "{r}");
+    assert!(has_persian(&r) && r.contains("Secretive"), "non-sensitive religion is shown now: {r}");
 
     press(&pool, 100, "pref:add").await;
     press(&pool, 100, "pref:f:age").await;
@@ -1207,7 +1214,7 @@ async fn introductions_are_written_in_each_recipients_language() {
     let to_b = outbox(&pool, "pb").await;
     assert!(has_persian(&to_a[0].text), "{}", to_a[0].text);
     assert!(!has_persian(&to_b[0].text), "{}", to_b[0].text);
-    assert!(to_a[0].text.contains("Ali") && !to_a[0].text.contains("Rezaei") && !to_a[0].text.contains("+989"));
+    assert!(to_a[0].text.contains("یک نفر") && !to_a[0].text.contains("Ali") && !to_a[0].text.contains("Rezaei") && !to_a[0].text.contains("+989"));
     assert!(to_a[0].keyboard.as_ref().unwrap()[0][0].text.contains("علاقه‌مندم"));
     assert_eq!(to_a[0].keyboard.as_ref().unwrap()[0][0].callback_data, format!("intro:y:{m}"));
 }
@@ -1695,7 +1702,7 @@ async fn agent_follow_up_templates_deliver_and_buttons_preserve_candidate_author
                 assert_eq!(message.actor, "agent:52");
                 assert_eq!(
                     message.text,
-                    super::render::reminder_intro_text(locale, "Sara")
+                    super::render::reminder_intro_text(locale, matchmaking_core::anonymous_name(locale))
                 );
                 assert_eq!(
                     message.keyboard.unwrap()[0][0].callback_data,
@@ -1839,7 +1846,7 @@ async fn screened_messages_deliver_escaped_and_block_private_or_stale_content() 
         flush_outbox(&pool, &api).await.unwrap();
         api.sent.lock().unwrap().clear();
         let actor = Actor::Agent { run_id: 61 };
-        for blocked in ["۰۹۱۲۱۲۳۴۵۶۷", "a@example.com", "@candidate", "https://example.org", "Sara Private", "PrivateHealth", "private_handle", "۲۰۰", "70", "Your score is high", &id] {
+        for blocked in ["۰۹۱۲۱۲۳۴۵۶۷", "a@example.com", "@candidate", "https://example.org", "Sara Private", "private_handle", "۲۰۰", "70", "Your score is high", &id] {
             assert!(super::agent_message::queue(&pool, actor, "pa", "pb", &id, blocked).await.is_err(), "{blocked}");
         }
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_outbox WHERE kind='agent_message'").fetch_one(&pool).await.unwrap(), 0);
@@ -1858,7 +1865,7 @@ async fn screened_messages_deliver_escaped_and_block_private_or_stale_content() 
         assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 1);
         assert_eq!(api.sent.lock().unwrap()[0].1, message.text);
         super::agent_message::queue(&pool, actor, "pa", "pb", &id, "How did your conversation go?").await.unwrap();
-        make_profile(&pool, "unrelated", &[("health_notes", txt("conversation"))]).await;
+        make_profile(&pool, "unrelated", &[("full_name", txt("conversation"))]).await;
         assert_eq!(flush_outbox(&pool, &api).await.unwrap().cancelled, 1);
         assert_eq!(api.sent.lock().unwrap().len(), 1);
         assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::IntroductionProposed);
@@ -2258,6 +2265,8 @@ fn challenge_nonce(replies: &[Reply]) -> String {
 
 /// Answer the current registration question according to the field's kind: text for text/number, a button otherwise.
 async fn answer(pool: &SqlitePool, chat: i64, key: &str, value: Value) -> Vec<Reply> {
+    // Answering a long registration instantly would trip the per-minute anti-abuse limit; reset its window.
+    sqlx::query("DELETE FROM mm_registration_events WHERE chat_id = ? AND kind = 'message'").bind(chat).execute(pool).await.unwrap();
     let reg = MmRepository::registry(pool).await.unwrap();
     let def = reg.get(key).unwrap().clone();
     match &def.kind {
@@ -2286,17 +2295,39 @@ async fn answer(pool: &SqlitePool, chat: i64, key: &str, value: Value) -> Vec<Re
     }
 }
 
-/// The eight required fields in registry order, as a candidate would answer them.
+/// Every required top-level field that applies (no children, no Big Five) in registry order, as a candidate
+/// would answer it.
 fn required_answers() -> Vec<(&'static str, Value)> {
     vec![
         ("full_name", txt("Sara Karimi")),
         ("gender", txt("female")),
         ("age", Value::Num(29.0)),
+        ("date_of_birth", txt("1995-01-01")),
+        ("height_cm", Value::Num(165.0)),
+        ("weight_kg", Value::Num(60.0)),
+        ("birthplace", txt("Shiraz")),
         ("city", txt("Shiraz")),
+        ("province", txt("Fars")),
+        ("family_origin", txt("Shiraz")),
         ("education", txt("master")),
         ("occupation", txt("Engineer")),
+        ("employment_status", txt("employed")),
+        ("financial_situation", txt("stable")),
+        ("religion", txt("Islam")),
+        ("religiosity", txt("moderate")),
         ("marital_status", txt("never_married")),
         ("has_children", Value::Bool(false)),
+        ("children_count", Value::Num(0.0)),
+        ("accepts_children", Value::Bool(true)),
+        ("siblings_count", Value::Num(2.0)),
+        ("father_occupation", txt("Teacher")),
+        ("mother_occupation", txt("Nurse")),
+        ("smoking", txt("never")),
+        ("health_notes", txt("None")),
+        ("lifestyle_notes", txt("Active")),
+        ("about", txt("I love hiking.")),
+        ("telegram_username", txt("sara_k")),
+        ("phone", txt("09123456789")),
     ]
 }
 
@@ -2480,18 +2511,20 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
 }
 
 #[tokio::test]
-async fn skipping_a_required_field_still_completes_the_registration() {
-    // Current behaviour: Skip advances the queue without storing a value, and completion does not re-check
-    // required fields. The plan records this as a gap rather than changing product behaviour here.
+async fn skipping_a_required_field_keeps_the_registration_incomplete() {
+    // Completion checks the full report, not queue exhaustion: a skipped required field keeps the draft open.
     let pool = test_pool().await;
     let profile = registration_through_consent(&pool, 100).await;
     press(&pool, 100, "edit:skip").await;
+    let mut last = vec![];
     for (key, value) in required_answers().into_iter().skip(1) {
-        answer(&pool, 100, key, value).await;
+        last = answer(&pool, 100, key, value).await;
     }
-    assert_eq!(registration_state(&pool, 100).await, "complete");
+    let msg = texts(&last);
+    assert!(msg.contains("still missing"), "{msg}");
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
-    assert_eq!(stored.status, "active");
+    assert_eq!(stored.status, "draft");
     assert!(stored.profile.get("full_name").is_none(), "skipped field stays empty");
 }
 

@@ -205,7 +205,14 @@ const NO_TEXT_FA: &str = "متنی برای خواندن وجود ندارد. ا
 
 /// Fields extraction may read at all. Names are read by the local rules; they never leave the computer.
 fn eligible(registry: &FieldRegistry, key: &str) -> bool {
-    matchmaking_core::extract_rules::rules_may_read(key) && registry.get(key).is_some_and(|def| !matches!(def.kind, FieldKind::Records(_)))
+    matchmaking_core::extract_rules::rules_may_read(key)
+        && registry.get(key).is_some_and(|def| {
+            // Records, Big Five and runtime questionnaire scores come from structured instruments, never inference.
+            // Sensitivity is classification only, so it does not exclude a field here.
+            !matches!(def.kind, FieldKind::Records(_))
+                && !def.key.starts_with("big5_")
+                && !(def.sensitive && matches!(def.kind, FieldKind::Number))
+        })
 }
 
 /// Fields the model may be asked for. It never sees a name, so asking for one only invites an invention.
@@ -247,12 +254,13 @@ fn raw_text_for_rules(profile: &Profile, registry: &FieldRegistry, extra: Option
 
 /// The fields only a model can still fill: no rule hit, no stored value, plus the ones the rules could not decide.
 fn llm_targets(registry: &FieldRegistry, profile: &Profile, targets: &[String], hit: &[String], ambiguous: &std::collections::BTreeSet<String>, include_sensitive: bool) -> Vec<String> {
+    let _ = include_sensitive;
     targets
         .iter()
         .filter(|key| {
             let Some(def) = registry.get(key) else { return false };
+            let _ = def;
             llm_eligible(registry, key)
-                && (include_sensitive || !def.sensitive)
                 && (ambiguous.contains(*key) || (!hit.contains(key) && profile.get(key).is_none()))
         })
         .cloned()
@@ -269,11 +277,11 @@ async fn load_for_extraction(pool: &SqlitePool, profile_id: &str, extra: Option<
 /// The fields a model-only run asks about: everything selected the model may see, whether or not the rules could
 /// fill it (the rules do not run in this mode), minus anything the profile already stores.
 fn ai_only_targets(registry: &FieldRegistry, profile: &Profile, targets: &[String], include_sensitive: bool) -> Vec<String> {
+    let _ = include_sensitive;
     targets
         .iter()
         .filter(|key| {
-            let Some(def) = registry.get(key) else { return false };
-            llm_eligible(registry, key) && (include_sensitive || !def.sensitive) && profile.get(key).is_none()
+            registry.get(key).is_some() && llm_eligible(registry, key) && profile.get(key).is_none()
         })
         .cloned()
         .collect()

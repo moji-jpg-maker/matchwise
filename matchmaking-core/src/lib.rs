@@ -34,7 +34,9 @@ pub use locale::{interpolate as interpolate_message, localize_digits, Locale, Me
 pub use field::{FieldDef, FieldKind, FieldRegistry};
 pub use intake::{parse_entries, parse_json_corpus, split_corpus, DropReason, DroppedEntry, IntakeEntry, ParsedCorpus, MAX_ENTRY_CHARS};
 pub use defaults::{default_registry, default_rule_description_fa, default_ruleset};
-pub use profile::{Profile, Provenance, ValidationIssue, Value};
+pub use profile::{
+    CompletionContext, CompletionIssue, CompletionIssueKind, CompletionReport, Profile, Provenance, ValidationIssue, Value,
+};
 pub use preferences::{
     describe_preference, describe_preference_for, evaluate_mutual, evaluate_preferences, preferences_to_ruleset, validate_preference, validate_preference_for, MutualOutcome, Preference, Strength,
 };

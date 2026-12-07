@@ -3,7 +3,7 @@
 ## In `matchmaking-core` (tested: 11 tests pass)
 - `FieldDef` gains `required`; `FieldKind::validate`, `FieldRegistry::validate_value`; unknown fields are rejected.
 - `default_registry()`: 30 starter fields from the plan (personal info, family, religion, smoking, health, contact, free text);
-  religion, health, finances, weight, name, date of birth, phone and Telegram are flagged `sensitive`.
+  only full name, phone and Telegram are flagged `sensitive` (a classification only; it no longer gates sharing or AI).
 - `Profile::validate`, `completeness` (share of required fields filled) and `missing_required`.
 - `search`: a form-style `Condition` list (`eq ne lt le gt ge in between exists`) becomes the same `Expr` tree the rule engine uses.
   Strict mode returns definite matches; lenient mode also returns profiles with missing data, flagged `unknown`.
@@ -30,7 +30,7 @@
 ## M1b: children records and partner preferences
 In `matchmaking-core` (21 tests pass in total):
 - **Records fields.** `FieldKind::Records(sub-fields)` and `Value::Records`; validation checks every sub-value and rejects unknown sub-fields.
-  `children` (gender, age, custody, living arrangement, other circumstances) is a default sensitive field. `has_children` / `children_count` stay as separate flat fields
+  `children` (gender, age, custody, living arrangement, other circumstances) is a default non-sensitive field. `has_children` / `children_count` stay as separate flat fields
   so rules and searches can use them; records fields themselves cannot be searched or used in preferences yet.
 - **Order-preserving field registry.** The old registry sorted fields alphabetically; it now keeps insertion order (curated default order, matchmaker-added fields after).
 - **Partner preferences.** `Preference` = a condition on the partner's profile + `Strength` (`required`, `deal_breaker`, `preferred`, `flexible`) + importance 1-5.

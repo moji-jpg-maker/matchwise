@@ -8,7 +8,7 @@ import { ArrowLeft, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { AgentAction, FieldDef, PolicyView, ProfileView, RecordValue, UpdateResult, Value, kindName, kindOptions, recordFields } from '@/types/matchmaking';
+import { AgentAction, CompletionIssueKind, FieldDef, PolicyView, ProfileView, RecordValue, UpdateResult, Value, kindName, kindOptions, recordFields } from '@/types/matchmaking';
 import { RecordsInput } from '@/components/matchmaking/RecordsInput';
 import { PreferencesPanel } from '@/components/matchmaking/PreferencesPanel';
 import { setNavigationGuard } from '@/lib/navigation-guard';
@@ -28,6 +28,21 @@ const SOURCE_KEY: Record<string, MessageKey> = {
   ai_inferred: 'profile.sourceAi',
   rule_extracted: 'profile.sourceRule',
 };
+
+const ISSUE_KEY: Record<CompletionIssueKind, MessageKey> = {
+  missing: 'profile.issueMissing',
+  blank: 'profile.issueBlank',
+  invalid: 'profile.issueInvalid',
+  incomplete_record: 'profile.issueIncompleteRecord',
+  count_mismatch: 'profile.issueCountMismatch',
+  contradiction: 'profile.issueContradiction',
+};
+
+/** Free-text fields that accept an explicit "None / not applicable" phrase. */
+const NOT_APPLICABLE_FIELDS = new Set([
+  'health_notes', 'lifestyle_notes', 'birthplace', 'province', 'family_origin', 'financial_situation',
+  'religion', 'occupation', 'father_occupation', 'mother_occupation',
+]);
 
 function ProfileEditor() {
   const router = useRouter();
@@ -111,7 +126,34 @@ function ProfileEditor() {
   };
   const setField = (key: string, v: Value | null) => setDraft((d) => ({ ...d, [key]: v }));
 
+  const childrenDef = fields.find((f) => f.key === 'children');
+  const childSubDefs = childrenDef ? recordFields(childrenDef.kind) : [];
+  const childRows = current('children');
+  const childrenApplicable = current('has_children') === true || (Array.isArray(childRows) && (childRows as RecordValue[]).length > 0);
+  const big5Applicable =
+    fields.some((f) => f.key.startsWith('big5_') && profile.fields[f.key]) ||
+    profile.completion.issues.some((i) => i.field.startsWith('big5_'));
+  const requiredHere = (def: FieldDef) =>
+    def.required && (def.key === 'children' ? childrenApplicable : def.key.startsWith('big5_') ? big5Applicable : true);
+
   const save = async () => {
+    if (Array.isArray(childRows)) {
+      const incomplete = (childRows as RecordValue[]).some((row) =>
+        childSubDefs.some((s) => row[s.key] === undefined || row[s.key] === null || row[s.key] === ''),
+      );
+      if (incomplete) {
+        toast.error(t('profile.childrenIncomplete'));
+        return;
+      }
+    }
+    if (current('has_children') === true) {
+      const count = current('children_count');
+      const len = Array.isArray(childRows) ? (childRows as RecordValue[]).length : 0;
+      if (typeof count === 'number' && count !== len) {
+        toast.error(t('profile.childrenCountMismatch'));
+        return;
+      }
+    }
     setSaving(true);
     try {
       const res = await invoke<UpdateResult>('mm_update_profile_fields', { id, values: draft, source: 'matchmaker', locale });
@@ -196,7 +238,18 @@ function ProfileEditor() {
         />
       );
     }
-    return <Input value={typeof v === 'string' ? v : ''} onChange={(e) => clearOnEmpty(e.target.value, (s) => s)} />;
+    const textInput = <Input value={typeof v === 'string' ? v : ''} onChange={(e) => clearOnEmpty(e.target.value, (s) => s)} />;
+    if (NOT_APPLICABLE_FIELDS.has(def.key)) {
+      return (
+        <div className="space-y-1">
+          {textInput}
+          <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => setField(def.key, t('profile.notApplicableValue'))}>
+            {t('profile.notApplicableHint')}
+          </button>
+        </div>
+      );
+    }
+    return textInput;
   };
 
   return (
@@ -219,13 +272,27 @@ function ProfileEditor() {
           </div>
         </div>
 
-        <div className="bg-white rounded-lg border p-4 text-sm flex items-center justify-between">
+        <div className="bg-white rounded-lg border p-4 text-sm space-y-1">
           <div>
             {t('profile.completeness', { value: profile.completeness != null ? fmt.percent(profile.completeness) : t('profile.notAvailable') })}
-            {profile.missing_required.length > 0 && (
-              <span className="text-gray-500">{t('profile.missing', { fields: profile.missing_required.join(', ') })}</span>
-            )}
           </div>
+          {profile.completion.issues.length > 0 && (
+            <div className="text-gray-600">
+              <div className="font-medium text-gray-700">{t('profile.issuesTitle')}</div>
+              <ul className="list-disc ms-5">
+                {profile.completion.issues.map((issue, idx) => {
+                  const def = fields.find((f) => f.key === issue.field);
+                  const label = def ? fieldLabel(def, locale) : issue.field;
+                  return (
+                    <li key={`${issue.field}-${idx}`}>
+                      {label}: {t(ISSUE_KEY[issue.kind])}
+                      {issue.detail ? ` (${issue.detail})` : ''}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
         </div>
 
         {profile.issues.length > 0 && (
@@ -250,7 +317,11 @@ function ProfileEditor() {
               <div key={def.key} className="p-4 grid grid-cols-3 gap-4 items-start">
                 <div>
                   <div className="text-sm font-medium">
-                    {fieldLabel(def, locale)}{def.required && <span className="text-red-500"> *</span>}
+                    {fieldLabel(def, locale)}
+                    {requiredHere(def) && <span className="text-red-500"> *</span>}
+                    {def.required && !requiredHere(def) && (def.key === 'children' || def.key.startsWith('big5_')) && (
+                      <span className="text-xs text-gray-400"> ({t('profile.conditionalRequired')})</span>
+                    )}
                   </div>
                   {def.sensitive && <div className="text-xs text-gray-500">{t('profile.sensitive')}</div>}
                   {agentAction && !(def.key in draft) && (

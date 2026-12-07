@@ -14,7 +14,7 @@ fn the_shipped_instrument_is_valid_and_complete() {
     assert_eq!(mini.items.len(), 20);
     for s in &mini.subscales {
         assert_eq!(mini.items.iter().filter(|i| i.subscale == s.key).count(), 4, "{}: four items per trait", s.key);
-        assert!(reg.get(&s.field).map_or(false, |d| d.sensitive), "{} is a default sensitive field", s.field);
+        assert!(reg.get(&s.field).map_or(false, |d| !d.sensitive), "{} is a default non-sensitive field", s.field);
     }
     assert!(missing_fields(&mini, &reg).is_empty(), "the default registry already has the Big Five fields");
     // honesty: the record says where it comes from, how strong it is, and what it cannot tell

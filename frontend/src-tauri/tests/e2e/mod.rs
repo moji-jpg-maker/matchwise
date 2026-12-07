@@ -555,17 +555,38 @@ async fn registration_setup() -> (SqlitePool, String) {
     (pool, rules)
 }
 
-/// The eight required fields in registry order, as a candidate answers them.
+/// Every required top-level field that applies (no children, no Big Five) in registry order.
 fn registration_answers() -> Vec<(&'static str, Value)> {
     vec![
         ("full_name", Value::Text("Sara Karimi".into())),
         ("gender", Value::Text("female".into())),
         ("age", Value::Num(29.0)),
+        ("date_of_birth", Value::Text("1995-01-01".into())),
+        ("height_cm", Value::Num(165.0)),
+        ("weight_kg", Value::Num(60.0)),
+        ("birthplace", Value::Text("Shiraz".into())),
         ("city", Value::Text("Shiraz".into())),
+        ("province", Value::Text("Fars".into())),
+        ("family_origin", Value::Text("Shiraz".into())),
         ("education", Value::Text("master".into())),
         ("occupation", Value::Text("Engineer".into())),
+        ("employment_status", Value::Text("employed".into())),
+        ("financial_situation", Value::Text("stable".into())),
+        ("religion", Value::Text("Islam".into())),
+        ("religiosity", Value::Text("moderate".into())),
         ("marital_status", Value::Text("never_married".into())),
         ("has_children", Value::Bool(false)),
+        ("children_count", Value::Num(0.0)),
+        ("accepts_children", Value::Bool(true)),
+        ("siblings_count", Value::Num(2.0)),
+        ("father_occupation", Value::Text("Teacher".into())),
+        ("mother_occupation", Value::Text("Nurse".into())),
+        ("smoking", Value::Text("never".into())),
+        ("health_notes", Value::Text("None".into())),
+        ("lifestyle_notes", Value::Text("Active".into())),
+        ("about", Value::Text("I love hiking.".into())),
+        ("telegram_username", Value::Text("sara_k".into())),
+        ("phone", Value::Text("09123456789".into())),
     ]
 }
 
@@ -581,6 +602,8 @@ async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
 
     let registry = MmRepository::registry(pool).await.unwrap();
     for (key, value) in registration_answers() {
+        // The wizard is long now; keep the per-minute anti-abuse window from tripping in an instant test run.
+        sqlx::query("DELETE FROM mm_registration_events WHERE chat_id = ? AND kind = 'message'").bind(chat).execute(pool).await.unwrap();
         let def = registry.get(key).unwrap().clone();
         match &def.kind {
             matchmaking_core::FieldKind::Bool => {
@@ -777,8 +800,7 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
     } else {
         eprintln!(
             "@{}: from each of the two test accounts send /start, choose a language, tap the human check and \
-             consent, then answer the eight questions (name, gender, age, city, education, occupation, marriage \
-             history, children).",
+             consent, then answer the registration questions.",
             info.username
         );
         wait_for("two completed registrations", || async {
@@ -850,9 +872,9 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
     assert_eq!(pair.status, MatchStatus::IntroductionProposed);
     let id = pair.id.clone();
     let stored = MmRepository::get_profile(&pool, &target).await.unwrap().unwrap();
-    if !is_live {
-        assert_eq!(stored.profile.fields.get("smoking").map(|field| field.source), Some(Provenance::RuleExtracted));
-    }
+    // Registration now collects every required field, so the intake note's smoking fact is already stored by the
+    // candidate; the extraction step still runs but cannot overwrite a candidate-entered value.
+    assert_eq!(stored.profile.fields.get("smoking").map(|field| field.source), Some(Provenance::User));
     let candidate_audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mm_audit_log WHERE action = 'register_profile' AND actor = 'candidate' AND entity_id IN (?, ?)",
     )

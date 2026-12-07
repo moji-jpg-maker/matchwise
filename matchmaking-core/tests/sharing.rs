@@ -10,7 +10,7 @@ fn p(kv: &[(&str, Value)]) -> Profile {
 fn f(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
 
 #[test]
-fn card_contains_only_listed_fields_and_first_name() {
+fn card_contains_only_listed_fields_and_an_anonymous_title() {
     let reg = default_registry();
     let prof = p(&[
         ("full_name", Value::Text("Sara Karimi".into())), ("age", Value::Num(29.0)), ("city", Value::Text("Shiraz".into())),
@@ -19,7 +19,7 @@ fn card_contains_only_listed_fields_and_first_name() {
         ("height_cm", Value::Num(165.5)),
     ]);
     let card = build_introduction_card(&prof, &reg, &f(&["age", "city", "marital_status", "has_children", "height_cm", "education"]), true);
-    assert_eq!(card.title, "Sara");
+    assert_eq!(card.title, "Someone", "the card title is always anonymous");
     let lines: BTreeMap<_, _> = card.lines.iter().cloned().collect();
     assert_eq!(lines.get("Age").map(String::as_str), Some("29"), "whole numbers print without .0");
     assert_eq!(lines.get("Marriage history").map(String::as_str), Some("never married"));
@@ -31,31 +31,37 @@ fn card_contains_only_listed_fields_and_first_name() {
 }
 
 #[test]
-fn contact_details_and_names_can_never_be_shared() {
+fn the_three_identity_fields_can_never_be_shared_but_date_of_birth_can() {
     let reg = default_registry();
     let prof = p(&[("full_name", Value::Text("Sara Karimi".into())), ("phone", Value::Text("+98 900".into())), ("telegram_username", Value::Text("sara".into())), ("date_of_birth", Value::Text("1995-01-01".into()))]);
-    // even if a matchmaker lists them, they stay off the card
+    // even if a matchmaker lists the three identity fields, they stay off the card
     let card = build_introduction_card(&prof, &reg, &f(&["phone", "telegram_username", "full_name", "date_of_birth"]), true);
-    assert!(card.lines.is_empty());
-    assert_eq!(card.title, "Sara");
-    // first names can be switched off
+    assert_eq!(card.lines.len(), 1, "date of birth is no longer hard-blocked: {:?}", card.lines);
+    assert_eq!(card.lines[0].0, "Date of birth (YYYY-MM-DD)");
+    assert_eq!(card.title, "Someone");
+    // first names are never derived from the full name, whatever the setting says
     assert_eq!(build_introduction_card(&prof, &reg, &[], false).title, "Someone");
-    // no name recorded
+    assert_eq!(build_introduction_card(&prof, &reg, &[], true).title, "Someone");
     assert_eq!(first_name(&p(&[]), true), "Someone");
 }
 
 #[test]
-fn defaults_exclude_every_sensitive_field_and_records() {
+fn defaults_exclude_the_three_identity_fields_and_children_render_when_selected() {
     let reg = default_registry();
     for k in DEFAULT_INTRODUCTION_FIELDS {
         let def = reg.get(k).unwrap_or_else(|| panic!("{k} is not a default field"));
-        assert!(!def.sensitive, "{k} is sensitive and must not be shared by default");
         assert!(!matches!(def.kind, FieldKind::Records(_)));
         assert!(!NEVER_SHARED.contains(k));
     }
-    // children details are a records field: skipped even when listed
-    let prof = p(&[("children", Value::Records(vec![BTreeMap::from([("age".to_string(), Value::Num(4.0))])]))]);
-    assert!(build_introduction_card(&prof, &reg, &f(&["children"]), true).lines.is_empty());
+    // children details are a records field: rendered row-by-row when the matchmaker selects them
+    let prof = p(&[("children", Value::Records(vec![BTreeMap::from([
+        ("gender".to_string(), Value::Text("female".into())),
+        ("age".to_string(), Value::Num(4.0)),
+    ])]))]);
+    let card = build_introduction_card(&prof, &reg, &f(&["children"]), true);
+    assert_eq!(card.lines.len(), 1);
+    assert_eq!(card.lines[0].0, "Children (details)");
+    assert!(card.lines[0].1.contains("female") && card.lines[0].1.contains('4'));
 }
 
 #[test]

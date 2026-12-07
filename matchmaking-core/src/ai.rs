@@ -5,9 +5,10 @@
 //!   Suggestions are validated against the field registry and must quote the text they came from.
 //! * Free text is sent **as written**. The provider is trusted, so nothing is scrubbed: names, handles, links,
 //!   numbers and dates all reach the model, which may use them (for example, to read a gender from a name).
-//!   The `NEVER_SHARED` fields (phone, e-mail-facing Telegram username, full name, date of birth) are still left
-//!   out as fields, so they are never sent on their own.
-//! * Sensitive fields are left out unless the caller explicitly includes them (never for a cloud provider by default).
+//!   The `NEVER_SHARED` fields (full name, Telegram username, phone) are still left out as fields, so they are
+//!   never sent on their own.
+//! * Every other field with a stored value reaches the model. The `sensitive` classification no longer gates AI;
+//!   only `never_for_ai` does. Extraction targets additionally exclude records, Big Five and runtime score fields.
 //! * Pair analysis must **cite the facts** it relies on; claims that cite nothing, or cite facts that do not exist, are dropped.
 //! * Text inside the data tags is untrusted content, not instructions.
 
@@ -37,30 +38,65 @@ pub fn never_for_ai(key: &str) -> bool {
     NEVER_SHARED.contains(&key)
 }
 
+/// Fields a model may be asked to *extract*. Records, Big Five scores and runtime questionnaire scores must come
+/// from structured instruments, never from model inference. Sensitive fields are the runtime score fields (the
+/// three identity fields are already `never_for_ai`).
+fn extraction_target(def: &FieldDef) -> bool {
+    !never_for_ai(&def.key)
+        && !matches!(def.kind, FieldKind::Records(_))
+        && !def.key.starts_with("big5_")
+        && !(def.sensitive && matches!(def.kind, FieldKind::Number))
+}
+
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max).collect::<String>() + "…" }
 }
 
 // ------------------------------------------------------------------ extraction: prompt
 
-/// The free text of a profile that a model may read: text fields (sensitive ones only when allowed), plus any extra
-/// intake text the matchmaker typed, verbatim.
-pub fn profile_text_for_ai(profile: &Profile, registry: &FieldRegistry, extra: Option<&str>, include_sensitive: bool) -> String {
+/// Every stored value of a profile a model may read, of any kind, plus any extra intake text the matchmaker typed,
+/// verbatim. `include_sensitive` is deprecated and ignored: only `never_for_ai` blocks a field.
+pub fn profile_text_for_ai(profile: &Profile, registry: &FieldRegistry, extra: Option<&str>, _include_sensitive: bool) -> String {
     let mut parts = vec![];
     for def in registry.defs() {
-        if never_for_ai(&def.key) || !matches!(def.kind, FieldKind::Text) || (def.sensitive && !include_sensitive) {
+        if never_for_ai(&def.key) {
             continue;
         }
-        if let Some(Value::Text(t)) = profile.get(&def.key) {
-            if !t.trim().is_empty() {
-                parts.push(format!("{}: {}", def.label, clip(t.trim(), 2000)));
-            }
+        if let Some(text) = profile.get(&def.key).and_then(ai_value_text) {
+            parts.push(format!("{}: {}", def.label, clip(&text, 2000)));
         }
     }
     if let Some(e) = extra.map(str::trim).filter(|e| !e.is_empty()) {
         parts.push(format!("Intake notes: {}", clip(e, 6000)));
     }
     parts.join("\n")
+}
+
+/// Human-readable text for any stored value, including repeating records (one compact line per row).
+fn ai_value_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Records(rows) => {
+            if rows.is_empty() {
+                return None;
+            }
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .filter_map(|(k, v)| display_value(v).map(|t| format!("{}: {}", k.replace('_', " "), t)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|r| !r.is_empty())
+                .collect();
+            if rows.is_empty() {
+                None
+            } else {
+                Some(rows.join(" | "))
+            }
+        }
+        _ => display_value(v),
+    }
 }
 
 pub const SYSTEM_RULES: &str = "You help a human matchmaker. You only read and structure information; you never decide anything. \
@@ -89,9 +125,10 @@ pub fn extraction_prompt(registry: &FieldRegistry, text: &str, include_sensitive
 }
 
 pub fn extraction_prompt_for(registry: &FieldRegistry, text: &str, include_sensitive: bool, locale: Locale) -> (String, String) {
+    let _ = include_sensitive;
     let mut schema = String::new();
     for def in registry.defs() {
-        if never_for_ai(&def.key) || matches!(def.kind, FieldKind::Records(_)) || (def.sensitive && !include_sensitive) {
+        if !extraction_target(def) {
             continue;
         }
         let kind = match &def.kind {
@@ -368,7 +405,7 @@ pub fn parse_extraction(raw: &str, registry: &FieldRegistry, text: &str, profile
             out.dropped.push(format!("Unknown field '{field}'"));
             continue;
         };
-        if never_for_ai(&field) || matches!(def.kind, FieldKind::Records(_)) || (def.sensitive && !include_sensitive) {
+        if !extraction_target(def) {
             out.dropped.push(format!("'{}' is not available for suggestions", def.label));
             continue;
         }
@@ -436,7 +473,7 @@ pub fn parse_extraction(raw: &str, registry: &FieldRegistry, text: &str, profile
     for k in root.get("missing").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
         if let Some(k) = k.as_str() {
             match registry.get(k) {
-                Some(d) if profile.get(k).is_none() && !never_for_ai(k) && !matches!(d.kind, FieldKind::Records(_)) => {
+                Some(d) if profile.get(k).is_none() && extraction_target(d) => {
                     missing.insert(k.to_string());
                 }
                 _ => {}
@@ -454,9 +491,10 @@ pub fn parse_extraction(raw: &str, registry: &FieldRegistry, text: &str, profile
 }
 
 fn parse_preference(item: &Json, registry: &FieldRegistry, text: &str, include_sensitive: bool) -> Result<PreferenceSuggestion, String> {
+    let _ = include_sensitive;
     let field = item.get("field").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let def = registry.get(&field).ok_or_else(|| format!("Preference on unknown field '{field}'"))?;
-    if never_for_ai(&field) || (def.sensitive && !include_sensitive) {
+    if never_for_ai(&field) {
         return Err(format!("A preference about '{}' was dropped (not available)", def.label));
     }
     let evidence = item.get("evidence").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -518,20 +556,20 @@ pub fn build_pair_facts(
         let id = format!("{}{}", source, facts.iter().filter(|f| f.source == source).count() + 1);
         facts.push(AiFact { id, source: source.to_string(), text });
     };
+    let _ = include_sensitive;
     for (who, p) in [("A", a), ("B", b)] {
         for def in registry.defs() {
-            if never_for_ai(&def.key) || matches!(def.kind, FieldKind::Records(_)) || (def.sensitive && !include_sensitive) {
+            if never_for_ai(&def.key) {
                 continue;
             }
-            if let Some(text) = p.get(&def.key).and_then(display_value) {
+            if let Some(text) = p.get(&def.key).and_then(ai_value_text) {
                 push(who, format!("{}: {}", def.label, clip(&text, MAX_VALUE_CHARS)));
             }
         }
     }
     for (who, prefs) in [("A", a_prefs), ("B", b_prefs)] {
         for p in prefs {
-            let sensitive = registry.get(&p.condition.field).map_or(true, |d| d.sensitive);
-            if sensitive && !include_sensitive {
+            if never_for_ai(&p.condition.field) {
                 continue;
             }
             push("P", format!("Person {who} looks for: {}", describe_preference(p, registry)));
@@ -698,10 +736,11 @@ fn kind_spec(def: &FieldDef) -> String {
 
 /// The requested fields a model may be asked about, in registry order.
 fn asked_fields<'a>(registry: &'a FieldRegistry, fields: &'a [String], include_sensitive: bool) -> Vec<&'a FieldDef> {
+    let _ = include_sensitive;
     registry
         .defs()
         .filter(|d| fields.iter().any(|k| k == &d.key))
-        .filter(|d| !never_for_ai(&d.key) && !matches!(d.kind, FieldKind::Records(_)) && (!d.sensitive || include_sensitive))
+        .filter(|d| extraction_target(d))
         .collect()
 }
 

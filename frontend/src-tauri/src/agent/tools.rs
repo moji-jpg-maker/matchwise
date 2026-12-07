@@ -99,15 +99,13 @@ async fn redacted_profile(
     let registry = MmRepository::registry(pool)
         .await
         .map_err(|error| error.to_string())?;
+    let _ = session;
     let mut fields = serde_json::Map::new();
     for (key, entry) in &stored.profile.fields {
-        let Some(definition) = registry.get(key) else {
+        if registry.get(key).is_none() {
             continue;
-        };
-        if matchmaking_core::ai::never_for_ai(key)
-            || (definition.sensitive && !session.mode.include_sensitive)
-            || matches!(entry.value, Value::Records(_))
-        {
+        }
+        if matchmaking_core::ai::never_for_ai(key) {
             continue;
         }
         let value = match &entry.value {
@@ -122,7 +120,7 @@ async fn redacted_profile(
         fields.insert(key.clone(), value);
     }
     let requestable_fields: Vec<_> = registry.defs().filter(|definition| {
-        !stored.profile.fields.contains_key(&definition.key) && !definition.sensitive
+        !stored.profile.fields.contains_key(&definition.key)
             && !matchmaking_core::ai::never_for_ai(&definition.key)
             && !matchmaking_core::NEVER_SHARED.contains(&definition.key.as_str())
             && !matches!(definition.kind, matchmaking_core::FieldKind::Records(_))

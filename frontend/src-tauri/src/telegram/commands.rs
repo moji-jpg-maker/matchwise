@@ -309,7 +309,16 @@ pub async fn tg_remind_profile(state: State<'_, AppState>, profile_id: String) -
     };
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or("Profile not found")?;
-    let labels: Vec<String> = p.profile.missing_required(&reg).iter().filter_map(|k| reg.get(k).map(|d| d.label_for(link.locale).to_string())).collect();
+    let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    let ctx = matchmaking_core::CompletionContext { big5_applies: big5.contains(&profile_id) };
+    let report = p.profile.completion_report(&reg, &ctx);
+    let mut missing: Vec<String> = vec![];
+    for issue in &report.issues {
+        if !missing.contains(&issue.field) {
+            missing.push(issue.field.clone());
+        }
+    }
+    let labels: Vec<String> = missing.iter().filter_map(|k| reg.get(k).map(|d| d.label_for(link.locale).to_string())).collect();
     if labels.is_empty() {
         return Err("Nothing is missing from this profile".into());
     }

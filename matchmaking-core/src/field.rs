@@ -23,8 +23,9 @@ pub struct FieldDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_fa: Option<String>,
     pub kind: FieldKind,
-    /// Sensitive fields (religion, health, finances, children...) get stricter
-    /// visibility, are left out of a cloud prompt unless allowed, and get encryption handling.
+    /// Classification flag only. By default only the three contact/identity fields are
+    /// sensitive. Sensitivity does not grant or deny card or AI visibility: cards stay
+    /// matchmaker-selected and AI only hard-blocks the `NEVER_SHARED` fields.
     #[serde(default)]
     pub sensitive: bool,
     /// Counts toward profile completeness.

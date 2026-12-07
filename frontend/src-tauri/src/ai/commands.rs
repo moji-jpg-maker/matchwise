@@ -317,7 +317,13 @@ async fn presets_view(pool: &SqlitePool, locale: Locale) -> Result<ExtractionPre
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let known: Vec<String> = matchmaking_core::FieldRegistry::defs(&reg).map(|def| def.key.clone()).collect();
     let fields = matchmaking_core::FieldRegistry::defs(&reg)
-        .filter(|def| matchmaking_core::extract_rules::rules_may_read(&def.key) && !matches!(def.kind, matchmaking_core::FieldKind::Records(_)))
+        .filter(|def| {
+            matchmaking_core::extract_rules::rules_may_read(&def.key)
+                && !matchmaking_core::ai::never_for_ai(&def.key)
+                && !matches!(def.kind, matchmaking_core::FieldKind::Records(_))
+                && !def.key.starts_with("big5_")
+                && !(def.sensitive && matches!(def.kind, matchmaking_core::FieldKind::Number))
+        })
         .map(|def| PresetFieldView { key: def.key.clone(), label: if locale == Locale::Fa { def.label_fa.clone().unwrap_or_else(|| def.label.clone()) } else { def.label.clone() }, sensitive: def.sensitive })
         .collect();
     let presets = repo::extraction_presets(pool, &known).await.map_err(err)?;
