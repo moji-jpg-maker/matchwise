@@ -84,6 +84,36 @@ impl Bot {
         .await
         .unwrap_or_else(|_| panic!("Telegram did not deliver {data} to chat {chat}"))
     }
+
+    /// The first message to `chat` whose keyboard carries a button with this callback-data prefix, plus that data.
+    async fn button_prefix(&self, chat: i64, prefix: &str) -> (i64, String) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                {
+                    let wire = self.wire.lock().unwrap();
+                    for (index, (method, body)) in wire.requests.iter().enumerate() {
+                        if method != "sendMessage" || body["chat_id"] != chat {
+                            continue;
+                        }
+                        if let Some(data) = body["reply_markup"]["inline_keyboard"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Json::as_array)
+                            .flatten()
+                            .filter_map(|button| button["callback_data"].as_str())
+                            .find(|data| data.starts_with(prefix))
+                        {
+                            return (index as i64 + 1, data.to_string());
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Telegram did not deliver a {prefix} button to chat {chat}"))
+    }
 }
 
 async fn respond(
@@ -493,5 +523,409 @@ async fn flow(live: Option<(AiConfig, String)>, token: Option<String>) {
     assert_eq!(pair.status, MatchStatus::Closed);
     assert_eq!(pair.outcome, Some(Outcome::FirstMeeting));
     assert_eq!(pair.outcome_by, Some(format!("agent:{run}")));
+    runtime.stop().await;
+}
+
+// ------------------------------------------------------------------ phase 3: self-service registration
+
+/// A clean database for the registration flow: no seeded profiles, only the registry, rules, settings and policy.
+async fn registration_setup() -> (SqlitePool, String) {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    MmRepository::registry(&pool).await.unwrap();
+    let rules = MmRepository::create_rule_set(
+        &pool,
+        "Registration rules",
+        "",
+        &matchmaking_core::default_ruleset(),
+        None,
+    )
+    .await
+    .unwrap();
+    settings::save_config(&pool, &config()).await.unwrap();
+    AutonomyRepo::save_policy(&pool, &AutonomyPolicy::preset(Level::L4Autonomous))
+        .await
+        .unwrap();
+    telegram_repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
+    (pool, rules)
+}
+
+/// The eight required fields in registry order, as a candidate answers them.
+fn registration_answers() -> Vec<(&'static str, Value)> {
+    vec![
+        ("full_name", Value::Text("Sara Karimi".into())),
+        ("gender", Value::Text("female".into())),
+        ("age", Value::Num(29.0)),
+        ("city", Value::Text("Shiraz".into())),
+        ("education", Value::Text("master".into())),
+        ("occupation", Value::Text("Engineer".into())),
+        ("marital_status", Value::Text("never_married".into())),
+        ("has_children", Value::Bool(false)),
+    ]
+}
+
+/// Drive one chat through the whole wizard on the fake bot.
+async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
+    wait_update(pool, bot.enqueue(chat, "/start", None)).await;
+    let message = bot.button(chat, "reg:lang:en").await;
+    wait_update(pool, bot.enqueue(chat, "", Some((message, "reg:lang:en")))).await;
+    let (message, challenge) = bot.button_prefix(chat, "reg:human:").await;
+    wait_update(pool, bot.enqueue(chat, "", Some((message, &challenge)))).await;
+    let message = bot.button(chat, "reg:consent:y").await;
+    wait_update(pool, bot.enqueue(chat, "", Some((message, "reg:consent:y")))).await;
+
+    let registry = MmRepository::registry(pool).await.unwrap();
+    for (key, value) in registration_answers() {
+        let def = registry.get(key).unwrap().clone();
+        match &def.kind {
+            matchmaking_core::FieldKind::Bool => {
+                let data = format!("edit:b:{}", if matches!(value, Value::Bool(true)) { 1 } else { 0 });
+                let message = bot.button(chat, &data).await;
+                wait_update(pool, bot.enqueue(chat, "", Some((message, &data)))).await;
+            }
+            matchmaking_core::FieldKind::Choice(opts) => {
+                let Value::Text(chosen) = &value else { panic!("choice needs text") };
+                let index = opts.iter().position(|option| option == chosen).unwrap();
+                let data = format!("edit:c:{index}");
+                let message = bot.button(chat, &data).await;
+                wait_update(pool, bot.enqueue(chat, "", Some((message, &data)))).await;
+            }
+            _ => {
+                let text = match value {
+                    Value::Text(text) => text,
+                    Value::Num(number) => number.to_string(),
+                    _ => panic!("unsupported answer"),
+                };
+                wait_update(pool, bot.enqueue(chat, &text, None)).await;
+            }
+        }
+    }
+    sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ? AND state = 'complete'")
+        .bind(chat)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn phase_three_registration_scripted() {
+    registration_flow(None, None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated sandbox bot and two human-driven test chats"]
+async fn phase_three_registration_live() {
+    let token = std::env::var("MATCHWISE_TELEGRAM_TOKEN").expect("set MATCHWISE_TELEGRAM_TOKEN");
+    assert!(!token.trim().is_empty(), "MATCHWISE_TELEGRAM_TOKEN is empty");
+    registration_flow(Some(live_model()), Some(token)).await;
+}
+
+/// Read-only probe for a live sandbox or production database. Set `MW_SANDBOX_CONFIG` and `MW_CHAT_ID`.
+#[tokio::test]
+#[ignore = "opens an existing encrypted database for inspection only"]
+async fn observe_registration() {
+    let path = std::env::var("MW_SANDBOX_CONFIG").expect("set MW_SANDBOX_CONFIG");
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let loaded = crate::runtime::config::load(Some(std::path::Path::new(&path)), &env);
+    let config = loaded.config;
+    crate::runtime::config::export_db_key_from_file(&config.server.data_dir, &env).unwrap();
+    let manager = crate::runtime::provision::open_and_seed(&config).await.unwrap();
+    let pool = manager.pool().clone();
+    let chat = std::env::var("MW_CHAT_ID").ok().and_then(|value| value.parse::<i64>().ok());
+
+    let registrations: Vec<(i64, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT chat_id, profile_id, state, completed_at, archived_at FROM mm_registrations
+         WHERE (? IS NULL OR chat_id = ?) ORDER BY started_at",
+    )
+    .bind(chat)
+    .bind(chat)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let open: Option<String> = sqlx::query_scalar("SELECT value FROM mm_meta WHERE org_id = 'default' AND key = 'telegram_open_registration'")
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    println!("telegram_open_registration: {open:?}");
+    let ai_log: Vec<(String, String, i64, Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT at, kind, ok, error, input_chars, output_chars FROM mm_ai_log ORDER BY id DESC LIMIT 8",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    println!("ai_log: {ai_log:?}");
+    let last_call: Option<i64> = sqlx::query_scalar("SELECT MAX(started_at) FROM mm_agent_model_calls").fetch_one(&pool).await.unwrap();
+    println!("last_model_call_started_at: {last_call:?}");
+    println!("mm_registrations: {registrations:#?}");
+    for (_, profile_id, _, _, _) in &registrations {
+        let work: Vec<(i64, Option<String>, i64)> =
+            sqlx::query_as("SELECT id, batch_id, generation FROM mm_agent_work WHERE profile_id = ?")
+                .bind(profile_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let runs: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, finished_at FROM mm_agent_runs WHERE profile_id = ? ORDER BY id",
+        )
+        .bind(profile_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        println!("profile {profile_id}: work={work:?} runs={runs:?}");
+        for (run_id, status, _) in &runs {
+            let steps: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+                "SELECT turn, action, status, created_at, substr(observation, 1, 240) FROM mm_agent_steps WHERE run_id = ? ORDER BY turn",
+            )
+            .bind(run_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_model_calls WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            println!("  run {run_id} status={status} model_calls={calls} steps={steps:?}");
+        }
+        let outbox: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT kind, status, created_at, sent_at, last_error FROM mm_outbox WHERE profile_id = ? ORDER BY id",
+        )
+        .bind(profile_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        println!("  outbox: {outbox:?}");
+        let messages: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT direction, substr(text, 1, 120), created_at FROM mm_telegram_messages WHERE profile_id = ? ORDER BY id DESC LIMIT 6",
+        )
+        .bind(profile_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        println!("  messages: {messages:?}");
+        let inbound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_inbound WHERE profile_id = ?")
+            .bind(profile_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        println!("  inbound={inbound}");
+        let matches: Vec<(String, String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, a_response, b_response, outcome, outcome_by FROM mm_matches
+             WHERE profile_a = ? OR profile_b = ? ORDER BY created_at",
+        )
+        .bind(profile_id)
+        .bind(profile_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        for (match_id, status, a, b, outcome, outcome_by) in &matches {
+            println!(
+                "profile {profile_id}: match {match_id} status={status} a={a} b={b} outcome={outcome:?} outcome_by={outcome_by:?}"
+            );
+            let events: Vec<(Option<String>, String, String)> =
+                sqlx::query_as("SELECT to_status, actor, at FROM mm_match_events WHERE match_id = ? ORDER BY id")
+                    .bind(match_id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            println!("  events: {events:?}");
+        }
+    }
+    let _ = manager.cleanup().await;
+}
+
+async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<String>) {
+    let _serial = serial().await;
+    let is_live = live.is_some();
+    let (pool, rules) = registration_setup().await;
+    let (bot, api) = match token {
+        Some(token) => (None, HttpTelegramApi::new(&token)),
+        None => {
+            let bot = Bot::start().await;
+            let api = HttpTelegramApi::with_base(&bot.base, TOKEN);
+            (Some(bot), api)
+        }
+    };
+    let photos = tempfile::tempdir().unwrap();
+    let runtime = TelegramRuntime::default();
+    let info = runtime
+        .start(pool.clone(), Arc::new(api), photos.path().into())
+        .await
+        .unwrap();
+
+    let chats: Vec<(i64, String)>;
+    if let Some(bot) = &bot {
+        let first = register_chat(bot, &pool, 100).await;
+        let second = register_chat(bot, &pool, 200).await;
+        chats = vec![(100, first), (200, second)];
+        // A registration has no free-text intake note. Give the first profile one optional fact so the agent's
+        // extraction and acceptance steps are exercised, just as the phase-zero intake run does.
+        sqlx::query(
+            "INSERT INTO mm_intake_notes (profile_id, org_id, batch_id, note_text, label, created_at)
+             VALUES (?, 'default', 'registration', 'Smoking: never', 'entry', ?)",
+        )
+        .bind(&chats[0].1)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    } else {
+        eprintln!(
+            "@{}: from each of the two test accounts send /start, choose a language, tap the human check and \
+             consent, then answer the eight questions (name, gender, age, city, education, occupation, marriage \
+             history, children).",
+            info.username
+        );
+        wait_for("two completed registrations", || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_registrations WHERE state = 'complete'")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                >= 2
+        })
+        .await;
+        chats = sqlx::query_as("SELECT chat_id, profile_id FROM mm_registrations WHERE state = 'complete' ORDER BY started_at LIMIT 2")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(chats.len(), 2);
+    let target = chats[0].1.clone();
+    let other = chats[1].1.clone();
+
+    let scripted = ScriptedLlmBackend::new(vec![
+        call("run_extraction", json!({})),
+        json!("accept_extracted"),
+        call("find_matches", json!({"rule_set_id":rules})),
+        call("create_match", json!({"profile_id":other,"rule_set_id":rules})),
+        json!("analyse_created"),
+        call("transition_match", json!({"match_id":"created","to_status":"recommended"})),
+        call("transition_match", json!({"match_id":"created","to_status":"reviewed"})),
+        call("transition_match", json!({"match_id":"created","to_status":"approved"})),
+        call("propose_introduction", json!({"match_id":"created"})),
+        finish(),
+    ]);
+    let mut session = session(&scripted);
+    let live_backend;
+    if let Some((config, key)) = live {
+        settings::validate_config(&config).unwrap();
+        settings::save_config(&pool, &config).await.unwrap();
+        let consent = settings::save_consent(&pool, false).await.unwrap();
+        let mode = settings::check_gate(&config, Some(&consent), true).unwrap();
+        live_backend = crate::ai::backend::HttpBackend::new(
+            crate::ai::backend::Kind::OpenAiCompatible,
+            &config.base_url,
+            &config.model,
+            Some(key),
+        );
+        session = Session {
+            backend: &live_backend,
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            mode,
+            locale: Locale::En,
+            agent_config: Some(config),
+        };
+    }
+
+    for (_, profile) in &chats {
+        let stored = MmRepository::get_profile(&pool, profile).await.unwrap().unwrap();
+        assert_eq!(stored.status, "active");
+        assert_eq!(stored.profile.fields.get("city").map(|field| field.source), Some(Provenance::User));
+    }
+
+    let run = super::super::run(&pool, &session, &target, None).await.expect("registration agent run");
+    if is_live {
+        let trace = repo::traces(&pool, Some(run), false).await.unwrap();
+        eprintln!("live registration trace: {trace:#?}");
+    }
+    let matches = MatchRepo::list(&pool).await.unwrap();
+    assert_eq!(matches.len(), 1, "the agent creates exactly one match");
+    let pair = &matches[0].0;
+    assert_eq!(pair.status, MatchStatus::IntroductionProposed);
+    let id = pair.id.clone();
+    let stored = MmRepository::get_profile(&pool, &target).await.unwrap().unwrap();
+    if !is_live {
+        assert_eq!(stored.profile.fields.get("smoking").map(|field| field.source), Some(Provenance::RuleExtracted));
+    }
+    let candidate_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_audit_log WHERE action = 'register_profile' AND actor = 'candidate' AND entity_id IN (?, ?)",
+    )
+    .bind(&target)
+    .bind(&other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(candidate_audits, 2);
+
+    let data = format!("intro:y:{id}");
+    if let Some(bot) = &bot {
+        for (chat, _) in &chats {
+            let message = bot.button(*chat, &data).await;
+            wait_update(&pool, bot.enqueue(*chat, "", Some((message, &data)))).await;
+        }
+    } else {
+        eprintln!("Accept the introduction from both test accounts.");
+        wait_for("both introduction callbacks", || async {
+            MatchRepo::get(&pool, &id).await.unwrap().unwrap().status == MatchStatus::ContactExchanged
+        })
+        .await;
+    }
+    let pair = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(pair.status, MatchStatus::ContactExchanged);
+    assert_eq!((pair.a_response, pair.b_response), (Interest::Interested, Interest::Interested));
+
+    let reply = "We met for coffee for the first time";
+    if let Some(bot) = &bot {
+        wait_update(&pool, bot.enqueue(chats[1].0, reply, None)).await;
+    } else {
+        eprintln!("From the second test account, send: {reply}");
+        wait_for("the candidate reply", || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_agent_inbound")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                > 0
+        })
+        .await;
+    }
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_inbound").fetch_one(&pool).await.unwrap();
+    assert_eq!(queued, 1);
+
+    for status in [MatchStatus::Conversation, MatchStatus::Meeting, MatchStatus::Feedback] {
+        crate::mm::match_commands::transition_match_as(
+            &pool,
+            matchmaking_core::autonomy::Actor::Matchmaker,
+            &id,
+            status,
+            None,
+            None,
+            None,
+            Locale::En,
+        )
+        .await
+        .unwrap();
+    }
+    let close = ScriptedLlmBackend::new(vec![
+        call("record_outcome", json!({"match_id":id,"outcome":"first_meeting"})),
+        call("transition_match", json!({"match_id":id,"to_status":"closed"})),
+        finish(),
+    ]);
+    let scripted_close = self::session(&close);
+    let close_session = if session.mode.is_cloud { &session } else { &scripted_close };
+    let close_run = super::super::run(&pool, close_session, &target, None).await.unwrap();
+    if is_live {
+        let trace = repo::traces(&pool, Some(close_run), false).await.unwrap();
+        eprintln!("live registration close trace: {trace:#?}");
+    }
+    let pair = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(pair.status, MatchStatus::Closed);
+    assert_eq!(pair.outcome, Some(Outcome::FirstMeeting));
+    assert_eq!(pair.outcome_by, Some(format!("agent:{close_run}")));
     runtime.stop().await;
 }

@@ -123,6 +123,22 @@ pub async fn apply_config(pool: &SqlitePool, config: &RuntimeConfig, level: Leve
         )
         .await;
     }
+
+    // Self-service intake settings come from the file too, so the bot and the config cannot drift apart.
+    crate::telegram::repo::set_meta(
+        pool,
+        "telegram_open_registration",
+        if config.telegram.open_registration { "1" } else { "0" },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    crate::telegram::repo::set_meta(
+        pool,
+        "telegram_registrations_per_day",
+        &config.telegram.max_registrations_per_day.to_string(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 

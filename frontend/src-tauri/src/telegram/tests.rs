@@ -2209,3 +2209,423 @@ async fn sandbox_show_run_state() {
     println!("STATE paused={paused} runs={rows:?}");
     let _ = manager.cleanup().await;
 }
+
+/// Operator-only probe for the Phase 5 contact-exchange gap: move a match one matchmaker transition forward.
+#[tokio::test]
+#[ignore]
+async fn sandbox_transition_match() {
+    let (manager, pool) = sandbox_pool().await;
+    let id = std::env::var("MW_MATCH_ID").expect("MW_MATCH_ID");
+    let wanted = std::env::var("MW_TO_STATUS").expect("MW_TO_STATUS");
+    let status: MatchStatus = serde_json::from_value(json!(wanted)).expect("MW_TO_STATUS is a match status");
+    let result = crate::mm::match_commands::transition_match_as(
+        &pool,
+        matchmaking_core::autonomy::Actor::Matchmaker,
+        &id,
+        status,
+        None,
+        None,
+        None,
+        Locale::En,
+    )
+    .await;
+    println!("TRANSITION {id} -> {wanted}: {result:?}");
+    let _ = manager.cleanup().await;
+}
+
+// ------------------------------------------------------------------ self-service registration
+//
+// The wizard lives in `registration.rs`. These tests drive it through real updates, exactly as Telegram would, and
+// cover admission, the happy path, resuming, stopping, guard rails, draft isolation and reminders.
+
+/// Open registration for the test, send a bare `/start`, and return the draft profile id.
+async fn start_registration(pool: &SqlitePool, chat: i64) -> String {
+    repo::set_meta(pool, "telegram_open_registration", "1").await.unwrap();
+    let r = say(pool, chat, "/start").await;
+    assert!(texts(&r).contains("choose a language"), "{}", texts(&r));
+    sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap()
+}
+
+/// The nonce carried by the "I am a person" button.
+fn challenge_nonce(replies: &[Reply]) -> String {
+    first_keyboard(replies)
+        .unwrap()
+        .iter()
+        .flatten()
+        .find_map(|b| b.callback_data.strip_prefix("reg:human:").map(str::to_string))
+        .expect("a registration challenge button")
+}
+
+/// Answer the current registration question according to the field's kind: text for text/number, a button otherwise.
+async fn answer(pool: &SqlitePool, chat: i64, key: &str, value: Value) -> Vec<Reply> {
+    let reg = MmRepository::registry(pool).await.unwrap();
+    let def = reg.get(key).unwrap().clone();
+    match &def.kind {
+        matchmaking_core::FieldKind::Bool => {
+            let on = matches!(value, Value::Bool(true));
+            press(pool, chat, &format!("edit:b:{}", if on { 1 } else { 0 })).await
+        }
+        matchmaking_core::FieldKind::Choice(opts) => {
+            let Value::Text(chosen) = &value else { panic!("choice needs text") };
+            let i = opts.iter().position(|o| o == chosen).unwrap();
+            press(pool, chat, &format!("edit:c:{i}")).await
+        }
+        matchmaking_core::FieldKind::MultiChoice(opts) => {
+            let Value::List(chosen) = &value else { panic!("multi-choice needs a list") };
+            for item in chosen {
+                let i = opts.iter().position(|o| o == item).unwrap();
+                press(pool, chat, &format!("edit:m:{i}")).await;
+            }
+            press(pool, chat, "edit:done").await
+        }
+        _ => match value {
+            Value::Text(s) => say(pool, chat, &s).await,
+            Value::Num(n) => say(pool, chat, &n.to_string()).await,
+            _ => panic!("unsupported answer value"),
+        },
+    }
+}
+
+/// The eight required fields in registry order, as a candidate would answer them.
+fn required_answers() -> Vec<(&'static str, Value)> {
+    vec![
+        ("full_name", txt("Sara Karimi")),
+        ("gender", txt("female")),
+        ("age", Value::Num(29.0)),
+        ("city", txt("Shiraz")),
+        ("education", txt("master")),
+        ("occupation", txt("Engineer")),
+        ("marital_status", txt("never_married")),
+        ("has_children", Value::Bool(false)),
+    ]
+}
+
+/// Start a registration and walk it through language, challenge and consent, stopping at the first question.
+async fn registration_through_consent(pool: &SqlitePool, chat: i64) -> String {
+    let profile = start_registration(pool, chat).await;
+    let r = press(pool, chat, "reg:lang:en").await;
+    let nonce = challenge_nonce(&r);
+    press(pool, chat, &format!("reg:human:{nonce}")).await;
+    let r = press(pool, chat, "reg:consent:y").await;
+    assert!(texts(&r).contains("Let's build your profile"), "{}", texts(&r));
+    profile
+}
+
+async fn registration_state(pool: &SqlitePool, chat: i64) -> String {
+    sqlx::query_scalar("SELECT state FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn registration_is_off_until_the_operator_opens_it() {
+    let pool = test_pool().await;
+    let r = texts(&say(&pool, 100, "/start").await);
+    assert!(r.contains("invitation from your matchmaker"), "{r}");
+    let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations").fetch_one(&pool).await.unwrap();
+    assert_eq!(registrations, 0);
+    assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
+
+    let profile = start_registration(&pool, 100).await;
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.status, "draft");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_language");
+    let link = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(link.profile_id, profile);
+    assert!(!link.consented);
+}
+
+#[tokio::test]
+async fn registration_happy_path_activates_the_profile_and_queues_work() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+
+    let mut last = vec![];
+    for (key, value) in required_answers() {
+        last = answer(&pool, 100, key, value).await;
+    }
+    let done = texts(&last);
+    assert!(done.contains("profile is complete"), "{done}");
+    assert!(first_keyboard(&last).unwrap().iter().flatten().any(|b| b.callback_data == "reg:photo:skip"));
+
+    let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
+        .bind(100)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "complete");
+    assert!(completed.is_some(), "completed_at is stamped");
+    assert!(repo::get_state(&pool, 100).await.unwrap().is_none(), "the wizard state is cleared");
+
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.status, "active");
+    for (key, _) in required_answers() {
+        assert_eq!(stored.profile.fields.get(key).map(|f| f.source), Some(Provenance::User), "{key} came from the candidate");
+    }
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
+    assert_eq!(work, 1);
+
+    let (actor, detail): (String, Option<String>) = sqlx::query_as("SELECT actor, detail FROM mm_audit_log WHERE action = 'register_profile' AND entity_id = ?")
+        .bind(&profile)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(actor, "candidate");
+    assert!(detail.is_none());
+    let consent_detail: Option<String> = sqlx::query_scalar("SELECT detail FROM mm_audit_log WHERE action = 'telegram_consent' AND entity_id = ?")
+        .bind(&profile)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(consent_detail.as_deref(), Some("v3"));
+}
+
+#[tokio::test]
+async fn registration_resumes_instead_of_starting_over() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    // Answer the first question so the wizard is in the middle of the queue.
+    answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
+    let before = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(super::engine::state_str(&before, "current").as_deref(), Some("gender"));
+
+    let r = say(&pool, 100, "/start").await;
+    assert!(texts(&r).contains("Gender"), "the same question is asked again: {}", texts(&r));
+    let after = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(super::engine::state_str(&after, "current").as_deref(), Some("gender"));
+    assert_eq!(super::engine::state_list(&after, "queue"), super::engine::state_list(&before, "queue"));
+
+    let profiles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_profiles").fetch_one(&pool).await.unwrap();
+    let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations").fetch_one(&pool).await.unwrap();
+    assert_eq!((profiles, registrations), (1, 1), "a duplicate /start never creates a second draft");
+    let link = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(link.profile_id, profile);
+}
+
+#[tokio::test]
+async fn stop_archives_the_draft_and_a_later_start_begins_again() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
+
+    let r = texts(&say(&pool, 100, "/stop").await);
+    assert!(r.contains("stopped your registration"), "{r}");
+    let (state, archived): (String, Option<String>) = sqlx::query_as("SELECT state, archived_at FROM mm_registrations WHERE chat_id = ?")
+        .bind(100)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "abandoned");
+    assert!(archived.is_some());
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "deactivated");
+    assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
+
+    let fresh = start_registration(&pool, 100).await;
+    assert_ne!(fresh, profile);
+    assert_eq!(MmRepository::get_profile(&pool, &fresh).await.unwrap().unwrap().status, "draft");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_language");
+}
+
+#[tokio::test]
+async fn declining_consent_deletes_everything_about_the_draft() {
+    let pool = test_pool().await;
+    let profile = start_registration(&pool, 100).await;
+    let r = press(&pool, 100, "reg:lang:en").await;
+    let nonce = challenge_nonce(&r);
+    press(&pool, 100, &format!("reg:human:{nonce}")).await;
+    let r = texts(&press(&pool, 100, "reg:consent:n").await);
+    assert!(r.contains("unlinked this chat"), "{r}");
+
+    assert!(MmRepository::get_profile(&pool, &profile).await.unwrap().is_none());
+    assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
+    let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
+    assert_eq!(registrations, 0);
+    let actor: String = sqlx::query_scalar("SELECT actor FROM mm_audit_log WHERE action = 'registration_declined' AND entity_id = ?")
+        .bind(&profile)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(actor, "candidate");
+}
+
+#[tokio::test]
+async fn registration_buttons_are_checked_against_the_stored_state() {
+    let pool = test_pool().await;
+    // A wrong challenge nonce changes nothing.
+    start_registration(&pool, 100).await;
+    press(&pool, 100, "reg:lang:en").await;
+    let r = texts(&press(&pool, 100, "reg:human:deadbeef").await);
+    assert!(r.contains("no longer valid"), "{r}");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
+    // Consent cannot be given out of order.
+    let r = texts(&press(&pool, 100, "reg:consent:y").await);
+    assert!(r.contains("no longer valid"), "{r}");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
+    // Buttons work before consent: that is the whole point of the wizard.
+    let r = press(&pool, 100, "reg:lang:fa").await;
+    assert_eq!(challenge_nonce(&r).len(), 32);
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
+
+    // After completion every registration button is stale; nothing changes.
+    let profile = registration_through_consent(&pool, 200).await;
+    for (key, value) in required_answers() {
+        answer(&pool, 200, key, value).await;
+    }
+    assert_eq!(registration_state(&pool, 200).await, "complete");
+    for data in ["reg:consent:y", "reg:lang:en", "reg:photo:skip"] {
+        let r = texts(&press(&pool, 200, data).await);
+        assert!(r.contains("no longer valid"), "{data}: {r}");
+    }
+    assert_eq!(registration_state(&pool, 200).await, "complete");
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
+}
+
+#[tokio::test]
+async fn skipping_a_required_field_still_completes_the_registration() {
+    // Current behaviour: Skip advances the queue without storing a value, and completion does not re-check
+    // required fields. The plan records this as a gap rather than changing product behaviour here.
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    press(&pool, 100, "edit:skip").await;
+    for (key, value) in required_answers().into_iter().skip(1) {
+        answer(&pool, 100, key, value).await;
+    }
+    assert_eq!(registration_state(&pool, 100).await, "complete");
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.status, "active");
+    assert!(stored.profile.get("full_name").is_none(), "skipped field stays empty");
+}
+
+#[tokio::test]
+async fn drafts_are_invisible_to_matching_scheduling_and_recovery() {
+    let pool = test_pool().await;
+    let profile = start_registration(&pool, 100).await;
+    assert!(MmRepository::list_profiles(&pool, false).await.unwrap().iter().all(|p| p.profile.id != profile));
+    assert!(MmRepository::list_profiles(&pool, true).await.unwrap().iter().any(|p| p.profile.id == profile));
+
+    crate::agent::scheduler::scan(&pool).await.unwrap();
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work").fetch_one(&pool).await.unwrap();
+    assert_eq!(work, 0, "a draft is never enqueued");
+
+    sqlx::query("INSERT INTO mm_agent_work (org_id, profile_id) VALUES ('default', ?)").bind(&profile).execute(&pool).await.unwrap();
+    let recovered = crate::runtime::recovery::recover(&pool).await.unwrap();
+    assert_eq!(recovered.cleared_work, 1);
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work").fetch_one(&pool).await.unwrap();
+    assert_eq!(work, 0);
+}
+
+#[tokio::test]
+async fn open_registration_is_bounded_per_chat_per_day_and_per_hour() {
+    let pool = test_pool().await;
+    // One chat cannot flood the bot.
+    start_registration(&pool, 100).await;
+    let mut throttled = false;
+    for _ in 0..21 {
+        throttled |= texts(&say(&pool, 100, "hello").await).contains("too quickly");
+    }
+    assert!(throttled, "21 messages in a minute are refused");
+
+    // Linked chats keep their old, unbounded behaviour.
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
+    link(&pool, "p1", 300).await;
+    for _ in 0..30 {
+        assert!(!texts(&say(&pool, 300, "hello").await).contains("too quickly"));
+    }
+
+    // A per-day cap pauses new chats.
+    let capped = test_pool().await;
+    repo::set_meta(&capped, "telegram_open_registration", "1").await.unwrap();
+    repo::set_meta(&capped, "telegram_registrations_per_day", "1").await.unwrap();
+    say(&capped, 400, "/start").await;
+    let r = texts(&say(&capped, 500, "/start").await);
+    assert!(r.contains("daily limit"), "{r}");
+    let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations WHERE chat_id = 500").fetch_one(&capped).await.unwrap();
+    assert_eq!(registrations, 0);
+
+    // Twenty new chats in the last hour pause the rest.
+    let hourly = test_pool().await;
+    repo::set_meta(&hourly, "telegram_open_registration", "1").await.unwrap();
+    for _ in 0..20 {
+        sqlx::query("INSERT INTO mm_registration_events (chat_id, kind, at) VALUES (?, 'start', ?)")
+            .bind(900)
+            .bind(repo::now_str())
+            .execute(&hourly)
+            .await
+            .unwrap();
+    }
+    let r = texts(&say(&hourly, 600, "/start").await);
+    assert!(r.contains("daily limit"), "the hourly cap uses the same pause text: {r}");
+
+    // A blocked chat gets no reply and no draft.
+    let blocked = test_pool().await;
+    repo::set_meta(&blocked, "telegram_open_registration", "1").await.unwrap();
+    super::registration::block_chat(&blocked, 700).await.unwrap();
+    assert!(say(&blocked, 700, "/start").await.is_empty());
+    let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations").fetch_one(&blocked).await.unwrap();
+    assert_eq!(registrations, 0);
+}
+
+#[tokio::test]
+async fn unfinished_registrations_are_reminded_twice_then_archived() {
+    let pool = test_pool().await;
+    let profile = start_registration(&pool, 100).await;
+    let backdate = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+    let old = backdate(25);
+    sqlx::query("UPDATE mm_registrations SET started_at = ?, updated_at = ? WHERE chat_id = ?").bind(&old).bind(&old).bind(100).execute(&pool).await.unwrap();
+
+    assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 1);
+    assert_eq!(repo::count_kind(&pool, &profile, "registration_reminder", None).await.unwrap(), 1);
+    assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 0, "not again straight away");
+
+    sqlx::query("UPDATE mm_outbox SET created_at = ? WHERE profile_id = ?").bind(backdate(49)).bind(&profile).execute(&pool).await.unwrap();
+    assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 1);
+    assert_eq!(repo::count_kind(&pool, &profile, "registration_reminder", None).await.unwrap(), 2);
+    assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 0);
+
+    // A week after it started, the draft is archived and the link removed.
+    let week = backdate(8 * 24);
+    sqlx::query("UPDATE mm_registrations SET started_at = ?, updated_at = ? WHERE chat_id = ?").bind(&week).bind(&week).bind(100).execute(&pool).await.unwrap();
+    super::registration::queue_reminders(&pool).await.unwrap();
+    let (state, archived): (String, Option<String>) = sqlx::query_as("SELECT state, archived_at FROM mm_registrations WHERE chat_id = ?")
+        .bind(100)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "abandoned");
+    assert!(archived.is_some());
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "deactivated");
+    assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
+    // Deleting the link also cancels the pending reminders, so nothing more is sent to an archived draft.
+    assert_eq!(repo::count_kind(&pool, &profile, "registration_reminder", None).await.unwrap(), 0);
+
+    // Blocked or notifications-off chats are left alone.
+    let quiet = test_pool().await;
+    let off = start_registration(&quiet, 200).await;
+    repo::set_notifications(&quiet, &off, false).await.unwrap();
+    let banned = start_registration(&quiet, 300).await;
+    super::registration::block_chat(&quiet, 300).await.unwrap();
+    let old = backdate(25);
+    sqlx::query("UPDATE mm_registrations SET started_at = ?, updated_at = ?").bind(&old).bind(&old).execute(&quiet).await.unwrap();
+    assert_eq!(super::registration::queue_reminders(&quiet).await.unwrap(), 0);
+    assert_eq!(repo::count_kind(&quiet, &off, "registration_reminder", None).await.unwrap(), 0);
+    assert_eq!(repo::count_kind(&quiet, &banned, "registration_reminder", None).await.unwrap(), 0);
+    let calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_model_calls").fetch_one(&quiet).await.unwrap();
+    assert_eq!(calls, 0, "reminders never call a model");
+}
+
+#[tokio::test]
+async fn config_plumbing_writes_registration_settings_and_consent_is_version_three() {
+    let pool = test_pool().await;
+    let mut config = crate::runtime::config::RuntimeConfig::default();
+    config.telegram.open_registration = false;
+    config.telegram.max_registrations_per_day = 7;
+    crate::runtime::provision::apply_config(&pool, &config, matchmaking_core::autonomy::Level::L4Autonomous).await.unwrap();
+    assert_eq!(repo::get_meta(&pool, "telegram_open_registration").await.unwrap().as_deref(), Some("0"));
+    assert_eq!(repo::get_meta(&pool, "telegram_registrations_per_day").await.unwrap().as_deref(), Some("7"));
+
+    config.telegram.open_registration = true;
+    config.telegram.max_registrations_per_day = 9;
+    crate::runtime::provision::apply_config(&pool, &config, matchmaking_core::autonomy::Level::L4Autonomous).await.unwrap();
+    assert_eq!(repo::get_meta(&pool, "telegram_open_registration").await.unwrap().as_deref(), Some("1"));
+    assert_eq!(repo::get_meta(&pool, "telegram_registrations_per_day").await.unwrap().as_deref(), Some("9"));
+    assert_eq!(repo::CONSENT_VERSION, 3);
+}

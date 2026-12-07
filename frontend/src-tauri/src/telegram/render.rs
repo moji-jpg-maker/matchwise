@@ -31,6 +31,103 @@ pub fn language_changed_text(locale: Locale) -> String {
     locale.pick("Language set to English.", "زبان روی فارسی تنظیم شد.").to_string()
 }
 
+// ------------------------------------------------------------------ self-registration
+
+pub fn registration_language_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "<b>Welcome</b>\nLet's set up your profile. First, choose a language. You can stop at any time with /stop.",
+            "<b>خوش آمدید</b>\nبیایید پروفایل شما را بسازیم. ابتدا یک زبان انتخاب کنید. هر زمان خواستید با /stop متوقف شوید.",
+        )
+        .to_string()
+}
+
+pub fn registration_challenge_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Tap the button below to confirm a person is setting this up.",
+            "برای اینکه مطمئن شویم یک انسان این را تنظیم می‌کند، دکمه زیر را بزنید.",
+        )
+        .to_string()
+}
+
+pub fn registration_challenge_button(locale: Locale) -> &'static str {
+    locale.pick("I am a person", "من یک انسان هستم")
+}
+
+pub fn registration_welcome_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Thank you. Let's build your profile. Answer what you can and skip anything you prefer not to share. Send /cancel to pause.",
+            "ممنون. بیایید پروفایل شما را بسازیم. هر چه می‌توانید پاسخ دهید و هر چیزی را که ترجیح می‌دهید نگویید رد کنید. برای توقف /cancel را بفرستید.",
+        )
+        .to_string()
+}
+
+pub fn registration_complete_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Your profile is complete and your matchmaker can now see it. You can send a photo here at any time, or tap Skip.",
+            "پروفایل شما کامل شد و مشاورتان اکنون آن را می‌بیند. هر زمان خواستید عکسی همین‌جا بفرستید، یا «رد کردن» را بزنید.",
+        )
+        .to_string()
+}
+
+pub fn registration_reminder_text(locale: Locale, second: bool) -> String {
+    match (locale, second) {
+        (Locale::En, false) => "You started setting up your profile but it is not finished yet. Reply /start to carry on where you left off.".to_string(),
+        (Locale::En, true) => "Your profile is still unfinished and will be removed in a few days. Reply /start to finish it.".to_string(),
+        (Locale::Fa, false) => "شروع به ساختن پروفایل خود کردید اما هنوز کامل نشده است. برای ادامه از همان‌جا که بودید /start را بفرستید.".to_string(),
+        (Locale::Fa, true) => "پروفایل شما هنوز ناتمام است و تا چند روز دیگر حذف می‌شود. برای تکمیل آن /start را بفرستید.".to_string(),
+    }
+}
+
+pub fn registration_closed_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Registration is not open right now. Please ask your matchmaker for an invitation.",
+            "ثبت‌نام اکنون باز نیست. لطفاً از مشاور خود دعوت‌نامه بخواهید.",
+        )
+        .to_string()
+}
+
+pub fn registration_paused_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "You have reached the daily limit for new registrations. Please try again tomorrow.",
+            "به سقف روزانه ثبت‌نام‌های جدید رسیده‌اید. لطفاً فردا دوباره تلاش کنید.",
+        )
+        .to_string()
+}
+
+pub fn too_many_messages_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "You are sending messages too quickly. Please wait a moment and try again.",
+            "پیام‌ها را خیلی سریع می‌فرستید. لطفاً کمی صبر کنید و دوباره تلاش کنید.",
+        )
+        .to_string()
+}
+
+pub fn registration_stopped_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Okay. I have stopped your registration and removed the draft. Send /start any time to begin again.",
+            "باشه. ثبت‌نام شما را متوقف کردم و پیش‌نویس را حذف کردم. هر زمان خواستید برای شروع دوباره /start را بفرستید.",
+        )
+        .to_string()
+}
+
+pub fn registration_button_stale_text(locale: Locale) -> String {
+    locale
+        .pick("This button is no longer valid. Send /start to begin again.", "این دکمه دیگر معتبر نیست. برای شروع دوباره /start را بفرستید.")
+        .to_string()
+}
+
+pub fn registration_photo_skipped_text(locale: Locale) -> String {
+    locale.pick("No problem. Your profile is saved.", "مشکلی نیست. پروفایل شما ذخیره شد.").to_string()
+}
+
 pub fn help_text(locale: Locale) -> String {
     match locale {
         Locale::En => "<b>How this works</b>\n\
@@ -96,23 +193,27 @@ pub fn too_many_attempts_text(locale: Locale) -> String {
 pub fn consent_text(locale: Locale) -> String {
     match locale {
         Locale::En => "<b>Before we start</b>\n\
-     Your matchmaker has linked this chat to your profile. Please read how your information is handled:\n\n\
+     Please read how your information is handled:\n\n\
      • Messages in this chat pass through Telegram's servers. Do not send anything here you are not comfortable with Telegram handling.\n\
      • Your profile is kept by your matchmaker, who can see everything you send here.\n\
+     • What you type can be processed by an AI model to fill in your profile. When that model runs in the cloud, the text leaves this computer; names, phone numbers, e-mail addresses and other identifying details are removed before it is sent.\n\
+     • Your profile is shared with a possible match only as an introduction card: the few fields your matchmaker chose, and your first name. Contact details, sensitive details, scores and rules are never shared.\n\
      • I will never show other people your contact details. If you are introduced to someone, they see only the facts your matchmaker chose to share, and your first name.\n\
      • I will not display sensitive details you have given (for example health or finances) back to you in this chat.\n\
      • Photos you send here are kept with your profile, for your matchmaker, exactly as they arrive.\n\
-     • You can stop messages (/stop), unlink this chat (/unlink) or ask for your data to be deleted (/forget) at any time.\n\n\
+     • You can stop at any time (/stop), unlink this chat (/unlink) or ask for your data to be deleted (/forget).\n\n\
      Do you agree?"
             .to_string(),
         Locale::Fa => "<b>پیش از شروع</b>\n\
-     مشاور شما این گفتگو را به پروفایل شما متصل کرده است. لطفاً بخوانید اطلاعات شما چگونه نگهداری می‌شود:\n\n\
+     لطفاً بخوانید اطلاعات شما چگونه نگهداری می‌شود:\n\n\
      • پیام‌های این گفتگو از سرورهای تلگرام عبور می‌کنند. چیزی را اینجا نفرستید که راضی نیستید تلگرام آن را پردازش کند.\n\
      • پروفایل شما نزد مشاورتان نگهداری می‌شود و او هر چه را اینجا بفرستید می‌بیند.\n\
+     • آنچه می‌نویسید ممکن است برای تکمیل پروفایل توسط یک مدل هوش مصنوعی پردازش شود. وقتی این مدل در فضای ابری اجرا می‌شود، متن از این رایانه خارج می‌شود؛ نام‌ها، شماره تلفن، نشانی ایمیل و دیگر نشانه‌های هویتی پیش از ارسال حذف می‌شوند.\n\
+     • پروفایل شما فقط در قالب یک کارت معرفی با فرد احتمالی به اشتراک گذاشته می‌شود: همان چند موردی که مشاورتان انتخاب کرده و نام کوچک شما. اطلاعات تماس، اطلاعات حساس، امتیازها و قواعد هرگز به اشتراک گذاشته نمی‌شوند.\n\
      • من هرگز اطلاعات تماس شما را به دیگران نشان نمی‌دهم. اگر به کسی معرفی شوید، او فقط اطلاعاتی را می‌بیند که مشاورتان برای اشتراک انتخاب کرده و نام کوچک شما را.\n\
      • من اطلاعات حساسی را که داده‌اید (مثلاً سلامت یا امور مالی) در این گفتگو دوباره به شما نشان نمی‌دهم.\n\
      • عکس‌هایی که اینجا می‌فرستید در کنار پروفایل شما و برای مشاورتان نگهداری می‌شوند، همان‌گونه که می‌رسند.\n\
-     • هر زمان بخواهید می‌توانید پیام‌ها را متوقف کنید (/stop)، اتصال این گفتگو را قطع کنید (/unlink) یا درخواست حذف اطلاعاتتان را بدهید (/forget).\n\n\
+     • هر زمان بخواهید می‌توانید متوقف شوید (/stop)، اتصال این گفتگو را قطع کنید (/unlink) یا درخواست حذف اطلاعاتتان را بدهید (/forget).\n\n\
      موافقید؟"
             .to_string(),
     }

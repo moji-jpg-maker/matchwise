@@ -139,6 +139,14 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     };
     let existing = repo::link_by_chat(pool, chat_id).await.map_err(err)?;
     let loc = existing.as_ref().map_or_else(|| Locale::parse_or_default(from.language_code.as_deref().unwrap_or("")), |link| link.locale);
+    // Open registration is the only unauthenticated surface: bound how fast one chat can talk, and drop blocked chats.
+    let registering = super::registration::active(pool, chat_id).await.map_err(err)?;
+    if (existing.is_none() || registering) && super::registration::throttled(pool, chat_id).await.map_err(err)? {
+        return Ok(vec![Reply::text(chat_id, render::too_many_messages_text(loc))]);
+    }
+    if existing.is_none() && super::registration::is_blocked(pool, chat_id).await.map_err(err)? {
+        return Ok(vec![]);
+    }
     if msg.photo.is_some() || msg.document.is_some() {
         // A photo is not text: none of the text flow applies to it. An album arrives as one update per photo, so
         // only its first answers — the refusal branches included, since a two-photo album from an unlinked chat
@@ -250,6 +258,13 @@ async fn unlinked(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Optio
                 },
             }
         }
+        Some((cmd, arg)) if cmd == "start" && arg.is_empty() => {
+            if super::registration::enabled(pool).await.map_err(err)? {
+                super::registration::start(pool, chat_id, user_id, username, loc).await
+            } else {
+                Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))])
+            }
+        }
         Some((cmd, _)) if cmd == "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
         _ => Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))]),
     }
@@ -276,7 +291,9 @@ async fn load_profile(pool: &SqlitePool, id: &str) -> Result<StoredProfile, Stri
 async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     let chat_id = link.chat_id;
     if let Some((cmd, arg)) = parse_command(text) {
-        if cmd != "cancel" {
+        // `/start` mid-registration must not wipe the wizard: it resumes it instead.
+        let resuming = cmd == "start" && super::registration::active(pool, chat_id).await.map_err(err)?;
+        if cmd != "cancel" && !resuming {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
         }
         return command(pool, link, &cmd, &arg).await;
@@ -299,6 +316,10 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
     let loc = link.locale;
     match cmd {
         "start" => {
+            // A registration in progress keeps its place; anything else gets the ordinary welcome.
+            if super::registration::active(pool, chat_id).await.map_err(err)? {
+                return super::registration::resume(pool, link).await;
+            }
             let p = load_profile(pool, &link.profile_id).await?;
             Ok(vec![Reply::text(chat_id, render::welcome_text(loc, &greeting_name(&p.profile, loc)))])
         }
@@ -321,6 +342,9 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "status" => show_status(pool, link).await,
         "settings" => show_settings(link),
         "stop" => {
+            if super::registration::active(pool, chat_id).await.map_err(err)? {
+                return super::registration::stop(pool, link).await;
+            }
             repo::set_notifications(pool, &link.profile_id, false).await.map_err(err)?;
             Ok(vec![Reply::text(
                 chat_id,
@@ -589,7 +613,7 @@ async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, res
 
 // ------------------------------------------------------------------ editing the profile
 
-fn editable(def: &FieldDef) -> bool {
+pub(super) fn editable(def: &FieldDef) -> bool {
     !matches!(def.kind, FieldKind::Records(_))
 }
 
@@ -618,7 +642,7 @@ async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
     )])
 }
 
-fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[String]) -> Reply {
+pub(super) fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[String]) -> Reply {
     let mut text = format!("<b>{}</b>\n", render::esc(def.label_for(loc)));
     if def.sensitive {
         text.push_str(loc.pick(
@@ -661,7 +685,7 @@ fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[String]) -> 
     }
 }
 
-fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
+pub(super) fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
     let t = text.trim();
     match &def.kind {
         FieldKind::Number => parse_number(t).map(Value::Num),
@@ -681,16 +705,28 @@ fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
     }
 }
 
-fn state_str(st: &Json, key: &str) -> Option<String> {
+pub(super) fn state_str(st: &Json, key: &str) -> Option<String> {
     st.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
 
-fn state_list(st: &Json, key: &str) -> Vec<String> {
+pub(super) fn state_list(st: &Json, key: &str) -> Vec<String> {
     st.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 /// Save one answer. Returns a short message for the person (never the stored value).
 async fn save_answer(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, key: &str, value: Value) -> Result<Result<String, String>, String> {
+    save_answer_as(pool, link, reg, key, value, matchmaking_core::autonomy::Actor::Matchmaker).await
+}
+
+/// The same, recording who supplied the value: the matchmaker in the app, or the candidate in the bot.
+pub(super) async fn save_answer_as(
+    pool: &SqlitePool,
+    link: &Link,
+    reg: &FieldRegistry,
+    key: &str,
+    value: Value,
+    actor: matchmaking_core::autonomy::Actor,
+) -> Result<Result<String, String>, String> {
     if let Err(e) = reg.validate_value_for(key, &value, link.locale) {
         return Ok(Err(e));
     }
@@ -705,18 +741,19 @@ async fn save_answer(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, key: &
             .to_string()));
     }
     MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
-    MmRepository::audit(pool, "update", "profile", &link.profile_id, Some(key)).await;
+    MmRepository::audit_as(pool, actor, "update", "profile", &link.profile_id, Some(key)).await;
     Ok(Ok(link.locale.pick("Saved.", "ذخیره شد.").to_string()))
 }
 
 /// Move to the next question, or finish.
 async fn advance_edit(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, mut out: Vec<Reply>) -> R {
+    let flow = state_str(st, "flow").unwrap_or_else(|| "edit".to_string());
     let mut queue = state_list(st, "queue");
     if !queue.is_empty() {
         queue.remove(0);
     }
     if let Some(next) = queue.first().cloned() {
-        repo::set_state(pool, link.chat_id, &json!({"flow": "edit", "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
+        repo::set_state(pool, link.chat_id, &json!({"flow": flow, "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
         out.push(ask_field(link.chat_id, link.locale, reg.get(&next).ok_or("field missing")?, &[]));
         return Ok(out);
     }
@@ -744,6 +781,7 @@ async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
     let loc = link.locale;
     match state_str(&st, "flow").as_deref() {
         Some("request_info") => requested_answer(pool, link, st, text).await,
+        Some("register") => super::registration::text(pool, link, st, text).await,
         Some("edit") => {
             let reg = MmRepository::registry(pool).await.map_err(err)?;
             let Some(key) = state_str(&st, "current") else { return Ok(vec![]) };
@@ -955,6 +993,11 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
     let clear = |kb: Option<Keyboard>| message_id.map(|mid| Reply::EditMarkup { chat_id, message_id: mid, keyboard: kb });
     let mut out: Vec<Reply> = vec![];
 
+    // Self-service registration buttons are pressed before consent exists, so they run before the consent gate.
+    if verb == "reg" {
+        return super::registration::callback(pool, &link, &cb.id, rest).await;
+    }
+
     if verb == "lang" {
         let Some(chosen) = Locale::parse(rest) else { return Ok(vec![toast(&cb.id, invalid)]) };
         repo::set_language(pool, &link.profile_id, chosen).await.map_err(err)?;
@@ -1113,14 +1156,20 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         out.push(ask_field(chat_id, loc, def, &[]));
         return Ok(out);
     }
-    let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|s| state_str(s, "flow").as_deref() == Some("edit")) else {
+    // The same button handling serves the profile editor and the self-service registration wizard.
+    let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|s| matches!(state_str(s, "flow").as_deref(), Some("edit") | Some("register"))) else {
         return Ok(vec![toast(cb_id, loc.pick("This question is no longer open. Send /edit to start again.", "این پرسش دیگر باز نیست. برای شروع دوباره /edit را بفرستید."))]);
     };
+    let registering = state_str(&st, "flow").as_deref() == Some("register");
     let Some(key) = state_str(&st, "current") else { return Ok(vec![toast(cb_id, closed)]) };
     let def = reg.get(&key).ok_or("field missing")?.clone();
 
     if rest == "skip" {
-        return advance_edit(pool, link, &reg, &st, out).await;
+        return if registering {
+            super::registration::advance(pool, link, &reg, &st, out).await
+        } else {
+            advance_edit(pool, link, &reg, &st, out).await
+        };
     }
     let value: Option<Value> = match (rest.split_once(':'), &def.kind) {
         (Some(("c", i)), FieldKind::Choice(opts)) => i.parse::<usize>().ok().and_then(|i| opts.get(i)).map(|o| Value::Text(o.clone())),
@@ -1147,14 +1196,23 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         _ => None,
     };
     let Some(value) = value else { return Ok(vec![toast(cb_id, loc.pick("Please choose at least one option, or Skip.", "لطفاً دست‌کم یک گزینه انتخاب کنید یا رد کنید."))]) };
-    match save_answer(pool, link, &reg, &key, value).await? {
+    let actor = if registering {
+        matchmaking_core::autonomy::Actor::Candidate
+    } else {
+        matchmaking_core::autonomy::Actor::Matchmaker
+    };
+    match save_answer_as(pool, link, &reg, &key, value, actor).await? {
         Err(msg) => {
             out.push(Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))));
             Ok(out)
         }
         Ok(msg) => {
             out.push(Reply::text(chat_id, msg));
-            advance_edit(pool, link, &reg, &st, out).await
+            if registering {
+                super::registration::advance(pool, link, &reg, &st, out).await
+            } else {
+                advance_edit(pool, link, &reg, &st, out).await
+            }
         }
     }
 }

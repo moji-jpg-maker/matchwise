@@ -26,6 +26,8 @@ pub enum Actor {
     System,
     /// A person acting through the unattended runtime (`matchwise provision`, the config file, the admin API).
     Operator,
+    /// A candidate acting through the bot (self-registration, editing their own profile).
+    Candidate,
     Agent { run_id: i64 },
 }
 
@@ -42,6 +44,7 @@ impl Actor {
             Actor::Matchmaker => "matchmaker".to_string(),
             Actor::System => "system".to_string(),
             Actor::Operator => "operator".to_string(),
+            Actor::Candidate => "candidate".to_string(),
             Actor::Agent { run_id } => format!("agent:{run_id}"),
         }
     }
@@ -51,6 +54,7 @@ impl Actor {
             "matchmaker" => Some(Actor::Matchmaker),
             "system" => Some(Actor::System),
             "operator" => Some(Actor::Operator),
+            "candidate" => Some(Actor::Candidate),
             other => other.strip_prefix("agent:")?.parse().ok().map(|run_id| Actor::Agent { run_id }),
         }
     }

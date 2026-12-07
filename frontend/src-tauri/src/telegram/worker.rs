@@ -535,6 +535,9 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, cancel: Cancel
             if let Err(e) = notify::queue_reminders(&pool).await {
                 log::warn!("reminders failed: {e}");
             }
+            if let Err(e) = super::registration::queue_reminders(&pool).await {
+                log::warn!("registration reminders failed: {e}");
+            }
         }
         if ticks % 1800 == 0 {
             let _ = repo::purge_outbox(&pool, 30).await;

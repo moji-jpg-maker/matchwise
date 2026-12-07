@@ -20,8 +20,10 @@ pub fn now_str() -> String {
 /// Text of the consent notice is versioned: bump this when it changes so people are asked again.
 ///
 /// Version 2 adds photos: a photo sent to the bot is now kept with the profile, and nobody agreed to that under
-/// version 1. A link still on version 1 is asked again, and nothing is stored from it until it agrees.
-pub const CONSENT_VERSION: i64 = 2;
+/// version 1. Version 3 adds self-registration and says plainly that a model provider may process redacted profile
+/// data and that other candidates only ever see an approved introduction card. A link on an older version is asked
+/// again, and nothing is stored from it until it agrees.
+pub const CONSENT_VERSION: i64 = 3;
 pub const INVITE_HOURS: i64 = 48;
 pub const MAX_FAILED_CODES: i64 = 5;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789"; // no 0/O, 1/I/L, U

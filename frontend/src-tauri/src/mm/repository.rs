@@ -140,12 +140,22 @@ impl MmRepository {
     where
         E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
     {
+        Self::insert_profile_with_status(executor, profile, "active").await
+    }
+
+    /// Insert a profile with an explicit status. Self-registration creates a `draft` that is invisible to every
+    /// matching and scheduling path until it is finished.
+    pub async fn insert_profile_with_status<'e, E>(executor: E, profile: &Profile, status: &str) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
         let now = Utc::now().to_rfc3339();
         let data = serde_json::to_string(&profile.fields).map_err(|e| bad(e.to_string()))?;
-        sqlx::query("INSERT INTO mm_profiles (id, org_id, data, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)")
+        sqlx::query("INSERT INTO mm_profiles (id, org_id, data, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&profile.id)
             .bind(ORG)
             .bind(data)
+            .bind(status)
             .bind(&now)
             .bind(&now)
             .execute(executor)

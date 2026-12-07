@@ -12,6 +12,7 @@ pub mod engine;
 pub(crate) mod follow_up;
 pub mod notify;
 pub mod render;
+pub(crate) mod registration;
 pub mod supervisor;
 pub mod repo;
 pub mod types;

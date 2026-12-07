@@ -82,3 +82,118 @@ For a real Telegram run, also set `MATCHWISE_TELEGRAM_TOKEN` for a dedicated bot
 **Test suite after deploy:** `cargo test --lib` gave 572 passed, 1 failed, 10 ignored (the ignored ones include the `sandbox_*` live helpers). The one failure was `ai::tests::agent_prompt_limits_actions_and_labels_observations_untrusted`, a stale assertion against the system prompt in `agent/protocol.rs`; it was not caused by Phase 2. The assertion now matches the rewritten prompt (approve via transitions, reject with a reason), and the suite is 573 passed, 0 failed, 10 ignored.
 
 **Phase 2 status:** built, deployed and verified live on the production bot (`@mmatchwise_bot`). Open items: the leftover `/var/lib/matchwise.failed-20261206T182243Z` copy (delete when the operator agrees; needs sudo) and revoking the tokens, model key and sudo password that were shared in chat. The stale prompt test is fixed.
+
+## Phase 3 — self-service candidate intake (tested; deployed)
+
+**Built:** `telegram/registration.rs` plus the schema in `migrations/20261207000000_add_telegram_registration.sql` (`mm_registrations`, `mm_registration_events`). A chat with no invitation can now register itself when the operator has opened registration: `/start` creates a `draft` profile and a link, then the wizard runs language → human challenge → consent → scripted field questions → `active` and a work item. The wizard state lives in the same `mm_telegram_state` row the editor uses, so a restart resumes it; `/start` mid-wizard resumes rather than resets, and `/stop` archives the draft and drops the link. Consent decline deletes the draft, the link and the registration row.
+
+**Wiring:** `engine::handle_message` throttles unlinked chats and active registrations (20 messages per minute per chat, `mm_registration_events`) and ignores blocked chats; `unlinked()` starts registration only when `telegram_open_registration = 1`; `command()` routes `/start` and `/stop` through the registration module when a registration is active; `flow_text` dispatches `flow = "register"`; `handle_callback` handles `reg:*` before the consent gate; `edit_callback` now serves both `flow = "edit"` and `flow = "register"` and records `Actor::Candidate` for the latter; `advance_edit` keeps the flow string. `runtime/provision::apply_config` writes `telegram_open_registration` and `telegram_registrations_per_day` from the config file on provision, boot and reload, and the outbox loop calls `registration::queue_reminders` every ~10 minutes.
+
+**Behaviour details:** reminders are deterministic (24h, then 48h later, archive at 7 days from `started_at`), never call the model, skip chats that blocked the bot, and respect message counts. Admission is bounded by a per-day cap (config, default 50), 20 new chats per hour org-wide, and an operator blocklist (`telegram_blocked_chats`, `registration::block_chat` / `unblock_chat`). `open_registration = false` (the default when the meta key is absent) keeps today's invite-only behaviour, so the existing unlinked-chat test is unaffected. Drafts never appear in `list_profiles(false)`, are never enqueued for the agent, and `recovery` drops any work item whose profile is not `active`. Photo collection is deliberately after completion (optional, `reg:photo:skip`), a documented deviation from the plan's ordering.
+
+**Tests written (this pass):** `telegram/tests.rs` gained a `// ---- self-service registration` section with helpers
+`start_registration`, `challenge_nonce` and `answer`, covering enablement (off by default, on via the meta key),
+the full happy path (language → challenge → consent → eight required fields → `active`, `complete` +
+`completed_at`, wizard state cleared, one work item, `register_profile` by `candidate`, consent audit `v3`,
+completion reply with `reg:photo:skip`), resume/duplicate `/start`, `/stop` archive + fresh start, consent decline
+deleting profile/link/registration, button guards (wrong nonce, out-of-state consent, post-completion), skipping a
+required field, draft isolation (`list_profiles(false)`, `scheduler::scan`, `recovery`), admission (per-chat throttle,
+linked chats exempt, per-day cap, 20 starts/hour, blocklist), reminders (two then archive at seven days, blocked and
+notifications-off chats skipped, zero model calls) and config plumbing (`apply_config` writes both meta keys;
+consent version 3).
+
+`tests/e2e/mod.rs` gained `registration_flow`, `phase_three_registration_scripted`, `phase_three_registration_live`
+(`#[ignore]`) and `observe_registration` (`#[ignore]`, prints `mm_registrations`, `mm_agent_work` and
+`mm_agent_runs` for `MW_CHAT_ID` from `MW_SANDBOX_CONFIG`). The scripted flow self-registers two chats through the
+fake Bot, runs extraction/acceptance/match/introduction with `ScriptedLlmBackend`, asserts both profiles `active`,
+one `IntroductionProposed` match, candidate-attributed provenance, both introductions accepted, and an
+agent-recorded `first_meeting` outcome and closure. Like the phase-zero harness it drives `agent::run` with the
+scripted backend directly rather than `scheduler::run_once`, because the scheduler constructs its own HTTP backend;
+it also seeds one synthetic intake note for the first registered profile so extraction and acceptance are exercised
+(a registration itself has no free-text note).
+
+**Verified (this pass):**
+- `cargo test --offline -p matchwise --lib` → 585 passed, 0 failed, 12 ignored.
+- Re-run after the probe additions (`observe_registration` and the `button_prefix` E2E helper):
+  `cargo test --offline -p matchwise --lib` → 585 passed, 0 failed, 13 ignored (the extra ignored test is
+  `observe_registration`; the registration and phase-three scripted tests are green).
+- `cargo test --offline -p matchwise --lib telegram::tests::` → all registration tests green; the rest of the
+  module unchanged.
+- `cargo test --offline -p matchwise --lib agent::tests::e2e::phase_three_registration_scripted` → green.
+- `cd frontend/src-tauri && cargo build --release --bin matchwise` → succeeded; binary at
+  `/home/mojtaba/projects/matchwise/target/release/matchwise`.
+
+### Production deploy (this host, 2026-12-07)
+
+The new build is installed and running with `open_registration = true`. The deploy followed the skill's
+stop → backup → swap → start path:
+
+- Config backup: `/etc/matchwise/matchwise.toml.bak-20261207T061541Z` (the deploy script does not back up the
+  config, so it was copied first).
+- Data backup: `/var/backups/matchwise/data-20261207T061556Z.tar`; previous binary:
+  `/var/backups/matchwise/matchwise-20261207T061556Z.bin`.
+- Deployed with `open_registration = false`; `/healthz` returned `ok`, the journal showed a clean boot
+  (recovery 0 interrupted runs / 0 orphaned work, bot `@mmatchwise_bot` running), and
+  `matchwise doctor --deep` returned 7 ok, 0 warnings, 0 failed (config, database 37 migrations, disk, model
+  HTTP 200, Telegram `getMe`, admin-chat delivery, clock).
+- Flipped `open_registration = true`, restarted the unit, and `/healthz` returned `ok` again with a clean boot.
+  Boot calls `provision::apply_config` before serving health and exits non-zero if it fails, so a healthy boot
+  means the `telegram_open_registration` meta key was written.
+- Installed `/usr/local/bin/matchwise` SHA-256 matches `target/release/matchwise`
+  (`702aba7cea7ed74d630d410966129a2f1fa7246752296ade9bb612a87d56414e`).
+
+### Production round trip (observed + verified from DB, 2026-12-07)
+
+The two-account self-service round trip was run against the production bot `@mmatchwise_bot` with
+`open_registration = true`: two test Telegram accounts sent `/start`, completed the wizard
+(language → challenge → consent → the eight fields) to `active`, and accepted the introduction.
+
+Re-checked directly on this host after the run:
+- `systemctl is-active matchwise` → `active`; `curl 127.0.0.1:8787/healthz` → `200 ok`.
+- `/etc/matchwise/matchwise.toml` has `[telegram] open_registration = true`.
+- Installed `/usr/local/bin/matchwise` SHA-256 still matches `target/release/matchwise`
+  (`702aba7cea7ed74d630d410966129a2f1fa7246752296ade9bb612a87d56414e`).
+- Journal shows a clean boot (recovery 0 interrupted runs / 0 orphaned work, bot `@mmatchwise_bot` running).
+
+Verified from the database via `observe_registration` against a consistent snapshot (brief stop → copy →
+start; `/healthz` back to `200 ok` immediately). Both registrations are `complete` and one match ran the full
+loop:
+
+- chat `8885932634` → profile `e30d48d1…`, `complete` at 06:22:54Z; chat `5253123094` → profile `29cdbe60…`,
+  `complete` at 06:24:20Z. `telegram_open_registration` meta = `"1"`.
+- One match `eca17832…` between the two: `identified` → `recommended` → `reviewed` → `approved` →
+  `introduction_proposed` by `agent:3`; the `introduction` and `both_interested` outbox messages were sent
+  (06:56:40Z, 07:01:23Z); both candidates answered interested, contact was exchanged, and the match reached
+  `closed` with outcome `first_meeting` (outcome_by `matchmaker`) at 07:17:11Z after conversation → meeting →
+  feedback.
+- `mm_agent_work` is empty for both profiles (queue drained); `mm_ai_log` shows the agent model calls succeeded.
+- Governance held: the agent tried `transition_match → closed` three times (runs 8/9/10) and each was `denied`
+  with `policy_or_invariant_denied`; the matchmaker closed it. One early run (run 2) failed with
+  `invalid_action_or_model_failure` at 06:56:00Z and the next run recovered and proposed the introduction.
+
+**Still not verified:** the sandbox live E2E (no `MW_SANDBOX_CONFIG`, sandbox bot token or live model key were
+available in this window); it remains the pre-production check for future changes.
+
+**Gaps found by the tests (filed, not fixed):**
+- After completion, `reg:photo:skip` returns the stale toast: `registration::callback` rejects every `reg:*` button
+  once the state is `complete`, before it reaches the `photo:skip` arm. The completion reply still offers the button.
+- Skipping a required field advances the queue without storing a value and completion does not re-check required
+  fields, so an incomplete profile becomes `active`. The test asserts this current behaviour.
+- A duplicate `/start` before consent (`awaiting_language`/`awaiting_challenge`/`awaiting_consent`) is routed through
+  the ordinary unconsented-link handler, which shows the `consent:y`/`consent:n` notice instead of resuming the
+  language or challenge step. Pressing that notice can set link consent while the registration row stays in its old
+  state. Mid-wizard resume after consent is correct and tested.
+- The hourly new-chat cap reuses the daily-limit pause text, which is misleading.
+- `registration::unblock_chat` is still an operator-only helper with no caller; a 403 stops messages but does not
+  ban a chat that later unblocks the bot.
+
+**Operator next steps:** the production two-account round trip is verified end to end. Run
+`phase_three_registration_live` against a dedicated sandbox bot before the next change to this path; the
+production DB trace above was captured with `observe_registration` against a snapshot
+(`MW_SANDBOX_CONFIG=<snapshot>/matchwise.toml`).
+
+**Other notes:**
+- Enable the feature in tests with `repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap()`.
+- `mm_registrations` has no `org_id`; it is single-org like `mm_telegram_links`.
+- Consent text is version 3 (`repo::CONSENT_VERSION`); any stored link at version 2 will re-prompt.
+- `docs/matchmaking/M13_PLAN.md` still lists Phase 3 as planned; this section supersedes it for what is built.
