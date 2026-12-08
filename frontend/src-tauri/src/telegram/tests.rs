@@ -2412,6 +2412,112 @@ async fn registration_happy_path_activates_the_profile_and_queues_work() {
 }
 
 #[tokio::test]
+async fn editing_mid_registration_activates_the_profile_and_queues_registration() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    // Answer a couple of fields through the wizard, then switch to `/edit`.
+    answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
+    answer(&pool, 100, "gender", txt("female")).await;
+    say(&pool, 100, "/edit").await;
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(super::engine::state_str(&st, "current").as_deref(), Some("age"), "the edit continues the same queue");
+
+    let mut last = vec![];
+    for (key, value) in required_answers().into_iter().skip(2) {
+        last = answer(&pool, 100, key, value).await;
+    }
+    let done = texts(&last);
+    assert!(done.contains("profile is complete"), "{done}");
+    assert!(first_keyboard(&last).unwrap().iter().flatten().any(|b| b.callback_data == "reg:photo:skip"));
+
+    let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
+        .bind(100)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "complete");
+    assert!(completed.is_some(), "completed_at is stamped");
+    assert!(repo::get_state(&pool, 100).await.unwrap().is_none(), "the wizard state is cleared");
+
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.status, "active");
+    for (key, _) in required_answers() {
+        assert_eq!(stored.profile.fields.get(key).map(|f| f.source), Some(Provenance::User), "{key} came from the candidate");
+    }
+    let work: Vec<String> = sqlx::query_scalar("SELECT reason FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_all(&pool).await.unwrap();
+    assert_eq!(work, vec!["registration".to_string()], "exactly one registration work row");
+    let actor: String = sqlx::query_scalar("SELECT actor FROM mm_audit_log WHERE action = 'register_profile' AND entity_id = ?")
+        .bind(&profile)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(actor, "candidate");
+
+    // A second `/edit` shows the change menu and does not activate or enqueue again.
+    let again = texts(&say(&pool, 100, "/edit").await);
+    assert!(again.contains("What would you like to change?"), "{again}");
+    let work_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
+    assert_eq!(work_after, 1);
+}
+
+#[tokio::test]
+async fn editing_mid_registration_with_a_skip_keeps_the_draft() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    // Skip the first required field, then answer the rest: the wizard ends incomplete but stays collecting.
+    press(&pool, 100, "edit:skip").await;
+    for (key, value) in required_answers().into_iter().skip(1) {
+        answer(&pool, 100, key, value).await;
+    }
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+
+    // `/edit` offers the skipped field; skipping it again finishes the queue with the report still incomplete.
+    say(&pool, 100, "/edit").await;
+    let msg = texts(&press(&pool, 100, "edit:skip").await);
+    assert!(msg.contains("still missing"), "{msg}");
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.status, "draft");
+    assert!(stored.profile.get("full_name").is_none(), "the skipped field stays empty");
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
+    assert_eq!(work, 0);
+}
+
+#[tokio::test]
+async fn registration_sweep_activates_a_complete_draft() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    // A complete profile whose registration row is still stuck in collecting.
+    let mut stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    for (key, value) in required_answers() {
+        stored.profile.set(key, value, Provenance::User);
+    }
+    MmRepository::update_profile_data(&pool, &stored.profile).await.unwrap();
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
+
+    assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 1);
+
+    let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
+        .bind(100)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "complete");
+    assert!(completed.is_some(), "completed_at is stamped");
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
+    let work: Vec<String> = sqlx::query_scalar("SELECT reason FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_all(&pool).await.unwrap();
+    assert_eq!(work, vec!["registration".to_string()]);
+    assert_eq!(repo::count_kind(&pool, &profile, "registration_complete", None).await.unwrap(), 1);
+    assert_eq!(repo::count_kind(&pool, &profile, "registration_reminder", None).await.unwrap(), 0);
+
+    // The row is no longer collecting, so a second sweep is a no-op.
+    assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 0);
+    let work_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
+    assert_eq!(work_after, 1);
+}
+
+#[tokio::test]
 async fn registration_resumes_instead_of_starting_over() {
     let pool = test_pool().await;
     let profile = registration_through_consent(&pool, 100).await;

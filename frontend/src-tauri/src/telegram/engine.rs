@@ -756,8 +756,7 @@ async fn finish_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry
         return Ok(vec![Reply::text(link.chat_id, format!("{} {}", link.locale.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&e)))]);
     }
     let mut p = load_profile(pool, &link.profile_id).await?;
-    let registering = state_str(&st, "flow").as_deref() == Some("register");
-    let actor = if registering { matchmaking_core::autonomy::Actor::Candidate } else { matchmaking_core::autonomy::Actor::Matchmaker };
+    let actor = edit_actor(pool, link.chat_id).await?;
     if !p.profile.set("children", value, Provenance::User) {
         return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your matchmaker has already filled this in, so only they can change it.", "مشاورتان قبلاً این را پر کرده است، پس فقط او می‌تواند آن را تغییر دهد."))]);
     }
@@ -847,6 +846,10 @@ async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
         let mut out = vec![intro];
         out.push(ask_field(link.chat_id, link.locale, reg.get(&first).ok_or("field missing")?, &[]));
         return Ok(out);
+    }
+    // A registration finished through `/edit` must end in the same completion pipeline as the wizard.
+    if p.status == "draft" && super::registration::collecting(pool, link.chat_id).await.map_err(err)? {
+        return super::registration::complete(pool, link, vec![]).await;
     }
     // everything required is filled: offer to change anything
     let buttons: Vec<InlineButton> = reg.defs().filter(|d| editable(d)).take(30).map(|d| button(d.label_for(link.locale).to_string(), format!("edit:f:{}", d.key))).collect();
@@ -947,9 +950,13 @@ pub(super) fn state_list(st: &Json, key: &str) -> Vec<String> {
     st.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
-/// Save one answer. Returns a short message for the person (never the stored value).
-async fn save_answer(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, key: &str, value: Value) -> Result<Result<String, String>, String> {
-    save_answer_as(pool, link, reg, key, value, matchmaking_core::autonomy::Actor::Matchmaker).await
+/// Who supplied an edit: the candidate while their registration is collecting, otherwise the matchmaker.
+async fn edit_actor(pool: &SqlitePool, chat_id: i64) -> Result<matchmaking_core::autonomy::Actor, String> {
+    if super::registration::collecting(pool, chat_id).await.map_err(err)? {
+        Ok(matchmaking_core::autonomy::Actor::Candidate)
+    } else {
+        Ok(matchmaking_core::autonomy::Actor::Matchmaker)
+    }
 }
 
 /// The same, recording who supplied the value: the matchmaker in the app, or the candidate in the bot.
@@ -998,8 +1005,12 @@ async fn continue_edit_queue(pool: &SqlitePool, link: &Link, reg: &FieldRegistry
         out.push(ask_field(link.chat_id, link.locale, reg.get(&next).ok_or("field missing")?, &[]));
         return Ok(out);
     }
-    repo::clear_state(pool, link.chat_id).await.map_err(err)?;
     let p = load_profile(pool, &link.profile_id).await?;
+    // A registration finished through `/edit` must end in the same completion pipeline as the wizard.
+    if p.status == "draft" && super::registration::collecting(pool, link.chat_id).await.map_err(err)? {
+        return super::registration::complete(pool, link, out).await;
+    }
+    repo::clear_state(pool, link.chat_id).await.map_err(err)?;
     let loc = link.locale;
     let ctx = completion_ctx(pool, &link.profile_id).await?;
     let report = p.profile.completion_report(reg, &ctx);
@@ -1035,7 +1046,8 @@ async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
             let Some(value) = parse_typed(&def, text) else {
                 return Ok(vec![Reply::text(chat_id, loc.pick("I could not read that.", "نتوانستم این را بخوانم.")), ask_field(chat_id, loc, &def, &state_list(&st, "multi"))]);
             };
-            match save_answer(pool, link, &reg, &key, value).await? {
+            let actor = edit_actor(pool, chat_id).await?;
+            match save_answer_as(pool, link, &reg, &key, value, actor).await? {
                 Err(msg) => Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))), ask_field(chat_id, loc, &def, &[])]),
                 Ok(msg) => advance_edit(pool, link, &reg, &st, vec![Reply::text(chat_id, msg)]).await,
             }
@@ -1453,11 +1465,7 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         _ => None,
     };
     let Some(value) = value else { return Ok(vec![toast(cb_id, loc.pick("Please choose at least one option, or Skip.", "لطفاً دست‌کم یک گزینه انتخاب کنید یا رد کنید."))]) };
-    let actor = if registering {
-        matchmaking_core::autonomy::Actor::Candidate
-    } else {
-        matchmaking_core::autonomy::Actor::Matchmaker
-    };
+    let actor = edit_actor(pool, chat_id).await?;
     match save_answer_as(pool, link, &reg, &key, value, actor).await? {
         Err(msg) => {
             out.push(Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))));

@@ -403,7 +403,34 @@ pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
     }
 }
 
-async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>) -> R {
+/// Whether this chat's registration has reached the collecting stage.
+pub(super) async fn collecting(pool: &SqlitePool, chat_id: i64) -> Result<bool, String> {
+    Ok(get(pool, chat_id).await?.map_or(false, |r| r.state == "collecting"))
+}
+
+/// The stored half of completion: activate the profile, queue the registration work, then stamp the row complete.
+///
+/// Order matters. Activation and the queue event happen before the conditional stamp, so a crash or a failed
+/// enqueue leaves the row `collecting` and the sweep retries instead of losing the trigger. The stamp only matches
+/// a row that is still `collecting`, so a second caller cannot activate or enqueue twice.
+pub(super) async fn finish_stored(pool: &SqlitePool, link: &Link) -> Result<bool, String> {
+    let chat_id = link.chat_id;
+    MmRepository::set_status(pool, &link.profile_id, "active").await.map_err(err)?;
+    crate::agent::scheduler::enqueue(pool, &link.profile_id, crate::agent::scheduler::Trigger::Registration)
+        .await
+        .map_err(err)?;
+    let now = repo::now_str();
+    let stamped = sqlx::query("UPDATE mm_registrations SET state = 'complete', completed_at = ?, updated_at = ? WHERE chat_id = ? AND state = 'collecting'")
+        .bind(&now).bind(&now).bind(chat_id).execute(pool).await.map_err(err)?;
+    if stamped.rows_affected() == 0 {
+        return Ok(false);
+    }
+    repo::clear_state(pool, chat_id).await.map_err(err)?;
+    MmRepository::audit_as(pool, Actor::Candidate, "register_profile", "profile", &link.profile_id, None).await;
+    Ok(true)
+}
+
+pub(super) async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
     let reg = MmRepository::registry(pool).await.map_err(err)?;
@@ -437,19 +464,7 @@ async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>) -> R {
         }
         return Ok(out);
     }
-    let now = repo::now_str();
-    MmRepository::set_status(pool, &link.profile_id, "active").await.map_err(err)?;
-    sqlx::query("UPDATE mm_registrations SET state = 'complete', completed_at = ?, updated_at = ? WHERE chat_id = ?")
-        .bind(&now).bind(&now).bind(chat_id).execute(pool).await.map_err(err)?;
-    repo::clear_state(pool, chat_id).await.map_err(err)?;
-    crate::agent::scheduler::enqueue(
-        pool,
-        &link.profile_id,
-        crate::agent::scheduler::Trigger::Registration,
-    )
-    .await
-    .map_err(err)?;
-    MmRepository::audit_as(pool, Actor::Candidate, "register_profile", "profile", &link.profile_id, None).await;
+    finish_stored(pool, link).await?;
     out.push(Reply::with_keyboard(
         chat_id,
         render::registration_complete_text(loc),
@@ -498,7 +513,26 @@ pub async fn queue_reminders(pool: &SqlitePool) -> Result<usize, String> {
     for row in rows {
         let reg = row_to_registration(&row);
         let Some(link) = repo::link_by_profile(pool, &reg.profile_id).await.map_err(err)? else { continue };
-        if !link.notifications_enabled || is_blocked(pool, reg.chat_id).await? {
+        if is_blocked(pool, reg.chat_id).await? {
+            continue;
+        }
+        // A row can be complete-but-draft (for example, a crash between answering the last field and finishing).
+        // Finish it here so the ~10-minute sweep repairs it instead of reminding and eventually archiving it.
+        if reg.state == "collecting" {
+            if let Some(p) = MmRepository::get_profile(pool, &reg.profile_id).await.map_err(err)? {
+                let registry = MmRepository::registry(pool).await.map_err(err)?;
+                let ctx = completion_ctx(pool, &reg.profile_id).await?;
+                if p.profile.completion_report(&registry, &ctx).is_complete() {
+                    if finish_stored(pool, &link).await? && link.notifications_enabled {
+                        repo::enqueue(pool, &reg.profile_id, "registration_complete", &render::registration_completed_notice_text(reg.locale), None, None)
+                            .await.map_err(err)?;
+                        queued += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if !link.notifications_enabled {
             continue;
         }
         if older_than(&reg.started_at, ARCHIVE_AFTER_DAYS * 24) {

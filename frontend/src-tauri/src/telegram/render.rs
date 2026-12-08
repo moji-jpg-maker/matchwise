@@ -73,6 +73,15 @@ pub fn registration_complete_text(locale: Locale) -> String {
         .to_string()
 }
 
+pub fn registration_completed_notice_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Your profile is complete and your matchmaker can now see it.",
+            "پروفایل شما کامل شد و مشاورتان اکنون آن را می‌بیند.",
+        )
+        .to_string()
+}
+
 pub fn registration_reminder_text(locale: Locale, second: bool) -> String {
     match (locale, second) {
         (Locale::En, false) => "You started setting up your profile but it is not finished yet. Reply /start to carry on where you left off.".to_string(),
