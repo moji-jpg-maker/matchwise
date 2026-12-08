@@ -5,7 +5,7 @@
 //!   Suggestions are validated against the field registry and must quote the text they came from.
 //! * Free text is sent **as written**. The provider is trusted, so nothing is scrubbed: names, handles, links,
 //!   numbers and dates all reach the model, which may use them (for example, to read a gender from a name).
-//!   The `NEVER_SHARED` fields (full name, Telegram username, phone) are still left out as fields, so they are
+//!   The `NEVER_SHARED` fields (full name, Telegram username, phone, Telegram phone) are still left out as fields, so they are
 //!   never sent on their own.
 //! * Every other field with a stored value reaches the model. The `sensitive` classification no longer gates AI;
 //!   only `never_for_ai` does. Extraction targets additionally exclude records, Big Five and runtime score fields.
@@ -40,7 +40,7 @@ pub fn never_for_ai(key: &str) -> bool {
 
 /// Fields a model may be asked to *extract*. Records, Big Five scores and runtime questionnaire scores must come
 /// from structured instruments, never from model inference. Sensitive fields are the runtime score fields (the
-/// three identity fields are already `never_for_ai`).
+/// four identity fields are already `never_for_ai`).
 fn extraction_target(def: &FieldDef) -> bool {
     !never_for_ai(&def.key)
         && !matches!(def.kind, FieldKind::Records(_))

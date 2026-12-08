@@ -39,7 +39,7 @@ finish, and always return something; the model is optional and is only asked abo
     that describe the desired partner, so "looking for a woman" never sets the person's own gender. The
     clause starts after the nearest conjunction, so "41 years old and looking for a woman" keeps the age.
   - Two different values for one field make it ambiguous: no suggestion, field reported for the model tier.
-  - Skips the three `NEVER_SHARED` identity fields, `Records`, Big Five and runtime score fields. It reads every other field, including ones flagged sensitive, because it runs locally.
+  - Skips the four `NEVER_SHARED` identity fields, `Records`, Big Five and runtime score fields. It reads every other field, including ones flagged sensitive, because it runs locally.
   - `extract_with_rules(registry, text, targets, profile)` returns `RuleExtraction { suggestions, ambiguous }`;
     `FieldSuggestion` gained `source: SuggestionSource { Ai, Rule }`, defaulting to `Ai` on deserialisation.
 - `matchmaking-core/src/ai.rs`:
@@ -189,19 +189,22 @@ downloader will drain.
 ### Phase 7: the full sample
 - `matchmaking-core/tests/fixtures/extraction/fa-form-full.json` is the anonymised 32-line intake form: an
   emoji-decorated Persian questionnaire with a bracketed aside, a partner block and a photo marker.
-- It expects 22 values: `full_name`, `age` 37, `date_of_birth` `1989-03-21` from «۱/۱/۶۸», `education`
+- It expects 23 values: `full_name`, `age` 37, `date_of_birth` `1989-03-21` from «۱/۱/۶۸», `education`
   master (from a two-degree line), `occupation`, `height_cm` 165, `weight_kg` 64, `religiosity` moderate,
   `marital_status` never_married from «ندارم», `children_count` 0 and `has_children` false,
   `siblings_count` 2 from «۲ خواهر», father and mother occupation, `birthplace`, `family_origin`,
   `health_notes`, `smoking` never from «خیر», `financial_situation`, `city` and `province` both Tehran from
-  the combined label, and `about` from the multiline psychological section.
-- It expects nothing else: no `gender` (left to the AI tier), no `employment_status` (the form does not
-  state one), and nothing from the partner block. The test also asserts the field set is exactly the
-  expected one, that every piece of evidence is an exact substring, and that no evidence comes from the
+  the combined label, `about` from the multiline psychological section, and `partner_preferences` from the
   partner block.
-- `NEVER_SHARED` is now exactly the three identity fields (`phone`, `telegram_username`, `full_name`);
+- It expects nothing else: no `gender` (left to the AI tier) and no `employment_status` (the form does not
+  state one). The partner block is read only into `partner_preferences`: its heading maps to that field, so
+  it is ignored for every other field and captured through a dedicated path that bypasses the partner-clause
+  guard. The test also asserts the field set is exactly the expected one and that every piece of evidence is
+  an exact substring.
+- `NEVER_SHARED` is now exactly the four identity fields (`full_name`, `telegram_username`, `phone`,
+  `telegram_phone`);
   `date_of_birth` is no longer hard-blocked, so it is card/AI eligible (it stays out of the default card
-  fields). `llm_eligible`/`llm_targets` still exclude the three identity fields, records, Big Five and
+  fields). `llm_eligible`/`llm_targets` still exclude the four identity fields, records, Big Five and
   runtime score fields; `ai/tests.rs` pins that a model is never asked for the identity fields even when the
   matchmaker selects them.
 - `CLAUDE.md` records the label-cleaner/alias convention and the line-ownership rule next to the rest of the

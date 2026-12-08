@@ -1,7 +1,7 @@
 //! What may be shown to the *other* person in an introduction.
 //!
 //! An introduction card is built only from fields the matchmaker has chosen to share, never from anything else
-//! in the profile. The three contact/identity fields can never appear on a card whatever the setting says.
+//! in the profile. The four contact/identity fields can never appear on a card whatever the setting says.
 //! Contact details are exchanged by the matchmaker, never automatically. The card title is always the anonymous
 //! placeholder: the full name stays matchmaker-only.
 
@@ -16,7 +16,7 @@ pub const DEFAULT_INTRODUCTION_FIELDS: &[&str] = &[
 ];
 
 /// Never shown on a card, even if listed.
-pub const NEVER_SHARED: &[&str] = &["full_name", "telegram_username", "phone"];
+pub const NEVER_SHARED: &[&str] = &["full_name", "telegram_username", "phone", "telegram_phone"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IntroCard {

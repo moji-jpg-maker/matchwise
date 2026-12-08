@@ -4,16 +4,42 @@ use sqlx::{Row, SqlitePool};
 
 pub const ORG: &str = "default";
 
-/// Version of the default field set. v1 = first M1 release (no `children`), v2 = adds `children`, curated order, v3 = adds the Big Five score fields written by the Mini-IPIP questionnaire, v4 = backfills Persian labels (`label_fa`) on stored default fields, v5 = reclassifies sensitivity (only full_name/telegram_username/phone) and required flags, and appends `not_applicable` options.
-const FIELD_SEED_VERSION: i64 = 5;
+/// Version of the default field set. v1 = first M1 release (no `children`), v2 = adds `children`, curated order, v3 = adds the Big Five score fields written by the Mini-IPIP questionnaire, v4 = backfills Persian labels (`label_fa`) on stored default fields, v5 = reclassifies sensitivity (only full_name/telegram_username/phone) and required flags, and appends `not_applicable` options, v6 = canonical Persian labels, `partner_preferences`/`telegram_phone`/`profile_completed_at`, and four never-shared fields.
+const FIELD_SEED_VERSION: i64 = 6;
 
 const NOT_APPLICABLE: &str = "not_applicable";
+
+/// The previously shipped Persian label of a default field, and the canonical label that replaces it. A stored
+/// label is only renamed when it still equals the old value, so a matchmaker's customization is preserved.
+const PERSIAN_LABEL_RENAMES: &[(&str, &str, &str)] = &[
+    ("date_of_birth", "تاریخ تولد (سال-ماه-روز)", "تاریخ تولد"),
+    ("education", "سطح تحصیلات", "تحصیلات"),
+    ("occupation", "شغل", "وضعیت و نوع شغل"),
+    ("height_cm", "قد (سانتی‌متر)", "قد"),
+    ("weight_kg", "وزن (کیلوگرم)", "وزن"),
+    ("religiosity", "میزان پایبندی دینی", "اعتقادات مذهبی"),
+    ("children_count", "تعداد فرزندان", "تعداد فرزند"),
+    ("family_origin", "اصالت خانوادگی", "اصالت"),
+    ("health_notes", "اطلاعات سلامت", "وضعیت سلامتی شما"),
+    ("smoking", "مصرف دخانیات", "میزان استفاده از سیگار"),
+    ("financial_situation", "وضعیت مالی", "توضیحاتی در مورد شرایط مالی خودم"),
+    ("province", "استان / منطقه", "استان محل سکونت"),
+    ("about", "درباره / توضیحات آزاد", "مشخصات روانشناختی خودم"),
+    ("phone", "شماره تلفن اصلی", "شماره خط اصلی من"),
+    ("telegram_username", "نام کاربری تلگرام", "آی دی من در تلگرام"),
+];
 
 fn backfill_persian_labels(stored: &mut FieldDef, default: &FieldDef) -> bool {
     let mut changed = false;
     if stored.label_fa.is_none() && default.label_fa.is_some() {
         stored.label_fa = default.label_fa.clone();
         changed = true;
+    }
+    if let Some((_, old, new)) = PERSIAN_LABEL_RENAMES.iter().find(|(key, _, _)| *key == stored.key.as_str()) {
+        if stored.label_fa.as_deref() == Some(*old) {
+            stored.label_fa = Some((*new).to_string());
+            changed = true;
+        }
     }
     if let (FieldKind::Records(stored_subs), FieldKind::Records(default_subs)) = (&mut stored.kind, &default.kind) {
         for sub in stored_subs.iter_mut() {
@@ -576,6 +602,77 @@ mod backfill_tests {
             }
             assert!(!backfill_default_flags(&mut stored, &default), "{key} idempotent");
         }
+    }
+
+    #[test]
+    fn old_persian_labels_are_renamed_but_customizations_are_kept() {
+        let reg = default_registry();
+        let default = reg.get("education").unwrap().clone();
+
+        let mut stored = default.clone();
+        stored.label_fa = Some("سطح تحصیلات".into());
+        assert!(backfill_persian_labels(&mut stored, &default));
+        assert_eq!(stored.label_fa.as_deref(), Some("تحصیلات"));
+        assert!(!backfill_persian_labels(&mut stored, &default), "idempotent");
+
+        let mut customized = default.clone();
+        customized.label_fa = Some("تحصیلات دانشگاهی".into());
+        assert!(!backfill_persian_labels(&mut customized, &default));
+        assert_eq!(customized.label_fa.as_deref(), Some("تحصیلات دانشگاهی"));
+    }
+
+    #[tokio::test]
+    async fn registry_upgrades_v5_to_v6_and_inserts_the_new_fields() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let defaults = default_registry();
+
+        let mut old_education = defaults.get("education").unwrap().clone();
+        old_education.label_fa = Some("سطح تحصیلات".into());
+        let mut customized_about = defaults.get("about").unwrap().clone();
+        customized_about.label_fa = Some("دربارهٔ من، به دلخواه".into());
+        let custom = FieldDef {
+            key: "hobby".into(),
+            label: "Hobby".into(),
+            label_fa: None,
+            kind: FieldKind::Text,
+            sensitive: true,
+            required: false,
+        };
+        for (i, def) in [&old_education, &customized_about, &custom].into_iter().enumerate() {
+            sqlx::query("INSERT INTO mm_field_definitions (org_id, key, definition, sort_order) VALUES (?, ?, ?, ?)")
+                .bind(ORG)
+                .bind(&def.key)
+                .bind(serde_json::to_string(def).unwrap())
+                .bind(i as i64)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO mm_meta (org_id, key, value) VALUES (?, 'fields_seed_version', '5')")
+            .bind(ORG)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let reg = MmRepository::registry(&pool).await.unwrap();
+        assert_eq!(reg.get("education").unwrap().label_fa.as_deref(), Some("تحصیلات"));
+        assert_eq!(
+            reg.get("about").unwrap().label_fa.as_deref(),
+            Some("دربارهٔ من، به دلخواه"),
+            "a matchmaker's custom label is preserved"
+        );
+        for key in ["partner_preferences", "telegram_phone", "profile_completed_at"] {
+            assert!(reg.get(key).is_some(), "{key} is inserted");
+        }
+        let keys: Vec<&str> = reg.keys().map(String::as_str).collect();
+        assert_eq!(keys.last().copied(), Some("hobby"), "custom fields stay after the defaults: {keys:?}");
+        let version: String = sqlx::query_scalar("SELECT value FROM mm_meta WHERE org_id = ? AND key = 'fields_seed_version'")
+            .bind(ORG)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(version, FIELD_SEED_VERSION.to_string());
     }
 
     #[tokio::test]

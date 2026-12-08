@@ -224,7 +224,7 @@ reasoned rejection, policy-controlled rule overrides, background scheduling, rev
   run-log labels ship. No new inbound interpretation, missing-info tool or real-model run is included.
 
 ## Step 6.2: what shipped
-- `request_info {field,text}` asks the run's linked target for one missing, registered field that is not one of the three identity fields. Profile observations list requestable fields. Existing values, the three NEVER_SHARED fields and record fields cannot be requested.
+- `request_info {field,text}` asks the run's linked target for one missing, registered field that is not one of the four identity fields. Profile observations list requestable fields. Existing values, the four NEVER_SHARED fields and record fields cannot be requested.
 - Questions use the step-6.1 screen, escaped message renderer, shared daily budget and outbox. The existing policy, approvals, edited arguments, review windows, veto, pause and AI gate apply. English/Persian settings help and tool labels are included.
 - One question is reserved in the existing Telegram flow state atomically with delivery and budget reservation. Delivery rechecks the link, field and screen; cancellation or a stale request prevents delivery. Only a delivered question consumes an answer.
 - Answers use the existing typed bot parser and field validation, producing extraction suggestions transactionally with the incoming message and a text-free system audit. AcceptExtraction decides acceptance; accepted answers retain rank-zero provenance and existing undo. No model interprets replies and no Interest is set.

@@ -20,7 +20,7 @@ audited action. Everything is per entry and failure-isolated: one bad entry cann
 - **Service hooks.** `ai/service.rs` gains a private `profile_extra`: the caller's extra text if there is any,
   otherwise the stored note. `preview_extraction` and `extract_profile` use it, so the batch and the profile page's
   "Read profile" button share one path. The note reaches the model as `extra`, sent as written. The old
-  `include_sensitive` flag is deprecated and ignored: only the three never-shared identity fields are withheld.
+  `include_sensitive` flag is deprecated and ignored: only the four never-shared identity fields are withheld.
 - **Commands** (`ai/intake_commands.rs`, registered in `lib.rs`, reusing `prepare()` which became `pub(crate)`):
   - `ai_intake_batch(target, target_text, entries, batch_id)`: reads the gate once, creates a profile and note for
     every entry, then extracts per entry through `service::extract_profile`, one at a time.

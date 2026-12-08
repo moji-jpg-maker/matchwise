@@ -31,13 +31,20 @@ fn card_contains_only_listed_fields_and_an_anonymous_title() {
 }
 
 #[test]
-fn the_three_identity_fields_can_never_be_shared_but_date_of_birth_can() {
+fn the_four_identity_fields_can_never_be_shared_but_date_of_birth_can() {
     let reg = default_registry();
-    let prof = p(&[("full_name", Value::Text("Sara Karimi".into())), ("phone", Value::Text("+98 900".into())), ("telegram_username", Value::Text("sara".into())), ("date_of_birth", Value::Text("1995-01-01".into()))]);
-    // even if a matchmaker lists the three identity fields, they stay off the card
-    let card = build_introduction_card(&prof, &reg, &f(&["phone", "telegram_username", "full_name", "date_of_birth"]), true);
+    let prof = p(&[
+        ("full_name", Value::Text("Sara Karimi".into())),
+        ("phone", Value::Text("+98 900".into())),
+        ("telegram_phone", Value::Text("+98 901".into())),
+        ("telegram_username", Value::Text("sara".into())),
+        ("date_of_birth", Value::Text("1995-01-01".into())),
+    ]);
+    // even if a matchmaker lists the four identity fields, they stay off the card
+    let card = build_introduction_card(&prof, &reg, &f(&["phone", "telegram_phone", "telegram_username", "full_name", "date_of_birth"]), true);
     assert_eq!(card.lines.len(), 1, "date of birth is no longer hard-blocked: {:?}", card.lines);
     assert_eq!(card.lines[0].0, "Date of birth (YYYY-MM-DD)");
+    assert!(!card.lines.iter().any(|(_, v)| v.contains("+98")), "no contact detail leaks: {:?}", card.lines);
     assert_eq!(card.title, "Someone");
     // first names are never derived from the full name, whatever the setting says
     assert_eq!(build_introduction_card(&prof, &reg, &[], false).title, "Someone");

@@ -28,7 +28,7 @@ fn free_text_is_sent_verbatim() {
 }
 
 #[test]
-fn profile_text_keeps_identifiers_and_sends_every_field_except_the_three_identity_fields() {
+fn profile_text_keeps_identifiers_and_sends_every_field_except_the_four_identity_fields() {
     let reg = default_registry();
     let prof = p(&[
         ("full_name", txt("Sara Karimi")), ("about", txt("I am Sara. I love hiking, call me on 09123456789.")),
@@ -40,7 +40,7 @@ fn profile_text_keeps_identifiers_and_sends_every_field_except_the_three_identit
     assert!(local.contains("09123456789") && local.contains("sara@mail.com"), "free text is not scrubbed: {local}");
     assert!(!local.contains("Primary phone"), "the phone field itself is never sent: {local}");
     assert!(!local.contains("Sara Karimi"), "the full_name field itself is never sent: {local}");
-    // the cloud view now sends every stored field except the three identity fields; `include_sensitive` is ignored
+    // the cloud view now sends every stored field except the four identity fields; `include_sensitive` is ignored
     let cloud = profile_text_for_ai(&prof, &reg, None, false);
     assert!(cloud.contains("medication") && cloud.contains("debt") && cloud.contains("hiking"));
     assert!(cloud.contains("Age: 29"), "numbers are rendered now: {cloud}");
@@ -154,14 +154,14 @@ fn conflicts_with_human_entered_values_are_flagged_and_duplicates_collapse() {
 }
 
 #[test]
-fn only_the_three_identity_fields_are_blocked_from_extraction_and_garbage_is_an_error() {
+fn only_the_four_identity_fields_are_blocked_from_extraction_and_garbage_is_an_error() {
     let reg = default_registry();
     let text = "She follows her religion strictly.";
     let reply = r#"{"suggestions":[{"field":"religiosity","value":"high","evidence":"follows her religion strictly","confidence":0.7}]}"#;
     // religion/religiosity are no longer sensitive, so they are extractable regardless of include_sensitive
     assert_eq!(parse_extraction(reply, &reg, text, &p(&[]), false).unwrap().suggestions.len(), 1);
     assert_eq!(parse_extraction(reply, &reg, text, &p(&[]), true).unwrap().suggestions.len(), 1);
-    // the three identity fields are still blocked
+    // the four identity fields are still blocked
     let name = r#"{"suggestions":[{"field":"full_name","value":"Sara","evidence":"follows her religion strictly","confidence":0.7}]}"#;
     assert!(parse_extraction(name, &reg, text, &p(&[]), true).unwrap().suggestions.is_empty());
     assert!(parse_extraction("I cannot help with that.", &reg, text, &p(&[]), true).is_err());
@@ -278,7 +278,7 @@ fn facts_carry_free_text_as_written_and_leave_the_never_shared_fields_out() {
     let card = card_for(&a, &b);
     let facts = build_pair_facts(&a, &b, &[], &[], &card, &reg, false);
     let all = facts.iter().map(|f| f.text.clone()).collect::<Vec<_>>().join("\n");
-    // only the three never-shared fields stay out of the default view
+    // only the four never-shared fields stay out of the default view
     for gone in ["Karimi", "Ali Rezaei", "ali_r"] {
         assert!(!all.contains(gone), "{gone} leaked: {all}");
     }
@@ -290,14 +290,14 @@ fn facts_carry_free_text_as_written_and_leave_the_never_shared_fields_out() {
     let ids: std::collections::BTreeSet<_> = facts.iter().map(|f| f.id.clone()).collect();
     assert_eq!(ids.len(), facts.len());
     assert!(facts.iter().any(|f| f.id == "A1") && facts.iter().any(|f| f.id == "B1") && facts.iter().any(|f| f.source == "S"));
-    // `include_sensitive` is ignored; the three identity fields never appear
+    // `include_sensitive` is ignored; the four identity fields never appear
     let with = build_pair_facts(&a, &b, &[], &[], &card, &reg, true);
     assert!(with.iter().any(|f| f.text.contains("secret condition")));
     assert!(!with.iter().any(|f| f.text.contains("ali_r")), "the telegram username field is never sent");
 }
 
 #[test]
-fn preferences_become_citable_facts_except_the_three_identity_fields() {
+fn preferences_become_citable_facts_except_the_four_identity_fields() {
     let reg = default_registry();
     let (a, b) = pair();
     let card = card_for(&a, &b);
@@ -518,7 +518,7 @@ fn the_slim_prompt_names_persian_labels_and_asks_for_every_field() {
     let fields = vec!["education".to_string()];
     let (_, user) = slim_extraction_prompt_for(&reg, "مدرک کارشناسی ارشد", &fields, Locale::Fa, false);
     assert!(
-        user.contains("education (Education level / سطح تحصیلات)"),
+        user.contains("education (Education level / تحصیلات)"),
         "{user}"
     );
     assert!(user.contains("EVERY field"), "{user}");

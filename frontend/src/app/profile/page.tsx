@@ -252,6 +252,8 @@ function ProfileEditor() {
     return textInput;
   };
 
+  const residenceAnchorKey = fields.find((f) => f.key === 'city' || f.key === 'province')?.key;
+
   return (
     <div className="min-h-screen bg-gray-50">
       <div className="max-w-3xl mx-auto p-6 space-y-5">
@@ -314,26 +316,34 @@ function ProfileEditor() {
             const src = profile.fields[def.key]?.source;
             const agentAction = agentActions.find((action) => action.field === def.key);
             return (
-              <div key={def.key} className="p-4 grid grid-cols-3 gap-4 items-start">
-                <div>
-                  <div className="text-sm font-medium">
-                    {fieldLabel(def, locale)}
-                    {requiredHere(def) && <span className="text-red-500"> *</span>}
-                    {def.required && !requiredHere(def) && (def.key === 'children' || def.key.startsWith('big5_')) && (
-                      <span className="text-xs text-gray-400"> ({t('profile.conditionalRequired')})</span>
-                    )}
-                  </div>
-                  {def.sensitive && <div className="text-xs text-gray-500">{t('profile.sensitive')}</div>}
-                  {agentAction && !(def.key in draft) && (
-                    <div className="flex items-center gap-2 mt-1">
-                      <span title={t('autonomy.aiBadgeTitle')} className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-100 text-violet-700">{t('autonomy.aiBadge')}</span>
-                      <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => void undoAgent(agentAction.id)}>{t('autonomy.undo')}</button>
+              <React.Fragment key={def.key}>
+                {def.key === residenceAnchorKey && (
+                  <div className="px-4 py-2 bg-gray-50 text-xs font-medium text-gray-600">{t('profile.residenceHeading')}</div>
+                )}
+                <div className="p-4 grid grid-cols-3 gap-4 items-start">
+                  <div>
+                    <div className="text-sm font-medium">
+                      {fieldLabel(def, locale)}
+                      {requiredHere(def) && <span className="text-red-500"> *</span>}
+                      {def.required && !requiredHere(def) && (def.key === 'children' || def.key.startsWith('big5_')) && (
+                        <span className="text-xs text-gray-400"> ({t('profile.conditionalRequired')})</span>
+                      )}
                     </div>
-                  )}
-                  {src && !(def.key in draft) && <div className="text-xs text-gray-400">{SOURCE_KEY[src] ? t(SOURCE_KEY[src]) : src}</div>}
+                    {def.sensitive && <div className="text-xs text-gray-500">{t('profile.sensitive')}</div>}
+                    {agentAction && !(def.key in draft) && (
+                      <div className="flex items-center gap-2 mt-1">
+                        <span title={t('autonomy.aiBadgeTitle')} className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-100 text-violet-700">{t('autonomy.aiBadge')}</span>
+                        <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => void undoAgent(agentAction.id)}>{t('autonomy.undo')}</button>
+                      </div>
+                    )}
+                    {src && !(def.key in draft) && <div className="text-xs text-gray-400">{SOURCE_KEY[src] ? t(SOURCE_KEY[src]) : src}</div>}
+                  </div>
+                  <div className="col-span-2">
+                    {input(def)}
+                    {def.key === 'children_count' && <p className="text-xs text-gray-500 mt-1">{t('profile.childrenHint')}</p>}
+                  </div>
                 </div>
-                <div className="col-span-2">{input(def)}</div>
-              </div>
+              </React.Fragment>
             );
           })}
         </div>

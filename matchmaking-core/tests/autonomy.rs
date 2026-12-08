@@ -218,7 +218,7 @@ fn nothing_private_reaches_a_candidate() {
 
 #[test]
 fn the_never_shared_list_covers_the_private_fields() {
-    for key in ["phone", "telegram_username", "full_name"] {
+    for key in ["phone", "telegram_phone", "telegram_username", "full_name"] {
         assert!(NEVER_SHARED.contains(&key), "{key}");
     }
     assert!(!NEVER_SHARED.contains(&"date_of_birth"), "date of birth is no longer hard-blocked");

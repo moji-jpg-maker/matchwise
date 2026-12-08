@@ -198,7 +198,7 @@ async fn extraction_sends_the_text_as_written_and_only_creates_suggestions() {
 }
 
 #[tokio::test]
-async fn cloud_mode_sends_every_field_except_the_three_identity_fields_and_keeps_the_prompt() {
+async fn cloud_mode_sends_every_field_except_the_four_identity_fields_and_keeps_the_prompt() {
     let pool = test_pool().await;
     sara(&pool).await;
     let m = Mock::with(vec![SLIM]);
@@ -318,7 +318,7 @@ async fn the_preview_reports_when_nothing_would_be_sent() {
         .await
         .unwrap()
         .expect("the rules leave occupation open");
-    assert!(system.contains("untrusted") && user.contains("- occupation (Occupation / شغل)"));
+    assert!(system.contains("untrusted") && user.contains("- occupation (Occupation / وضعیت و نوع شغل)"));
     assert!(!user.contains("- smoking ("), "the preview is the slim prompt: {user}");
 
     // asking for a field the rules already fill leaves the model nothing to do
@@ -1561,7 +1561,7 @@ async fn rules_ai_asks_the_model_only_for_what_the_rules_left_open() {
     .unwrap();
 
     let sent = m.first_user();
-    assert!(sent.contains("- occupation (Occupation / شغل)"), "{sent}");
+    assert!(sent.contains("- occupation (Occupation / وضعیت و نوع شغل)"), "{sent}");
     assert!(!sent.contains("- smoking ("), "a rule-filled field is not asked again: {sent}");
     let sources: Vec<&str> = view.suggestions.iter().map(|s| s.source.as_str()).collect();
     assert!(sources.contains(&"rule") && sources.contains(&"ai"), "both tiers contributed: {sources:?}");
@@ -1669,8 +1669,8 @@ async fn ai_only_never_runs_the_rules_and_asks_rule_fillable_fields() {
     assert!(view.suggestions.iter().all(|s| s.source != "rule"), "no rule rows in AI only");
     assert_eq!(m.calls(), 2, "the full reply covered too few fields, so one follow-up was made");
     let sent = m.first_user();
-    assert!(sent.contains("- smoking (Smoking / مصرف دخانیات)"), "the rule-fillable field is still asked: {sent}");
-    assert!(sent.contains("- occupation (Occupation / شغل)"), "{sent}");
+    assert!(sent.contains("- smoking (Smoking / میزان استفاده از سیگار)"), "the rule-fillable field is still asked: {sent}");
+    assert!(sent.contains("- occupation (Occupation / وضعیت و نوع شغل)"), "{sent}");
     assert_eq!(view.llm_status, "ok");
 }
 
@@ -2285,7 +2285,7 @@ async fn the_persian_locale_puts_persian_labels_in_the_prompt() {
     .await;
     assert_eq!(report.entries[0].ai_count, 1);
     let sent = m.first_user();
-    assert!(sent.contains("- occupation (Occupation / شغل)"), "{sent}");
+    assert!(sent.contains("- occupation (Occupation / وضعیت و نوع شغل)"), "{sent}");
 }
 
 /// The built-in model gets chunks it can finish; the merged result has each field once.

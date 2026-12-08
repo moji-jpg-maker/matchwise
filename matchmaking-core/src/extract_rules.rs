@@ -28,7 +28,7 @@ pub struct RuleExtraction {
 
 /// Contact details the rule tier never fills, whatever the matchmaker asks for. Names are read: the rules run
 /// locally, and `full_name` stays out of introductions and model prompts through [`crate::sharing::NEVER_SHARED`].
-pub const RULES_SKIPPED: &[&str] = &["phone", "telegram_username"];
+pub const RULES_SKIPPED: &[&str] = &["phone", "telegram_phone", "telegram_username"];
 
 /// Whether the rule tier may read a field at all.
 pub fn rules_may_read(key: &str) -> bool {
@@ -261,6 +261,19 @@ impl Collector {
             return;
         }
         self.push(field, value, start, end, confidence);
+    }
+
+    /// Push the value of a partner block. The partner-clause guard is bypassed because the block itself is what
+    /// is being read; ignored spans other than the block's own range (removed by the caller) and other fields'
+    /// owned values still apply.
+    fn push_partner(&mut self, field: &str, value: Value, start: usize, end: usize, confidence: f64) {
+        if guarded(&self.ignored, start, end) || guarded(&self.labels, start, end) {
+            return;
+        }
+        if self.owned.iter().any(|(a, b, owner)| owner != field && start < *b && end > *a) {
+            return;
+        }
+        self.out.push(Candidate { field: field.to_string(), value, start, end, confidence });
     }
 
     /// `text` is `norm` joined once by the caller, so a run builds the searched string a single time.
@@ -496,6 +509,12 @@ const LABEL_ALIASES: &[(&str, &[&str])] = &[
     ("مشخصات روانشناختی", &["about"]),
     ("ویژگی های شخصیتی", &["about"]),
     ("خصوصیات اخلاقی", &["about"]),
+    // partner block, contact lines and completion date
+    ("مشخصاتی که تمایل دارم همسرم داشته باشد", &["partner_preferences"]),
+    ("شماره تلگرام من", &["telegram_phone"]),
+    ("شماره خط اصلی من", &["phone"]),
+    ("آی دی من در تلگرام", &["telegram_username"]),
+    ("تاریخ تکمیل این پروفایل", &["profile_completed_at"]),
 ];
 
 fn is_decoration(c: char) -> bool {
@@ -907,7 +926,8 @@ fn ignored_ranges(chars: &[char], headings: &[Heading]) -> Vec<(usize, usize)> {
         }
     }
     for (i, heading) in headings.iter().enumerate() {
-        if !partner_heading(&heading.label) {
+        let names_partner_block = heading.fields.iter().any(|field| field.as_str() == "partner_preferences");
+        if !partner_heading(&heading.label) && !names_partner_block {
             continue;
         }
         out.push((heading.start, next_heading_line(headings, i, chars.len())));
@@ -994,6 +1014,26 @@ fn labelled(registry: &FieldRegistry, index: &BTreeMap<String, Vec<String>>, fol
     c.ignored.extend(ignored_ranges(&chars, &headings));
     for (i, heading) in headings.iter().enumerate() {
         c.labels.push((heading.start, heading.value_start));
+        if heading.fields.iter().any(|field| field.as_str() == "partner_preferences") {
+            // The partner block is ignored for every other field, but its own heading reads it. Lift just this
+            // block's range so the value can be captured, then put it back before the next heading runs.
+            let range = (heading.start, next_heading_line(&headings, i, chars.len()));
+            let removed: Vec<(usize, usize)> = c.ignored.iter().copied().filter(|r| *r == range).collect();
+            c.ignored.retain(|r| *r != range);
+            if let Some(value) = heading_value(&chars, original, &headings, i, &c.ignored) {
+                if wanted(registry, targets, "partner_preferences") {
+                    if let Some(def) = registry.get("partner_preferences") {
+                        if let Some(v) = value_from_label(def, &value.text) {
+                            if registry.validate_value("partner_preferences", &v).is_ok() {
+                                c.push_partner("partner_preferences", v, value.start, value.end, CONFIDENCE_LABEL);
+                            }
+                        }
+                    }
+                }
+            }
+            c.ignored.extend(removed);
+            continue;
+        }
         let Some(value) = heading_value(&chars, original, &headings, i, &c.ignored) else { continue };
         // The heading owns its value even when no suggestion comes out of it: the text still describes that
         // field, so a keyword or pattern inside it must not be read as some other field.

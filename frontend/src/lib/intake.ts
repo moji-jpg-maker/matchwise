@@ -93,12 +93,12 @@ export const bulkFieldPlan = (
   };
 };
 
-/** The three identity fields are never shared or sent to a model. */
-export const NEVER_SHARED_KEYS = ['full_name', 'telegram_username', 'phone'];
+/** The four identity fields are never shared or sent to a model. */
+export const NEVER_SHARED_KEYS = ['full_name', 'telegram_username', 'phone', 'telegram_phone'];
 
 /**
  * Whether a field may be an extraction target. Records, Big Five scores and runtime questionnaire scores come from
- * structured instruments, never model inference; only the three identity fields are hard-blocked. `sensitive` no
+ * structured instruments, never model inference; only the four identity fields are hard-blocked. `sensitive` no
  * longer gates AI, so it is ignored here beyond the runtime score fields it still marks.
  */
 export const isExtractionField = (field: ExtractionPresetField): boolean =>

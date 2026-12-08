@@ -21,22 +21,22 @@ pub fn default_registry() -> FieldRegistry {
         f("full_name", "Full name", "نام و نام خانوادگی", Text, true, true),
         f("gender", "Gender", "جنسیت", choice(&["female", "male"]), false, true),
         f("age", "Age", "سن", Number, false, true),
-        f("date_of_birth", "Date of birth (YYYY-MM-DD)", "تاریخ تولد (سال-ماه-روز)", Text, false, true),
-        f("height_cm", "Height (cm)", "قد (سانتی‌متر)", Number, false, true),
-        f("weight_kg", "Weight (kg)", "وزن (کیلوگرم)", Number, false, true),
+        f("date_of_birth", "Date of birth (YYYY-MM-DD)", "تاریخ تولد", Text, false, true),
+        f("height_cm", "Height (cm)", "قد", Number, false, true),
+        f("weight_kg", "Weight (kg)", "وزن", Number, false, true),
         f("birthplace", "Birthplace", "محل تولد", Text, false, true),
         f("city", "Current city", "شهر محل سکونت", Text, false, true),
-        f("province", "Province / region", "استان / منطقه", Text, false, true),
-        f("family_origin", "Family origin", "اصالت خانوادگی", Text, false, true),
-        f("education", "Education level", "سطح تحصیلات", choice(&["secondary", "diploma", "bachelor", "master", "doctorate", "other"]), false, true),
-        f("occupation", "Occupation", "شغل", Text, false, true),
+        f("province", "Province / region", "استان محل سکونت", Text, false, true),
+        f("family_origin", "Family origin", "اصالت", Text, false, true),
+        f("education", "Education level", "تحصیلات", choice(&["secondary", "diploma", "bachelor", "master", "doctorate", "other"]), false, true),
+        f("occupation", "Occupation", "وضعیت و نوع شغل", Text, false, true),
         f("employment_status", "Employment status", "وضعیت اشتغال", choice(&["employed", "self_employed", "student", "unemployed", "retired", "not_applicable"]), false, true),
-        f("financial_situation", "Financial situation", "وضعیت مالی", Text, false, true),
+        f("financial_situation", "Financial situation", "توضیحاتی در مورد شرایط مالی خودم", Text, false, true),
         f("religion", "Religion", "دین", Text, false, true),
-        f("religiosity", "Religious observance", "میزان پایبندی دینی", choice(&["low", "moderate", "high", "not_applicable"]), false, true),
+        f("religiosity", "Religious observance", "اعتقادات مذهبی", choice(&["low", "moderate", "high", "not_applicable"]), false, true),
         f("marital_status", "Marriage history", "سابقه ازدواج", choice(&["never_married", "divorced", "widowed", "separated"]), false, true),
         f("has_children", "Has children", "فرزند دارد", Bool, false, true),
-        f("children_count", "Number of children", "تعداد فرزندان", Number, false, true),
+        f("children_count", "Number of children", "تعداد فرزند", Number, false, true),
         f("children", "Children (details)", "فرزندان (جزئیات)", Records(vec![
             f("gender", "Gender", "جنسیت", choice(&["female", "male"]), false, true),
             f("age", "Age", "سن", Number, false, true),
@@ -48,12 +48,15 @@ pub fn default_registry() -> FieldRegistry {
         f("siblings_count", "Number of siblings", "تعداد خواهر و برادر", Number, false, true),
         f("father_occupation", "Father's occupation", "شغل پدر", Text, false, true),
         f("mother_occupation", "Mother's occupation", "شغل مادر", Text, false, true),
-        f("smoking", "Smoking", "مصرف دخانیات", choice(&["never", "occasionally", "regularly"]), false, true),
-        f("health_notes", "Health information", "اطلاعات سلامت", Text, false, true),
+        f("smoking", "Smoking", "میزان استفاده از سیگار", choice(&["never", "occasionally", "regularly"]), false, true),
+        f("health_notes", "Health information", "وضعیت سلامتی شما", Text, false, true),
         f("lifestyle_notes", "Lifestyle", "سبک زندگی", Text, false, true),
-        f("about", "About / free-text profile", "درباره / توضیحات آزاد", Text, false, true),
-        f("telegram_username", "Telegram username", "نام کاربری تلگرام", Text, true, true),
-        f("phone", "Primary phone", "شماره تلفن اصلی", Text, true, true),
+        f("about", "About / free-text profile", "مشخصات روانشناختی خودم", Text, false, true),
+        f("partner_preferences", "Partner preferences", "مشخصاتی که تمایل دارم همسرم داشته باشد", Text, false, false),
+        f("telegram_username", "Telegram username", "آی دی من در تلگرام", Text, true, true),
+        f("profile_completed_at", "Profile completed at", "تاریخ تکمیل این پروفایل", Text, false, false),
+        f("phone", "Primary phone", "شماره خط اصلی من", Text, true, true),
+        f("telegram_phone", "Telegram phone", "شماره تلگرام من", Text, true, false),
         f("big5_extraversion", "Extraversion (Mini-IPIP, 4-20)", "برون‌گرایی (Mini-IPIP، ۴ تا ۲۰)", Number, false, true),
         f("big5_agreeableness", "Agreeableness (Mini-IPIP, 4-20)", "توافق‌پذیری (Mini-IPIP، ۴ تا ۲۰)", Number, false, true),
         f("big5_conscientiousness", "Conscientiousness (Mini-IPIP, 4-20)", "وظیفه‌شناسی (Mini-IPIP، ۴ تا ۲۰)", Number, false, true),
@@ -84,6 +87,44 @@ mod locale_tests {
                     assert_ne!(sub.label_for(Locale::Fa), sub.label, "{}.{} has no Persian label", def.key, sub.key);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn canonical_persian_labels_match_the_template() {
+        let reg = default_registry();
+        let expected = [
+            ("full_name", "نام و نام خانوادگی"),
+            ("age", "سن"),
+            ("date_of_birth", "تاریخ تولد"),
+            ("education", "تحصیلات"),
+            ("occupation", "وضعیت و نوع شغل"),
+            ("height_cm", "قد"),
+            ("weight_kg", "وزن"),
+            ("religiosity", "اعتقادات مذهبی"),
+            ("marital_status", "سابقه ازدواج"),
+            ("children_count", "تعداد فرزند"),
+            ("siblings_count", "تعداد خواهر و برادر"),
+            ("father_occupation", "شغل پدر"),
+            ("mother_occupation", "شغل مادر"),
+            ("birthplace", "محل تولد"),
+            ("family_origin", "اصالت"),
+            ("health_notes", "وضعیت سلامتی شما"),
+            ("smoking", "میزان استفاده از سیگار"),
+            ("financial_situation", "توضیحاتی در مورد شرایط مالی خودم"),
+            ("city", "شهر محل سکونت"),
+            ("province", "استان محل سکونت"),
+            ("about", "مشخصات روانشناختی خودم"),
+            ("partner_preferences", "مشخصاتی که تمایل دارم همسرم داشته باشد"),
+            ("telegram_phone", "شماره تلگرام من"),
+            ("phone", "شماره خط اصلی من"),
+            ("telegram_username", "آی دی من در تلگرام"),
+            ("profile_completed_at", "تاریخ تکمیل این پروفایل"),
+        ];
+        assert_eq!(expected.len(), 26);
+        for (key, label) in expected {
+            let def = reg.get(key).unwrap_or_else(|| panic!("{key} is not a default field"));
+            assert_eq!(def.label_fa.as_deref(), Some(label), "{key}");
         }
     }
 

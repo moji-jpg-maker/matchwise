@@ -9,8 +9,8 @@ Profiles, scores and rules stay in the local encrypted database. Everything sent
 passes through Telegram's servers. The bot therefore:
 - serves **private chats only**, and an unlinked chat can do nothing except redeem an invitation code;
 - needs an **explicit "I agree" to a versioned privacy notice** before anything else works (declining unlinks the chat);
-- never shows **contact details** or scores back to a person, never shows rules, holds or internal states, and never shares the three identity fields
-  (phone, Telegram username, full name cannot appear on an introduction card whatever the settings say; the matchmaker exchanges contacts);
+- never shows **contact details** or scores back to a person, never shows rules, holds or internal states, and never shares the four identity fields
+  (full name, Telegram username, phone and Telegram phone cannot appear on an introduction card whatever the settings say; the matchmaker exchanges contacts);
 - shows a person **only pairs the matchmaker has actually proposed to them**, and only the facts ticked in the Telegram settings, with an anonymous card title (no first name);
 - **re-checks every button press** against the database (forged or stale buttons, other people's matches, closed introductions);
 - tells the other side of a decline **neutrally**, never who said no.

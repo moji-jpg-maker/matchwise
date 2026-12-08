@@ -175,7 +175,42 @@ fn full_form_fills_every_labelled_field_and_nothing_from_the_partner_block() {
     assert!(!found.contains_key("employment_status"), "the form gives no employment status: {found:?}");
     assert!(found.values().all(|(_, evidence)| sample.text.contains(evidence.as_str())), "evidence is always an exact substring");
     let partner = "فردی مهربان، صادق، وفادار";
-    assert!(found.values().all(|(_, evidence)| !evidence.contains(partner)), "nothing comes from the partner block: {found:?}");
+    assert!(
+        found.iter().all(|(field, (_, evidence))| field == "partner_preferences" || !evidence.contains(partner)),
+        "partner wording only ever lands in partner_preferences: {found:?}"
+    );
+}
+
+#[test]
+fn a_partner_block_is_captured_only_into_partner_preferences() {
+    let text = "سن: ۳۸\nمشخصاتی که تمایل دارم همسرم داشته باشد:\nفردی مهربان و صادق باشد، ۳۰ ساله و مذهبی.\nشغل: مهندس";
+    assert_eq!(value(text, "age"), num(38.0));
+    assert_eq!(value(text, "occupation"), txt("مهندس"));
+    assert_eq!(
+        value(text, "partner_preferences"),
+        txt("فردی مهربان و صادق باشد، ۳۰ ساله و مذهبی.")
+    );
+    assert_eq!(value(text, "religiosity"), None, "partner wording does not leak");
+    assert_eq!(value(text, "marital_status"), None);
+}
+
+#[test]
+fn contact_lines_are_owned_but_never_extracted() {
+    let text = "شماره تلگرام من: 09123456789\nشماره خط اصلی من: 09120000000\nآی دی من در تلگرام: @sara\nسن: ۳۰";
+    assert_eq!(value(text, "age"), num(30.0));
+    for field in ["telegram_phone", "phone", "telegram_username"] {
+        assert_eq!(value(text, field), None, "{field} is never filled by the rules");
+    }
+    // The phone number is not misread as a date or an age.
+    assert_eq!(value(text, "date_of_birth"), None);
+}
+
+#[test]
+fn a_completion_date_is_not_read_as_a_date_of_birth() {
+    let text = "تاریخ تکمیل این پروفایل: ۱۴۰۳/۰۵/۱۲\nسن: ۳۰";
+    assert_eq!(value(text, "profile_completed_at"), txt("۱۴۰۳/۰۵/۱۲"));
+    assert_eq!(value(text, "date_of_birth"), None);
+    assert_eq!(value(text, "age"), num(30.0));
 }
 
 #[test]
