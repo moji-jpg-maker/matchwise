@@ -26,6 +26,8 @@ pub struct Trace {
     pub action: Action,
     pub status: String,
     pub observation: Value,
+    pub kind: String,
+    pub subject_key: Option<String>,
     pub actor: String,
     pub decided_by: Option<String>,
     pub created_at: String,
@@ -43,6 +45,8 @@ fn trace(row: sqlx::sqlite::SqliteRow) -> Result<Trace, String> {
         status: row.get("status"),
         observation: serde_json::from_str(&row.get::<String, _>("observation"))
             .map_err(|error| error.to_string())?,
+        kind: row.get("kind"),
+        subject_key: row.get("subject_key"),
         actor: row.get("actor"),
         decided_by: row.get("decided_by"),
         created_at: row.get("created_at"),
@@ -119,7 +123,7 @@ pub async fn traces(
     run_id: Option<i64>,
     proposals: bool,
 ) -> Result<Vec<Trace>, String> {
-    let rows = sqlx::query("SELECT s.* FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id = s.run_id WHERE r.org_id = ? AND (? IS NULL OR s.run_id = ?) AND (? = 0 OR s.status IN ('proposed', 'scheduled')) ORDER BY s.id")
+    let rows = sqlx::query("SELECT s.* FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id = s.run_id WHERE r.org_id = ? AND s.kind = 'review' AND (? IS NULL OR s.run_id = ?) AND (? = 0 OR s.status IN ('proposed', 'scheduled')) ORDER BY s.id")
         .bind(ORG).bind(run_id).bind(run_id).bind(proposals).fetch_all(pool).await.map_err(|error| error.to_string())?;
     rows.into_iter().map(trace).collect()
 }
@@ -180,4 +184,31 @@ pub async fn target(pool: &SqlitePool, run_id: i64) -> Result<String, String> {
         .fetch_one(pool)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// A checkpoint run is one-shot: once its run finishes, the receipt is no
+/// longer offered as due work. Claimed-but-interrupted work is not retried.
+pub async fn finish_checkpoints(pool: &SqlitePool, profile_id: &str) -> Result<(), String> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT s.id FROM mm_agent_steps s
+         WHERE s.kind='checkpoint' AND s.status='executing'
+           AND (s.subject_key LIKE 'intro_follow_up:%:' || ?
+                OR s.subject_key IN (SELECT 'intro_close:' || m.id FROM mm_matches m
+                                     WHERE m.org_id=? AND (m.profile_a=? OR m.profile_b=?)))",
+    )
+    .bind(profile_id)
+    .bind(ORG)
+    .bind(profile_id)
+    .bind(profile_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    for id in ids {
+        sqlx::query("UPDATE mm_agent_steps SET status='executed' WHERE id=? AND status='executing'")
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }

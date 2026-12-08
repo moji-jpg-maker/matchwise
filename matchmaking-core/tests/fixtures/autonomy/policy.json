@@ -3,6 +3,17 @@
   "level": "l3_delegated",
   "paused": false,
   "min_confidence": 0.85,
+  "budgets": {
+    "model_calls_per_hour": 120,
+    "model_calls_per_day": 1200,
+    "steps_per_run": 20,
+    "profile_cooldown_minutes": 15,
+    "profile_runs_per_day": 12,
+    "open_introductions_per_profile": 1,
+    "messages_per_candidate_per_day": 3,
+    "follow_up_after_days": 3,
+    "close_after_days": 21
+  },
   "steps": {
     "run_extraction": "auto",
     "accept_extraction": "auto",
@@ -38,11 +49,5 @@
         "minutes": 60
       }
     }
-  },
-  "budgets": {
-    "model_calls_per_hour": 120,
-    "steps_per_run": 20,
-    "open_introductions_per_profile": 1,
-    "messages_per_candidate_per_day": 3
   }
 }

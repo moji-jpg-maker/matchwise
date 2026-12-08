@@ -102,6 +102,146 @@ async fn was_introduced(pool: &SqlitePool, profile_id: &str, match_id: &str) -> 
     Ok(repo::count_kind(pool, profile_id, "introduction", Some(match_id)).await.map_err(err)? > 0)
 }
 
+fn checkpoint_subject(match_id: &str, checkpoint: &str, recipient: Option<&str>) -> String {
+    match checkpoint {
+        "follow_up" => format!("intro_follow_up:{match_id}:{}", recipient.unwrap_or_default()),
+        _ => format!("intro_close:{match_id}"),
+    }
+}
+
+async fn insert_checkpoint(
+    connection: &mut sqlx::SqliteConnection,
+    actor: matchmaking_core::autonomy::Actor,
+    match_id: &str,
+    checkpoint: &str,
+    recipient: Option<&str>,
+    due_at: i64,
+) -> Result<bool, String> {
+    let matchmaking_core::autonomy::Actor::Agent { run_id } = actor else {
+        return Err("Agent actor required".into());
+    };
+    let exists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_runs WHERE id=? AND org_id=?")
+            .bind(run_id)
+            .bind(crate::mm::repository::ORG)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(err)?;
+    if exists != 1 {
+        // Direct test helpers may use a synthetic actor without a run; there is
+        // no durable receipt to attach a checkpoint to in that case.
+        return Ok(false);
+    }
+    let subject_key = checkpoint_subject(match_id, checkpoint, recipient);
+    let turn: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MIN(turn),0)-1 FROM mm_agent_steps WHERE run_id=?")
+            .bind(run_id)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(err)?;
+    let now = chrono::Utc::now();
+    let action = serde_json::json!({
+        "tool":"schedule_checkpoint",
+        "args":{"match_id":match_id,"checkpoint":checkpoint}
+    })
+    .to_string();
+    let observation =
+        serde_json::json!({"match_id":match_id,"kind":checkpoint}).to_string();
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO mm_agent_steps
+         (run_id,turn,action,status,observation,actor,created_at,scheduled_at,due_at,kind,subject_key)
+         VALUES (?,?,?,'scheduled',?,?,?,?,?,'checkpoint',?)",
+    )
+    .bind(run_id)
+    .bind(turn)
+    .bind(&action)
+    .bind(&observation)
+    .bind(actor.as_text())
+    .bind(now.to_rfc3339())
+    .bind(now.timestamp())
+    .bind(due_at)
+    .bind(&subject_key)
+    .execute(&mut *connection)
+    .await
+    .map_err(err)?
+    .rows_affected();
+    if inserted == 1 {
+        sqlx::query(
+            "INSERT INTO mm_audit_log(org_id,actor,action,entity,entity_id,detail,at)
+             VALUES (?,?,'checkpoint_scheduled','match',?,?,?)",
+        )
+        .bind(crate::mm::repository::ORG)
+        .bind(actor.as_text())
+        .bind(match_id)
+        .bind(checkpoint)
+        .bind(now.to_rfc3339())
+        .execute(&mut *connection)
+        .await
+        .map_err(err)?;
+    }
+    Ok(inserted == 1)
+}
+
+/// Persist the follow-up checkpoints for each still-unanswered participant and
+/// the single close checkpoint. `subject_key` makes repeated introductions and
+/// resends idempotent. Steps whose mode is Off are not scheduled.
+pub(crate) async fn schedule_checkpoints_on(
+    connection: &mut sqlx::SqliteConnection,
+    actor: matchmaking_core::autonomy::Actor,
+    m: &MatchRow,
+    now: chrono::DateTime<chrono::Utc>,
+    policy: &matchmaking_core::autonomy::AutonomyPolicy,
+) -> Result<usize, String> {
+    use matchmaking_core::autonomy::{Step, StepMode};
+    let mut count = 0;
+    if policy.mode_of(Step::SendFollowUp) != StepMode::Off {
+        let due = now.timestamp() + i64::from(policy.budgets.follow_up_after_days) * 86_400;
+        for (me, response) in [(&m.profile_a, m.a_response), (&m.profile_b, m.b_response)] {
+            if response == matchmaking_core::Interest::Unknown
+                && insert_checkpoint(connection, actor, &m.id, "follow_up", Some(me), due).await?
+            {
+                count += 1;
+            }
+        }
+    }
+    if policy.mode_of(Step::Close) != StepMode::Off {
+        let due = now.timestamp() + i64::from(policy.budgets.close_after_days) * 86_400;
+        if insert_checkpoint(connection, actor, &m.id, "close", None, due).await? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Tool-facing wrapper: schedule one checkpoint kind for a match in its own
+/// transaction. The caller has already passed the autonomy policy check.
+pub(crate) async fn schedule_checkpoint(
+    pool: &SqlitePool,
+    actor: matchmaking_core::autonomy::Actor,
+    match_id: &str,
+    checkpoint: &str,
+    _locale: Locale,
+) -> Result<usize, String> {
+    if !matches!(checkpoint, "follow_up" | "close") {
+        return Err("Unknown checkpoint".into());
+    }
+    let m = MatchRepo::get(pool, match_id)
+        .await
+        .map_err(err)?
+        .ok_or("Match not found")?;
+    if m.hidden || m.hold_reason.is_some() {
+        return Err("Match is hidden or on hold".into());
+    }
+    let policy = crate::mm::autonomy_repo::AutonomyRepo::load_policy(pool)
+        .await
+        .map_err(err)?;
+    let now = chrono::Utc::now();
+    let mut tx = pool.begin().await.map_err(err)?;
+    let count = schedule_checkpoints_on(&mut tx, actor, &m, now, &policy).await?;
+    tx.commit().await.map_err(err)?;
+    Ok(count)
+}
+
 pub const REMIND_AFTER_DAYS: i64 = 3;
 pub const MAX_INTRO_REMINDERS: i64 = 2;
 pub const MAX_PROFILE_REMINDERS: i64 = 3;
@@ -318,13 +458,28 @@ pub(crate) async fn queue_agent_introduction(
         if !policy.budgets.message_allowed(used as u64) {
             return Err("message_limit".into());
         }
+        let day = now.date_naive().to_string();
+        let duplicate: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mm_agent_messages WHERE profile_id=? AND match_id=? AND kind='introduction' AND day=?",
+        )
+        .bind(me)
+        .bind(id)
+        .bind(&day)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(err)?;
+        if duplicate > 0 {
+            return Err("duplicate_message".into());
+        }
         sqlx::query(
-            "INSERT INTO mm_agent_messages(profile_id,match_id,actor,reserved_at) VALUES (?,?,?,?)",
+            "INSERT INTO mm_agent_messages(profile_id,match_id,actor,reserved_at,day,kind) VALUES (?,?,?,?,?,?)",
         )
         .bind(me)
         .bind(id)
         .bind(actor.as_text())
         .bind(now.timestamp())
+        .bind(&day)
+        .bind("introduction")
         .execute(&mut *tx)
         .await
         .map_err(err)?;
@@ -358,6 +513,7 @@ pub(crate) async fn queue_agent_introduction(
         .await
         .map_err(err)?;
     }
+    schedule_checkpoints_on(&mut tx, actor, &m, now, &policy).await?;
     let action = if recipient.is_some() {
         "resend_interest_buttons"
     } else {

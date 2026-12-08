@@ -231,6 +231,23 @@ async fn setup(level: Level) -> (SqlitePool, String) {
     (pool, rules)
 }
 
+async fn set_step(pool: &SqlitePool, step: Step, mode: StepMode) {
+    let mut policy = AutonomyRepo::load_policy(pool).await.unwrap();
+    policy.steps.insert(step, mode);
+    AutonomyRepo::save_policy(pool, &policy).await.unwrap();
+}
+
+async fn age_agent_messages(pool: &SqlitePool) {
+    sqlx::query("UPDATE mm_agent_messages SET reserved_at=reserved_at-86401")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mm_agent_messages SET day=date(reserved_at,'unixepoch')")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn suggestion(
     pool: &SqlitePool,
     target: &str,
@@ -286,6 +303,8 @@ fn registry_contract_rejects_unregistered_and_extra_arguments() {
                         json!(1)
                     } else if *kind == "review_status" {
                         json!("recommended")
+                    } else if *kind == "checkpoint" {
+                        json!("follow_up")
                     } else if *kind == "outcome" {
                         json!("first_meeting")
                     } else if *name == "override_reason" {
@@ -342,6 +361,7 @@ fn registry_contract_rejects_unregistered_and_extra_arguments() {
 async fn scripted_l2_stores_identified_matches_and_analysis_with_agent_actor() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::Recommend, StepMode::Off).await;
     let backend = ScriptedLlmBackend::new(vec![
         call("list_work", json!({})),
         call("get_profile_redacted", json!({"profile_id":"target"})),
@@ -1873,6 +1893,15 @@ async fn scheduler_unattended_runs_one_subject_at_a_time_and_respects_policy() {
     let _serial = serial().await;
     for level in [Level::L2Supervised, Level::L1Assisted] {
         let (pool, rules) = setup(level).await;
+        for step in [
+            Step::AnalysePair,
+            Step::Approve,
+            Step::SendIntroduction,
+            Step::RecordOutcome,
+            Step::Close,
+        ] {
+            set_step(&pool, step, StepMode::Off).await;
+        }
         let pair = tracked_pair(&pool, &rules, "candidate").await;
         let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
         policy.steps.insert(Step::FindMatches, StepMode::Suggest);
@@ -1890,6 +1919,10 @@ async fn scheduler_unattended_runs_one_subject_at_a_time_and_respects_policy() {
             call(
                 "transition_match",
                 json!({"match_id":pair,"to_status":"recommended"}),
+            ),
+            call(
+                "transition_match",
+                json!({"match_id":pair,"to_status":"reviewed"}),
             ),
             finish(),
             finish(),
@@ -1955,6 +1988,8 @@ async fn scheduler_unattended_runs_one_subject_at_a_time_and_respects_policy() {
             MatchRepo::get(&pool, &pair).await.unwrap().unwrap().status,
             if level == Level::L1Assisted {
                 MatchStatus::Identified
+            } else if level == Level::L2Supervised {
+                MatchStatus::Reviewed
             } else {
                 MatchStatus::Recommended
             }
@@ -2059,6 +2094,10 @@ async fn scheduler_events_during_a_run_survive_acknowledgement() {
         call(
             "transition_match",
             json!({"match_id":pair,"to_status":"recommended"}),
+        ),
+        call(
+            "transition_match",
+            json!({"match_id":pair,"to_status":"reviewed"}),
         ),
         finish(),
         finish(),
@@ -2261,6 +2300,7 @@ async fn clear_work(pool: &SqlitePool) {
 async fn scheduler_scan_queues_only_actionable_profiles() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::CreateMatch, StepMode::Off).await;
     let pair = tracked_pair(&pool, &rules, "candidate").await;
     // target and candidate already have a match; edited has neither a match nor a search.
     super::scheduler::scan(&pool).await.unwrap();
@@ -2309,6 +2349,8 @@ async fn scheduler_scan_queues_only_actionable_profiles() {
 async fn scheduler_enqueue_coalesces_reason_and_snapshots_trigger() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::AnalysePair, StepMode::Off).await;
+    set_step(&pool, Step::Recommend, StepMode::Off).await;
     tracked_pair(&pool, &rules, "candidate").await;
     super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Scan)
         .await
@@ -2380,6 +2422,8 @@ async fn scheduler_retains_work_as_retry_after_step_limit_and_failure() {
 async fn scheduler_cooldown_skips_scan_and_retry_but_not_events() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::AnalysePair, StepMode::Off).await;
+    set_step(&pool, Step::Recommend, StepMode::Off).await;
     tracked_pair(&pool, &rules, "candidate").await;
     let backend = ScriptedLlmBackend::new(vec![finish(), finish()]);
     let _guard = super::runtime_lock().lock().await;
@@ -2415,6 +2459,8 @@ async fn scheduler_cooldown_skips_scan_and_retry_but_not_events() {
 async fn scheduler_profile_run_cap_skips_even_events() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::AnalysePair, StepMode::Off).await;
+    set_step(&pool, Step::Recommend, StepMode::Off).await;
     tracked_pair(&pool, &rules, "candidate").await;
     let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
     policy.budgets.profile_runs_per_day = 1;
@@ -2479,6 +2525,8 @@ async fn scheduler_daily_model_cap_names_the_daily_budget() {
 async fn scheduler_records_stop_reasons_for_idle_limits_failures_and_recovery() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::AnalysePair, StepMode::Off).await;
+    set_step(&pool, Step::Recommend, StepMode::Off).await;
     tracked_pair(&pool, &rules, "candidate").await;
     let backend = ScriptedLlmBackend::new(vec![finish()]);
     super::run(&pool, &session(&backend), "target", None)
@@ -2531,6 +2579,7 @@ async fn scheduler_records_stop_reasons_for_idle_limits_failures_and_recovery() 
 async fn scheduler_finish_refuses_executable_next_and_allows_proposed() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::CreateMatch, StepMode::Off).await;
     let backend = ScriptedLlmBackend::new(vec![
         finish(),
         call("find_matches", json!({"rule_set_id":rules})),
@@ -2564,6 +2613,7 @@ async fn scheduler_finish_refuses_executable_next_and_allows_proposed() {
 async fn list_work_stops_offering_find_matches_after_an_executed_search() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::CreateMatch, StepMode::Off).await;
     let backend = ScriptedLlmBackend::new(vec![
         call("find_matches", json!({"rule_set_id":rules})),
         finish(),
@@ -2576,7 +2626,7 @@ async fn list_work_stops_offering_find_matches_after_an_executed_search() {
         .await
         .unwrap();
     let traces = repo::traces(&pool, Some(run), false).await.unwrap();
-    assert!(traces[0].observation["next"].is_null());
+    assert_eq!(traces[0].observation["next"]["tool"], "create_match");
 }
 
 // Move the persisted clock facts, without sleeps, to exercise worker expiry.
@@ -2608,6 +2658,7 @@ async fn scheduled_approval(pool: &SqlitePool, _rules: &str) -> (String, i64, i6
     policy
         .steps
         .insert(Step::Approve, StepMode::ReviewWindow { minutes: 60 });
+    policy.steps.insert(Step::Recommend, StepMode::Off);
     AutonomyRepo::save_policy(pool, &policy).await.unwrap();
     let backend = ScriptedLlmBackend::new(vec![
         call(
@@ -3365,7 +3416,7 @@ async fn template_introduction_suggest_requires_approval_and_rechecks_reachabili
 }
 
 #[tokio::test]
-async fn template_introduction_auto_attributes_templates_resends_and_budget_stop() {
+async fn template_introduction_auto_attributes_templates_and_dedupes_per_day() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
     let id = introduction_pair(&pool, &rules, "candidate").await;
@@ -3376,30 +3427,22 @@ async fn template_introduction_auto_attributes_templates_resends_and_budget_stop
             "resend_interest_buttons",
             json!({"match_id":id,"profile_id":"target"}),
         ),
-        call(
-            "resend_interest_buttons",
-            json!({"match_id":id,"profile_id":"target"}),
-        ),
-        call(
-            "resend_interest_buttons",
-            json!({"match_id":id,"profile_id":"target"}),
-        ),
+        finish(),
     ]);
     let run = super::run(&pool, &session(&backend), "target", None)
         .await
         .unwrap();
-    assert_eq!(repo::runs(&pool).await.unwrap()[0].status, "message_limit");
     let traces = repo::traces(&pool, Some(run), false).await.unwrap();
     assert_eq!(
         traces.iter().map(|t| t.status.as_str()).collect::<Vec<_>>(),
-        ["executed", "executed", "executed", "message_limit"]
+        ["executed", "failed", "executed"]
     );
     let messages: Vec<(String, String, String)> =
         sqlx::query_as("SELECT profile_id,kind,actor FROM mm_outbox ORDER BY rowid")
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(messages.len(), 4);
+    assert_eq!(messages.len(), 2);
     assert!(messages.iter().all(|m| m.2 == format!("agent:{run}")));
     let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
     assert_eq!(m.status, MatchStatus::IntroductionProposed);
@@ -3415,23 +3458,29 @@ async fn template_introduction_auto_attributes_templates_resends_and_budget_stop
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(receipts, 4);
+    assert_eq!(receipts, 2);
     let audit: Vec<(String, Option<String>)> = sqlx::query_as("SELECT action,detail FROM mm_audit_log WHERE action IN ('propose_introduction','resend_interest_buttons')").fetch_all(&pool).await.unwrap();
-    assert_eq!(audit.len(), 3);
+    assert_eq!(audit.len(), 1);
     assert!(audit.iter().all(|(_, detail)| detail.is_none()));
-    // Removing delivered rows cannot refund a candidate's reserved message slots.
-    sqlx::query("DELETE FROM mm_outbox WHERE profile_id='target'")
-        .execute(&pool)
-        .await
-        .unwrap();
+
+    age_agent_messages(&pool).await;
     let backend = ScriptedLlmBackend::new(vec![
         call(
             "resend_interest_buttons",
-            json!({"match_id":id,"profile_id":"candidate"}),
+            json!({"match_id":id,"profile_id":"target"}),
         ),
         finish(),
     ]);
-    super::run(&pool, &session(&backend), "target", None)
+    let run = super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo::traces(&pool, Some(run), false).await.unwrap()[0].status,
+        "executed"
+    );
+    // Removing delivered rows cannot refund a candidate's reserved message slots.
+    sqlx::query("DELETE FROM mm_outbox WHERE profile_id='target'")
+        .execute(&pool)
         .await
         .unwrap();
     assert_eq!(
@@ -3441,8 +3490,27 @@ async fn template_introduction_auto_attributes_templates_resends_and_budget_stop
         .fetch_one(&pool)
         .await
         .unwrap(),
-        3
+        2
     );
+}
+
+#[test]
+fn finish_means_no_further_work_not_waiting_for_approval() {
+    let finish = super::protocol::TOOLS
+        .iter()
+        .find(|tool| tool.name == "finish")
+        .expect("finish tool");
+    assert!(finish.description.contains("no further work"));
+    assert!(!finish.description.contains("human approval"));
+    let prompt = super::protocol::system_prompt();
+    assert!(prompt.contains("no further work on this subject now"));
+    assert!(!prompt.contains("human approval"));
+    // A checkpoint tool exists and resolves to the follow-up/close steps.
+    let checkpoint = super::protocol::TOOLS
+        .iter()
+        .find(|tool| tool.name == "schedule_checkpoint")
+        .expect("schedule_checkpoint tool");
+    assert!(checkpoint.fields.iter().any(|(name, _)| *name == "checkpoint"));
 }
 
 #[tokio::test]
@@ -3799,6 +3867,7 @@ async fn age_follow_ups(pool: &SqlitePool) {
         .execute(pool)
         .await
         .unwrap();
+    age_agent_messages(pool).await;
 }
 
 #[tokio::test]
@@ -4795,6 +4864,7 @@ async fn l1_full_flow_only_proposes_and_changes_nothing() {
 async fn l4_pause_after_approval_holds_the_flow_until_resume() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L4Autonomous).await;
+    set_step(&pool, Step::SendIntroduction, StepMode::Off).await;
     IntakeRepo::insert_profile_with_note(
         &pool,
         &profile("intake"),
@@ -4874,6 +4944,7 @@ async fn l4_pause_after_approval_holds_the_flow_until_resume() {
     // Resume: the next tick continues the same flow from the queued work.
     policy.paused = false;
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    set_step(&pool, Step::SendIntroduction, StepMode::Auto).await;
     let continuation = ScriptedLlmBackend::new(vec![
         call("propose_introduction", json!({"match_id":id})),
         finish(),
@@ -5056,6 +5127,8 @@ async fn l1_outcome_and_close_stay_proposals_until_approved() {
 async fn outcome_and_closing_deny_wrong_state_scope_and_missing_outcome() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::AnalysePair, StepMode::Off).await;
+    set_step(&pool, Step::Recommend, StepMode::Off).await;
     let id = tracked_pair(&pool, &rules, "candidate").await;
     let unrelated = MatchRepo::create(
         &pool,
@@ -5118,4 +5191,279 @@ async fn stop_transition_runs_after_contact_and_keeps_the_outcome_unset() {
     let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
     assert_eq!(m.status, MatchStatus::Stopped);
     assert!(m.outcome.is_none() && m.outcome_by.is_none());
+}
+
+// ------------------------------------------------------------------ phase 5: durable checkpoints
+
+async fn introduced_with_checkpoints(pool: &SqlitePool, rules: &str) -> (String, i64) {
+    let id = introduction_pair(pool, rules, "candidate").await;
+    introduction_auto(pool).await;
+    let backend = ScriptedLlmBackend::new(vec![
+        call("propose_introduction", json!({"match_id":id})),
+        finish(),
+    ]);
+    let run = super::run(pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    // The scheduler drains status-change work in production; a direct run
+    // leaves it queued, so clear it before driving a single tick.
+    sqlx::query("DELETE FROM mm_agent_work").execute(pool).await.unwrap();
+    (id, run)
+}
+
+async fn due_checkpoint(pool: &SqlitePool, subject_key: &str) -> i64 {
+    let id: i64 = sqlx::query_scalar(
+        "SELECT id FROM mm_agent_steps WHERE kind='checkpoint' AND subject_key=?",
+    )
+    .bind(subject_key)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE mm_agent_steps SET due_at=? WHERE id=?")
+        .bind(chrono::Utc::now().timestamp() - 1)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn introduction_schedules_checkpoints_once_and_records_only_kinds() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let (id, run) = introduced_with_checkpoints(&pool, &rules).await;
+
+    let subjects: Vec<String> = sqlx::query_scalar(
+        "SELECT subject_key FROM mm_agent_steps WHERE kind='checkpoint' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(subjects.len(), 3, "{subjects:?}");
+    assert!(subjects.contains(&format!("intro_close:{id}")));
+    assert!(subjects.contains(&format!("intro_follow_up:{id}:target")));
+    assert!(subjects.contains(&format!("intro_follow_up:{id}:candidate")));
+
+    // Re-scheduling is ignored by the unique subject key, even before the day
+    // dedupe or a resend is considered.
+    let actor = matchmaking_core::autonomy::Actor::Agent { run_id: run };
+    assert_eq!(
+        crate::telegram::notify::schedule_checkpoint(&pool, actor, &id, "follow_up", Locale::En)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        crate::telegram::notify::schedule_checkpoint(&pool, actor, &id, "close", Locale::En)
+            .await
+            .unwrap(),
+        0
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_agent_steps WHERE kind='checkpoint' AND status='scheduled'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 3);
+
+    let audits: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT action, detail FROM mm_audit_log WHERE action='checkpoint_scheduled'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits.len(), 3);
+    assert!(audits
+        .iter()
+        .all(|(action, detail)| action == "checkpoint_scheduled" && detail.as_deref().is_some()));
+    assert!(audits.iter().all(|(_, detail)| matches!(
+        detail.as_deref(),
+        Some("follow_up") | Some("close")
+    )));
+}
+
+#[tokio::test]
+async fn due_follow_up_checkpoint_runs_as_a_due_step_and_sends_one_template() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let (id, _) = introduced_with_checkpoints(&pool, &rules).await;
+    age_follow_ups(&pool).await;
+    due_checkpoint(&pool, &format!("intro_follow_up:{id}:target")).await;
+    set_step(&pool, Step::SendFollowUp, StepMode::Auto).await;
+
+    let backend = ScriptedLlmBackend::new(vec![
+        call(
+            "send_follow_up",
+            json!({"profile_id":"target","match_id":id}),
+        ),
+        finish(),
+    ]);
+    let _guard = super::runtime_lock().lock().await;
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+
+    let (trigger, stop): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT trigger, stop_reason FROM mm_agent_runs ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(trigger.as_deref(), Some("due_step"));
+    assert_eq!(stop.as_deref(), Some("idle"));
+    let reminders: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mm_outbox WHERE kind='intro_reminder'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reminders, 1);
+    let executed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_agent_steps WHERE kind='checkpoint' AND status='executed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(executed, 1);
+    let audits: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT action, detail FROM mm_audit_log WHERE action='checkpoint_run'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, vec![("checkpoint_run".into(), Some("follow_up".into()))]);
+}
+
+#[tokio::test]
+async fn due_close_checkpoint_records_unknown_and_closes() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    set_step(&pool, Step::AnalysePair, StepMode::Off).await;
+    let id = pair_at(&pool, &rules, MatchStatus::ContactExchanged).await;
+    let backend = ScriptedLlmBackend::new(vec![
+        call(
+            "schedule_checkpoint",
+            json!({"match_id":id,"checkpoint":"close"}),
+        ),
+        finish(),
+    ]);
+    super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    due_checkpoint(&pool, &format!("intro_close:{id}")).await;
+
+    let backend = ScriptedLlmBackend::new(vec![
+        call(
+            "record_outcome",
+            json!({"match_id":id,"outcome":"unknown"}),
+        ),
+        call(
+            "transition_match",
+            json!({"match_id":id,"to_status":"closed"}),
+        ),
+        finish(),
+    ]);
+    let _guard = super::runtime_lock().lock().await;
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+
+    let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
+    assert_eq!(m.status, MatchStatus::Closed);
+    assert_eq!(m.outcome, Some(Outcome::Unknown));
+    let run: i64 = sqlx::query_scalar("SELECT MAX(id) FROM mm_agent_runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(m.outcome_by, Some(format!("agent:{run}")));
+}
+
+#[tokio::test]
+async fn vetoed_and_gate_closed_checkpoints_do_not_run_until_ready() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let (id, _) = introduced_with_checkpoints(&pool, &rules).await;
+    age_follow_ups(&pool).await;
+    let checkpoint = due_checkpoint(&pool, &format!("intro_follow_up:{id}:candidate")).await;
+    super::veto(&pool, checkpoint).await.unwrap();
+    let backend = ScriptedLlmBackend::new(vec![]);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(!super::process_due(&pool, &session(&backend), &cancel)
+        .await
+        .unwrap());
+    assert_eq!(repo::runs(&pool).await.unwrap().len(), 1);
+
+    // A gate-closed checkpoint stays scheduled; it runs after the gate reopens.
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let (id, _) = introduced_with_checkpoints(&pool, &rules).await;
+    age_follow_ups(&pool).await;
+    due_checkpoint(&pool, &format!("intro_follow_up:{id}:candidate")).await;
+    let mut closed = config();
+    closed.provider = "none".into();
+    settings::save_config(&pool, &closed).await.unwrap();
+    super::process_due(&pool, &session(&backend), &cancel)
+        .await
+        .unwrap();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_agent_steps WHERE kind='checkpoint' AND status='scheduled'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 3);
+    settings::save_config(&pool, &config()).await.unwrap();
+    set_step(&pool, Step::SendFollowUp, StepMode::Auto).await;
+    let backend = ScriptedLlmBackend::new(vec![
+        call(
+            "send_follow_up",
+            json!({"profile_id":"candidate","match_id":id}),
+        ),
+        finish(),
+    ]);
+    let _guard = super::runtime_lock().lock().await;
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM mm_outbox WHERE kind='intro_reminder'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn follow_up_receipts_dedupe_per_day_and_allow_the_next() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let _ = due_follow_up_pair(&pool, &rules).await;
+    let actor = matchmaking_core::autonomy::Actor::Agent { run_id: 7 };
+    crate::telegram::follow_up::queue(&pool, actor, "target", "target", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::telegram::follow_up::queue(&pool, actor, "target", "target", None)
+            .await
+            .unwrap_err(),
+        "duplicate_message"
+    );
+    age_follow_ups(&pool).await;
+    crate::telegram::follow_up::queue(&pool, actor, "target", "target", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM mm_agent_messages WHERE profile_id='target' AND kind='profile_reminder'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        2
+    );
 }

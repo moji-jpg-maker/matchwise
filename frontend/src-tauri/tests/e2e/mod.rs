@@ -488,24 +488,8 @@ async fn flow(live: Option<(AiConfig, String)>, token: Option<String>) {
         .unwrap();
     assert_eq!(queued, 1);
 
-    for status in [
-        MatchStatus::Conversation,
-        MatchStatus::Meeting,
-        MatchStatus::Feedback,
-    ] {
-        crate::mm::match_commands::transition_match_as(
-            &pool,
-            matchmaking_core::autonomy::Actor::Matchmaker,
-            id,
-            status,
-            None,
-            None,
-            None,
-            Locale::En,
-        )
-        .await
-        .unwrap();
-    }
+    // The real close path: an outcome is recorded at contact_exchanged and the
+    // agent closes the match itself. No harness-driven stage transitions.
     let close = ScriptedLlmBackend::new(vec![
         call(
             "record_outcome",
@@ -997,20 +981,8 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_inbound").fetch_one(&pool).await.unwrap();
     assert_eq!(queued, 1);
 
-    for status in [MatchStatus::Conversation, MatchStatus::Meeting, MatchStatus::Feedback] {
-        crate::mm::match_commands::transition_match_as(
-            &pool,
-            matchmaking_core::autonomy::Actor::Matchmaker,
-            &id,
-            status,
-            None,
-            None,
-            None,
-            Locale::En,
-        )
-        .await
-        .unwrap();
-    }
+    // The real close path: an outcome is recorded at contact_exchanged and the
+    // agent closes the match itself. No harness-driven stage transitions.
     let close = ScriptedLlmBackend::new(vec![
         call("record_outcome", json!({"match_id":id,"outcome":"first_meeting"})),
         call("transition_match", json!({"match_id":id,"to_status":"closed"})),

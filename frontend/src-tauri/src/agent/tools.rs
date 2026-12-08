@@ -154,6 +154,15 @@ pub async fn check_match_action(
         crate::telegram::notify::check_agent_introduction(pool, id,
             (action.tool == "resend_interest_buttons").then(|| action.string("profile_id")), locale).await?;
     }
+    if action.tool == "schedule_checkpoint" {
+        let checkpoint = action.string("checkpoint");
+        if checkpoint == "follow_up" && pair.status != MatchStatus::IntroductionProposed {
+            return Err("A follow-up checkpoint needs an introduction in progress".into());
+        }
+        if checkpoint == "close" && pair.status.is_terminal() {
+            return Err("Match is already finished".into());
+        }
+    }
     if action.tool == "transition_match" {
         let to: MatchStatus = action.string("to_status").parse()?;
         check_transition_as(
@@ -404,6 +413,20 @@ pub async fn execute(
             crate::telegram::follow_up::queue(pool, actor, target, action.string("profile_id"),
                 action.args.get("match_id").and_then(Json::as_str)).await?;
             Ok(json!({"profile_id":action.string("profile_id"),"queued":1}))
+        }
+        "schedule_checkpoint" => {
+            action.validate()?;
+            check_match_action(pool, target, action, session.locale).await?;
+            let id = action.string("match_id");
+            let count = crate::telegram::notify::schedule_checkpoint(
+                pool,
+                actor,
+                id,
+                action.string("checkpoint"),
+                session.locale,
+            )
+            .await?;
+            Ok(json!({"match_id":id,"checkpoint":action.string("checkpoint"),"scheduled":count}))
         }
         "analyse_pair" => {
             let id = action.string("match_id");

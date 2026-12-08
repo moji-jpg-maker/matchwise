@@ -247,6 +247,22 @@ pub(crate) async fn queue(
     if reachable != 1 {
         return Err("Recipient unreachable".into());
     }
+    // The per-day receipt is the hard dedupe: refuse a second same-kind send
+    // before the cadence check so the caller sees the precise reason.
+    let day = now.date_naive().to_string();
+    let duplicate: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_agent_messages WHERE profile_id=? AND match_id IS ? AND kind=? AND day=?",
+    )
+    .bind(recipient)
+    .bind(match_id)
+    .bind(prepared.kind)
+    .bind(&day)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(err)?;
+    if duplicate > 0 {
+        return Err("duplicate_message".into());
+    }
     if !due(&mut tx, recipient, match_id, &prepared).await? {
         return Err("Follow-up is not due or its reminder cap was reached".into());
     }
@@ -262,12 +278,14 @@ pub(crate) async fn queue(
         return Err("message_limit".into());
     }
     sqlx::query(
-        "INSERT INTO mm_agent_messages(profile_id,match_id,actor,reserved_at) VALUES (?,?,?,?)",
+        "INSERT INTO mm_agent_messages(profile_id,match_id,actor,reserved_at,day,kind) VALUES (?,?,?,?,?,?)",
     )
     .bind(recipient)
     .bind(match_id)
     .bind(actor.as_text())
     .bind(now.timestamp())
+    .bind(&day)
+    .bind(prepared.kind)
     .execute(&mut *tx)
     .await
     .map_err(err)?;

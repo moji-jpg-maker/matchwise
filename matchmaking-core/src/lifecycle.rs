@@ -68,9 +68,9 @@ impl MatchStatus {
             Approved => vec![IntroductionProposed, Rejected],
             IntroductionProposed => vec![BothInterested, Declined, Rejected],
             BothInterested => vec![ContactExchanged, Declined],
-            ContactExchanged => vec![Conversation, Stopped],
-            Conversation => vec![Meeting, Stopped],
-            Meeting => vec![Feedback, Stopped],
+            ContactExchanged => vec![Conversation, Closed, Stopped],
+            Conversation => vec![Meeting, Closed, Stopped],
+            Meeting => vec![Feedback, Closed, Stopped],
             Feedback => vec![Meeting, Closed, Stopped],
             // A matchmaker may reconsider a rejection; other terminal states are final.
             Rejected => vec![Reviewed],

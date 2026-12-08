@@ -172,7 +172,7 @@ async fn policy_decision_review(
     if context.gate != AiGate::Open {
         return Err("AI gate is closed".into());
     }
-    if matches!(action.tool.as_str(), "transition_match" | "add_note" | "record_outcome" | "propose_introduction" | "resend_interest_buttons") {
+    if matches!(action.tool.as_str(), "transition_match" | "add_note" | "record_outcome" | "propose_introduction" | "resend_interest_buttons" | "schedule_checkpoint") {
         tools::check_match_action(pool, target, action, session.locale).await?;
     }
     if action.tool == "send_follow_up" {
@@ -253,6 +253,7 @@ pub(crate) async fn next_action(
     pool: &SqlitePool,
     target: &str,
 ) -> Result<Option<Value>, String> {
+    use matchmaking_core::MatchStatus;
     let suggestions = crate::ai::repo::pending_suggestions(pool, target)
         .await
         .map_err(|error| error.to_string())?;
@@ -269,13 +270,13 @@ pub(crate) async fn next_action(
     let rules = MmRepository::list_rule_sets(pool, false)
         .await
         .map_err(|error| error.to_string())?;
-    let target_matches = matches
+    let target_matches: Vec<_> = matches
         .iter()
         .filter(|(pair, _)| pair.profile_a == target || pair.profile_b == target)
-        .count();
+        .collect();
     let searched: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id=s.run_id
-         WHERE r.org_id=? AND r.profile_id=? AND s.status='executed'
+         WHERE r.org_id=? AND r.profile_id=? AND s.kind='review' AND s.status='executed'
            AND s.action LIKE '%\"tool\":\"find_matches\"%')",
     )
     .bind(crate::mm::repository::ORG)
@@ -283,16 +284,224 @@ pub(crate) async fn next_action(
     .fetch_one(pool)
     .await
     .map_err(|error| error.to_string())?;
-    let next = if intake_note.is_some() && !extraction_attempted {
-        json!({"tool":"run_extraction","args":{}})
-    } else if let Some(suggestion) = suggestions.first() {
-        json!({"tool":"accept_suggestion","args":{"suggestion_id":suggestion.id}})
-    } else if target_matches == 0 && !rules.is_empty() && !searched {
-        json!({"tool":"find_matches","args":{"rule_set_id":rules[0].0.id}})
-    } else {
-        Value::Null
+    if intake_note.is_some() && !extraction_attempted {
+        return Ok(Some(json!({"tool":"run_extraction","args":{}})));
+    }
+    if let Some(suggestion) = suggestions.first() {
+        return Ok(Some(
+            json!({"tool":"accept_suggestion","args":{"suggestion_id":suggestion.id}}),
+        ));
+    }
+    if target_matches.is_empty() && !rules.is_empty() && !searched {
+        return Ok(Some(
+            json!({"tool":"find_matches","args":{"rule_set_id":rules[0].0.id}}),
+        ));
+    }
+    if target_matches.is_empty() && searched {
+        if let Some((candidate, rule_set_id)) = last_find_candidate(pool, target).await? {
+            return Ok(Some(json!({"tool":"create_match","args":{
+                "profile_id":candidate,"rule_set_id":rule_set_id
+            }})));
+        }
+    }
+    for (pair, card) in &target_matches {
+        let eligible = card
+            .as_ref()
+            .and_then(|card| card["eligible"].as_bool())
+            .unwrap_or(false);
+        if pair.status == MatchStatus::Identified
+            && eligible
+            && crate::ai::repo::latest_match_run(pool, &pair.id)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Ok(Some(
+                json!({"tool":"analyse_pair","args":{"match_id":pair.id}}),
+            ));
+        }
+    }
+    for (pair, card) in &target_matches {
+        let eligible = card
+            .as_ref()
+            .and_then(|card| card["eligible"].as_bool())
+            .unwrap_or(false);
+        if pair.status == MatchStatus::Identified && eligible {
+            return Ok(Some(json!({"tool":"transition_match","args":{
+                "match_id":pair.id,"to_status":"recommended"
+            }})));
+        }
+    }
+    for (pair, card) in &target_matches {
+        let eligible = card
+            .as_ref()
+            .and_then(|card| card["eligible"].as_bool())
+            .unwrap_or(false);
+        if pair.status == MatchStatus::Recommended && eligible {
+            return Ok(Some(json!({"tool":"transition_match","args":{
+                "match_id":pair.id,"to_status":"reviewed"
+            }})));
+        }
+    }
+    for (pair, card) in &target_matches {
+        let eligible = card
+            .as_ref()
+            .and_then(|card| card["eligible"].as_bool())
+            .unwrap_or(false);
+        if pair.status == MatchStatus::Reviewed && eligible {
+            return Ok(Some(json!({"tool":"transition_match","args":{
+                "match_id":pair.id,"to_status":"approved"
+            }})));
+        }
+    }
+    for (pair, _) in &target_matches {
+        if pair.status == MatchStatus::Approved
+            && crate::telegram::notify::check_agent_introduction(
+                pool,
+                &pair.id,
+                None,
+                matchmaking_core::Locale::En,
+            )
+            .await
+            .is_ok()
+        {
+            return Ok(Some(
+                json!({"tool":"propose_introduction","args":{"match_id":pair.id}}),
+            ));
+        }
+    }
+    for (pair, _) in &target_matches {
+        if pair.status == MatchStatus::Feedback && pair.outcome.is_none() {
+            return Ok(Some(json!({"tool":"record_outcome","args":{
+                "match_id":pair.id,"outcome":"unknown"
+            }})));
+        }
+    }
+    for (pair, _) in &target_matches {
+        if pair.outcome.is_some()
+            && matches!(
+                pair.status,
+                MatchStatus::ContactExchanged
+                    | MatchStatus::Conversation
+                    | MatchStatus::Meeting
+                    | MatchStatus::Feedback
+            )
+        {
+            return Ok(Some(json!({"tool":"transition_match","args":{
+                "match_id":pair.id,"to_status":"closed"
+            }})));
+        }
+    }
+    Ok(checkpoint_action(pool, target).await?)
+}
+
+async fn last_find_candidate(
+    pool: &SqlitePool,
+    target: &str,
+) -> Result<Option<(String, String)>, String> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT s.action, s.observation FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id=s.run_id
+         WHERE r.org_id=? AND r.profile_id=? AND s.kind='review' AND s.status='executed'
+           AND s.action LIKE '%\"tool\":\"find_matches\"%'
+         ORDER BY s.id DESC LIMIT 1",
+    )
+    .bind(crate::mm::repository::ORG)
+    .bind(target)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let Some((action, observation)) = row else {
+        return Ok(None);
     };
-    Ok(if next.is_null() { None } else { Some(next) })
+    let action: Value = serde_json::from_str(&action).map_err(|error| error.to_string())?;
+    let observation: Value =
+        serde_json::from_str(&observation).map_err(|error| error.to_string())?;
+    let Some(candidate) = observation["candidates"][0]["profile_id"].as_str() else {
+        return Ok(None);
+    };
+    let rule_set_id = action["args"]["rule_set_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let active: bool = sqlx::query_scalar(
+        "SELECT status='active' FROM mm_profiles WHERE id=? AND org_id=?",
+    )
+    .bind(candidate)
+    .bind(crate::mm::repository::ORG)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| error.to_string())?
+    .unwrap_or(false);
+    if !active || candidate == target || rule_set_id.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((candidate.to_string(), rule_set_id)))
+}
+
+async fn checkpoint_action(pool: &SqlitePool, target: &str) -> Result<Option<Value>, String> {
+    use matchmaking_core::{can_record_outcome, MatchStatus};
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT s.observation, s.subject_key FROM mm_agent_steps s
+         JOIN mm_agent_runs r ON r.id=s.run_id
+         WHERE r.org_id=? AND s.kind='checkpoint' AND s.status='executing'
+         ORDER BY s.due_at, s.id",
+    )
+    .bind(crate::mm::repository::ORG)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    for (observation, subject_key) in rows {
+        let observation: Value =
+            serde_json::from_str(&observation).map_err(|error| error.to_string())?;
+        let checkpoint = observation["kind"].as_str().unwrap_or_default();
+        let match_id = observation["match_id"].as_str().unwrap_or_default();
+        if match_id.is_empty() {
+            continue;
+        }
+        if checkpoint == "follow_up" {
+            let recipient = subject_key
+                .as_deref()
+                .and_then(|key| key.rsplit(':').next())
+                .unwrap_or_default();
+            if recipient != target {
+                continue;
+            }
+            return Ok(Some(json!({"tool":"send_follow_up","args":{
+                "profile_id":recipient,"match_id":match_id
+            }})));
+        }
+        let Some(pair) = crate::mm::match_repo::MatchRepo::get(pool, match_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        if pair.profile_a != target && pair.profile_b != target {
+            continue;
+        }
+        if pair.status.is_terminal() {
+            continue;
+        }
+        if pair.outcome.is_some()
+            && matches!(
+                pair.status,
+                MatchStatus::ContactExchanged
+                    | MatchStatus::Conversation
+                    | MatchStatus::Meeting
+                    | MatchStatus::Feedback
+            )
+        {
+            return Ok(Some(json!({"tool":"transition_match","args":{
+                "match_id":match_id,"to_status":"closed"
+            }})));
+        }
+        if can_record_outcome(pair.status) {
+            return Ok(Some(json!({"tool":"record_outcome","args":{
+                "match_id":match_id,"outcome":"unknown"
+            }})));
+        }
+    }
+    Ok(None)
 }
 
 /// Would the current policy execute the next action right now? A proposed
@@ -395,6 +604,7 @@ async fn run_subject_cancellable(
     let status = outcome.unwrap_or("failed");
     let stop_reason = classify_stop(pool, session, target, status).await;
     repo::finish(pool, run_id, status, Some(stop_reason)).await?;
+    repo::finish_checkpoints(pool, target).await?;
     MmRepository::audit_as(
         pool,
         Actor::Agent { run_id },
@@ -682,6 +892,47 @@ async fn process_due(
     let Some(trace) = pending else {
         return Ok(false);
     };
+    if trace.kind == "checkpoint" {
+        let changed = sqlx::query(
+            "UPDATE mm_agent_steps SET status='executing' WHERE id=? AND status='scheduled'",
+        )
+        .bind(trace.id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected();
+        if changed != 1 {
+            return Ok(true);
+        }
+        let checkpoint = trace.observation["kind"].as_str().unwrap_or_default();
+        let match_id = trace.observation["match_id"].as_str().unwrap_or_default();
+        let target = if checkpoint == "follow_up" {
+            trace
+                .subject_key
+                .as_deref()
+                .and_then(|key| key.rsplit(':').next())
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            repo::target(pool, trace.run_id).await.unwrap_or_default()
+        };
+        if target.is_empty() {
+            return Ok(true);
+        }
+        scheduler::enqueue(pool, &target, scheduler::Trigger::DueStep).await?;
+        MmRepository::audit_as(
+            pool,
+            Actor::Agent {
+                run_id: trace.run_id,
+            },
+            "checkpoint_run",
+            "match",
+            match_id,
+            Some(checkpoint),
+        )
+        .await;
+        return Ok(false);
+    }
     let anchor = trace.scheduled_at.ok_or("Missing review anchor")?;
     let due = trace.due_at.ok_or("Missing review deadline")?;
     let target = repo::target(pool, trace.run_id).await?;

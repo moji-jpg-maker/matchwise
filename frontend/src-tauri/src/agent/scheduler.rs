@@ -130,6 +130,7 @@ pub enum Trigger {
     Registration,
     Inbound,
     MatchStatus,
+    DueStep,
     Scan,
     Retry,
 }
@@ -141,6 +142,7 @@ impl Trigger {
             Trigger::Registration => "registration",
             Trigger::Inbound => "inbound",
             Trigger::MatchStatus => "match_status",
+            Trigger::DueStep => "due_step",
             Trigger::Scan => "scan",
             Trigger::Retry => "retry",
         }
@@ -230,6 +232,10 @@ async fn actionable_profiles(pool: &SqlitePool) -> Result<Vec<String>, String> {
            OR EXISTS (SELECT 1 FROM mm_matches m
                       WHERE m.org_id=p.org_id AND (m.profile_a=p.id OR m.profile_b=p.id)
                         AND m.outcome IS NULL AND m.status='feedback')
+           OR EXISTS (SELECT 1 FROM mm_matches m
+                      WHERE m.org_id=p.org_id AND (m.profile_a=p.id OR m.profile_b=p.id)
+                        AND m.outcome IS NOT NULL
+                        AND m.status IN ('contact_exchanged','conversation','meeting','feedback'))
          )
          ORDER BY p.id",
     )
@@ -303,7 +309,8 @@ async fn selectable_work(
          JOIN mm_profiles p ON p.id=w.profile_id AND p.org_id=w.org_id
          WHERE w.org_id='default' AND p.status='active' AND NOT EXISTS (
            SELECT 1 FROM mm_agent_runs r JOIN mm_agent_steps s ON s.run_id=r.id
-           WHERE r.org_id=w.org_id AND r.profile_id=w.profile_id AND s.status IN ('proposed', 'scheduled'))
+           WHERE r.org_id=w.org_id AND r.profile_id=w.profile_id
+             AND s.kind='review' AND s.status IN ('proposed', 'scheduled'))
          ORDER BY w.id",
     )
     .fetch_all(pool)

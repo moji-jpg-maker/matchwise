@@ -1620,6 +1620,12 @@ async fn agent_outbox_waits_for_open_gate_and_unpause_and_cancels_stale_buttons(
     policy.paused = false;
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 2);
+    // A same-day resend is refused by the per-day receipt dedupe; age the
+    // introduction receipts so this test still exercises outbox cancellation.
+    sqlx::query("UPDATE mm_agent_messages SET day=date(reserved_at-86401,'unixepoch')")
+        .execute(&pool)
+        .await
+        .unwrap();
     notify::queue_agent_introduction(
         &pool,
         Actor::Agent { run_id: 51 },
@@ -1864,6 +1870,12 @@ async fn screened_messages_deliver_escaped_and_block_private_or_stale_content() 
         AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
         assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 1);
         assert_eq!(api.sent.lock().unwrap()[0].1, message.text);
+        // One screened message per (profile, match, kind, day): age the receipt
+        // so this test can still verify stale-button cancellation.
+        sqlx::query("UPDATE mm_agent_messages SET day=date(reserved_at-86401,'unixepoch')")
+            .execute(&pool)
+            .await
+            .unwrap();
         super::agent_message::queue(&pool, actor, "pa", "pb", &id, "How did your conversation go?").await.unwrap();
         make_profile(&pool, "unrelated", &[("full_name", txt("conversation"))]).await;
         assert_eq!(flush_outbox(&pool, &api).await.unwrap().cancelled, 1);

@@ -199,3 +199,30 @@ fn agent_override_reasons_count_trimmed_unicode_characters() {
         assert!(validate_transition_by(Actor::agent_deterministic(), &ctx(from, false), to, &req).is_err());
     }
 }
+
+#[test]
+fn closed_is_reachable_from_every_post_contact_stage_once_an_outcome_exists() {
+    use matchmaking_core::autonomy::Actor;
+    let agent = Actor::Agent { run_id: 9 };
+    for from in [ContactExchanged, Conversation, Meeting, Feedback] {
+        assert!(from.allowed_next().contains(&Closed), "{from:?} cannot close");
+        // No outcome yet: refused, even though the stage allows the move.
+        let mut c = ctx(from, true);
+        assert!(
+            validate_transition_by(agent, &c, Closed, &TransitionRequest::default()).is_err(),
+            "{from:?} closed without an outcome"
+        );
+        // The fallback outcome is recorded honestly, then the match closes.
+        c.outcome = Some(Outcome::Unknown);
+        assert!(
+            validate_transition_by(agent, &c, Closed, &TransitionRequest::default()).is_ok(),
+            "{from:?} could not close with an outcome"
+        );
+    }
+    // Closed stays terminal for everyone.
+    assert!(Closed.is_terminal() && Closed.allowed_next().is_empty());
+    let mut closed = ctx(Feedback, true);
+    closed.outcome = Some(Outcome::Unknown);
+    assert!(validate_transition_by(agent, &closed, Closed, &TransitionRequest::default()).is_ok());
+    assert!(validate_transition_by(agent, &ctx(Closed, true), Closed, &TransitionRequest::default()).is_err());
+}

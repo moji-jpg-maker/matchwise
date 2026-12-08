@@ -307,13 +307,32 @@ async fn queue_message(
     if !policy.budgets.message_allowed(used as u64) {
         return Err("message_limit".into());
     }
+    let day = now.date_naive().to_string();
+    let kind = if field.is_some() { "request_info" } else { "agent_message" };
+    if match_id.is_some() {
+        let duplicate: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mm_agent_messages WHERE profile_id=? AND match_id=? AND kind=? AND day=?",
+        )
+        .bind(recipient)
+        .bind(match_id)
+        .bind(kind)
+        .bind(&day)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(err)?;
+        if duplicate > 0 {
+            return Err("duplicate_message".into());
+        }
+    }
     sqlx::query(
-        "INSERT INTO mm_agent_messages(profile_id,match_id,actor,reserved_at) VALUES (?,?,?,?)",
+        "INSERT INTO mm_agent_messages(profile_id,match_id,actor,reserved_at,day,kind) VALUES (?,?,?,?,?,?)",
     )
     .bind(recipient)
     .bind(match_id)
     .bind(actor.as_text())
     .bind(now.timestamp())
+    .bind(&day)
+    .bind(kind)
     .execute(&mut *transaction)
     .await
     .map_err(err)?;
@@ -321,7 +340,7 @@ async fn queue_message(
         &mut transaction,
         actor,
         recipient,
-        if field.is_some() { "request_info" } else { "agent_message" },
+        kind,
         &render::agent_message_text(link.locale, text),
         None,
         match_id,

@@ -266,3 +266,68 @@ Follow-up and close day values are stored in policy but consumed only in Phase 5
 still bypass cooldown and the per-profile run cap, as intended, but not model-call budgets. A binary rollback
 after this policy shape requires restoring the pre-deploy data backup
 (`/var/backups/matchwise/data-20261207T172145Z.tar`).
+
+## Phase 5 — complete the autonomous matchmaking loop (built, tested)
+
+**Built:** `Closed` is now reachable from `contact_exchanged`, `conversation`, `meeting` and `feedback`
+whenever an outcome exists (`outcome.is_some()` is still required by `validate_transition_by_for`); `Closed`
+stays terminal. One additive migration `20261208000000_add_agent_checkpoints.sql` adds
+`mm_agent_steps.kind` (`review` default, `checkpoint` for new rows) and `subject_key` (unique where
+non-null, e.g. `intro_follow_up:<match_id>:<recipient>` / `intro_close:<match_id>`), a due index
+`(kind,status,due_at,id)`, and `mm_agent_messages.day`/`kind` with a partial unique index
+`(profile_id,match_id,kind,day)` for `match_id`/`kind` non-null. `queue_agent_introduction` schedules the
+follow-up checkpoints (per still-`Unknown` participant, `follow_up_after_days`) and the single close
+checkpoint (`close_after_days`) inside its transaction; `subject_key` makes restart/resend idempotent. A new
+`schedule_checkpoint {match_id,checkpoint}` tool resolves the same due times and respects
+`Step::SendFollowUp`/`Step::Close`. `process_due` claims a due checkpoint (`scheduled → executing`) in the
+same conditional update that guards vetoes, enqueues the target with `Trigger::DueStep`, and starts a normal
+model run; the model then uses `send_follow_up`/`resend_interest_buttons`, or `record_outcome` (honest
+`unknown` when there is no signal) then `transition_match → closed`. Checkpoints are persisted business
+state: a closed gate leaves them `scheduled`, and they run after it reopens. `agent::next_action` now
+advances pending intake → acceptance → `find_matches` → `create_match` → `analyse_pair` → recommend →
+review → approve → `propose_introduction` → `record_outcome` → close → due checkpoint work, all through
+`policy_decision`/`decide`; `finish` refuses while executable work remains and its text/prompt now mean "no
+further work on this subject now" (no "human approval"). Outbound admission is deduped per UTC day: one
+`introduction` per recipient per match, one `agent_message`/`request_info` per `(profile,match,kind,day)`,
+one `intro_reminder` per recipient/match/day (2-lifetime cap kept), and same-day resends are refused while a
+later-day resend remains allowed within caps and only while the answer is `Unknown`. Audit rows record only
+status/enums (`checkpoint_scheduled`, `checkpoint_run`, `match_outcome`, `match_transition`) with
+`match_id`/`kind` only for checkpoints; no free text, scores or identifiers.
+
+**Verified:**
+- `cargo test --offline -p matchmaking-core` → all suites green (incl. `closed_is_reachable_from_every_post_contact_stage_once_an_outcome_exists`).
+- `cargo test --offline -p matchwise --lib agent::` → 88 passed, 0 failed, 4 ignored.
+- `cargo test --offline -p matchwise --lib` → 609 passed, 0 failed, 13 ignored (loopback e2e run outside the sandbox).
+- Scripted `phase_zero_scripted` and `phase_three_registration_scripted` drive the real close path (outcome at
+  `contact_exchanged`, agent `transition_match → closed`) with no harness-driven stage transitions.
+- New Phase 5 tests: checkpoints scheduled exactly once (3 rows) and re-scheduling ignored; due follow-up runs
+  with `trigger=due_step`, sends one template and marks the checkpoint `executed`; due close records `unknown`
+  then closes with `outcome_by=agent:<run>`; vetoed/gate-closed checkpoints never run until ready; per-day
+  message dedupe blocks a second same-kind send and allows the next day; `finish` wording.
+
+**Verified (release deploy, 2026-12-08):** release binary
+`target/release/matchwise` (SHA-256 `d44d413d962d8a631612b2c71de5a5cdee9cba92a5a53bd7b4a35ebc1230d0c7`)
+built and shipped with `packaging/deploy.sh`: unit stopped, data backed up to
+`/var/backups/matchwise/data-20261208T141719Z.tar`, previous binary kept at
+`/var/backups/matchwise/matchwise-20261208T141719Z.bin`, new binary installed, unit started,
+`/healthz` returned `ok`. The Telegram token in `/etc/matchwise/matchwise.env` was replaced (env backed up
+first). Candidate/business tables and `mm_photos` were then cleared for a fresh release run while keeping
+`mm_meta` (AI config + cloud consent), `mm_agent_policy`, the registry, rule sets and scoring configs; the
+DB now has 0 profiles and 0 matches. `matchwise doctor --deep` after the reset: 7 ok, 0 warnings, 0 failed
+(config l4; database 39 migrations, policy v3 L4Autonomous; disk; model HTTP 200
+`gapgpt-deepseek-v4.1-flash`; telegram `getMe` as the new bot; admin chat delivery; clock 0s).
+
+**Verified live (release run, 2026-12-08, two real accounts, real model, zero manual transitions):** both
+accounts ran `/start` → consent → profile; the agent then drove the whole loop on its own. Match
+`e03817b8` event trail: `identified → recommended → reviewed → approved → introduction_proposed` (run 95,
+`trigger=registration`); introductions delivered to both; both tapped interested → `both_interested` →
+`contact_exchanged` (system); 3 checkpoints scheduled (`intro_follow_up:<match>:<recipient>` ×2 at
+`follow_up_after_days`, `intro_close:<match>` at `close_after_days`); the candidate's inbound message
+(run 100, `trigger=inbound`) recorded `outcome=first_meeting` with `outcome_by=agent:100` and closed the
+match. Audit for the run contains only enums/field names (`match_outcome=first_meeting`,
+`match_transition=contact_exchanged -> closed`, `checkpoint_scheduled=follow_up|close`) — no free text,
+scores or identifiers. A same-day `resend_interest_buttons` was refused (`tool_failed`) before the answers
+changed, as the per-day dedupe intends.
+
+**Not yet verified live:** the follow-up/close checkpoints at the 3-day/21-day marks (scheduled and left
+`scheduled`; they will run as due steps and no-op once the match is terminal).
