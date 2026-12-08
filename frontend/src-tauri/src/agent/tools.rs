@@ -188,7 +188,13 @@ pub async fn execute(
 ) -> Result<Json, String> {
     super::ensure_open(pool, session).await?;
     match action.tool.as_str() {
-        "finish" => Ok(json!({"finished":true})),
+        "finish" => {
+            if let Some((next, reason)) = super::executable_next(pool, session, target).await? {
+                Ok(json!({"finished":false,"reason":reason,"next":next}))
+            } else {
+                Ok(json!({"finished":true}))
+            }
+        }
         "list_work" => {
             let suggestions = ai_repo::pending_suggestions(pool, target)
                 .await
@@ -210,15 +216,7 @@ pub async fn execute(
                 .iter()
                 .filter(|(pair, _)| pair.profile_a == target || pair.profile_b == target)
                 .collect();
-            let next = if intake_note.is_some() && !extraction_attempted {
-                json!({"tool":"run_extraction","args":{}})
-            } else if let Some(suggestion) = suggestions.first() {
-                json!({"tool":"accept_suggestion","args":{"suggestion_id":suggestion.id}})
-            } else if target_matches.is_empty() && !rules.is_empty() {
-                json!({"tool":"find_matches","args":{"rule_set_id":rules[0].0.id}})
-            } else {
-                Json::Null
-            };
+            let next = super::next_action(pool, target).await?.unwrap_or(Json::Null);
             Ok(
                 json!({"intake":{"note_present":intake_note.is_some(),"extraction_attempted":extraction_attempted},
                 "suggestions":suggestions.iter().take(100).map(|suggestion| json!({"suggestion_id":suggestion.id,"field":suggestion.field,"source":suggestion.source,"confidence":suggestion.confidence,"conflict":suggestion.conflict})).collect::<Vec<_>>(),

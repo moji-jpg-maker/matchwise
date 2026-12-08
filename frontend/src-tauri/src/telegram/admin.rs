@@ -94,7 +94,7 @@ async fn spend_text(pool: &SqlitePool) -> Result<String, String> {
     let now = chrono::Utc::now().timestamp();
     let hour = count(pool, "SELECT COUNT(*) FROM mm_agent_model_calls WHERE org_id=? AND started_at>?", now - 3600).await?;
     let day = count(pool, "SELECT COUNT(*) FROM mm_agent_model_calls WHERE org_id=? AND started_at>?", now - 86400).await?;
-    Ok(format!("Model calls: {hour} in the last hour (limit {}), {day} in the last 24 hours.", policy.budgets.model_calls_per_hour))
+    Ok(format!("Model calls: {hour} in the last hour (limit {}), {day} in the last 24 hours (limit {}).", policy.budgets.model_calls_per_hour, policy.budgets.model_calls_per_day))
 }
 
 pub(crate) async fn digest_text(pool: &SqlitePool) -> Result<String, String> {

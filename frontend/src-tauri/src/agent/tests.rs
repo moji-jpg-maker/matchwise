@@ -542,6 +542,9 @@ async fn acceptance_keeps_rank_zero_undo_and_denies_unsafe_suggestions() {
 async fn observations_pass_through_verbatim_and_untrusted_text_never_becomes_a_tool() {
     let _serial = serial().await;
     let (pool, _) = setup(Level::L2Supervised).await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     let mut target = profile("private");
     target.set(
         "full_name",
@@ -640,6 +643,10 @@ async fn pause_and_config_changes_during_generation_prevent_effects() {
 async fn batch_runs_have_one_subject_each_and_review_windows_do_not_execute() {
     let _serial = serial().await;
     let (pool, _) = setup(Level::L2Supervised).await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.steps.insert(Step::RunExtraction, StepMode::Suggest);
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     for id in ["batch-a", "batch-b"] {
         IntakeRepo::insert_profile_with_note(&pool, &profile(id), "batch", "Safe intake", id)
             .await
@@ -655,7 +662,7 @@ async fn batch_runs_have_one_subject_each_and_review_windows_do_not_execute() {
         .unwrap()
         .iter()
         .all(|run| run.batch_id.as_deref() == Some("batch") && run.status == "finished"));
-    let mut policy = AutonomyPolicy::preset(Level::L2Supervised);
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
     policy
         .steps
         .insert(Step::RunExtraction, StepMode::ReviewWindow { minutes: 60 });
@@ -678,6 +685,12 @@ async fn batch_runs_have_one_subject_each_and_review_windows_do_not_execute() {
 async fn extraction_uses_existing_pipeline_and_waits_for_the_accept_tool() {
     let _serial = serial().await;
     let (pool, _) = setup(Level::L2Supervised).await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy
+        .steps
+        .insert(Step::AcceptExtraction, StepMode::Suggest);
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     IntakeRepo::insert_profile_with_note(
         &pool,
         &profile("intake"),
@@ -706,6 +719,15 @@ async fn extraction_uses_existing_pipeline_and_waits_for_the_accept_tool() {
         .find(|suggestion| suggestion.field == "smoking")
         .unwrap();
     assert_eq!(smoking.source, "rule");
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy
+        .steps
+        .insert(Step::AcceptExtraction, StepMode::Auto);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    sqlx::query("UPDATE mm_ai_suggestions SET status='superseded' WHERE profile_id='intake' AND field<>'smoking'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let backend = ScriptedLlmBackend::new(vec![
         call("accept_suggestion", json!({"suggestion_id":smoking.id})),
         finish(),
@@ -737,6 +759,13 @@ async fn extraction_uses_existing_pipeline_and_waits_for_the_accept_tool() {
 async fn list_work_reports_intake_state_and_suggestion_fields() {
     let _serial = serial().await;
     let (pool, _) = setup(Level::L2Supervised).await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.steps.insert(Step::RunExtraction, StepMode::Suggest);
+    policy
+        .steps
+        .insert(Step::AcceptExtraction, StepMode::Suggest);
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     IntakeRepo::insert_profile_with_note(
         &pool,
         &profile("intake"),
@@ -757,6 +786,9 @@ async fn list_work_reports_intake_state_and_suggestion_fields() {
         false
     );
 
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.steps.insert(Step::RunExtraction, StepMode::Auto);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     let backend = ScriptedLlmBackend::new(vec![
         call("run_extraction", json!({})),
         call("list_work", json!({})),
@@ -1379,6 +1411,9 @@ async fn l1_proposes_recommendation_and_note_and_rechecks_edited_arguments() {
 async fn excluded_and_unrelated_pairs_and_future_transitions_remain_untouched() {
     let _serial = serial().await;
     let (pool, rules) = setup(Level::L2Supervised).await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     let id = tracked_pair(&pool, &rules, "candidate").await;
     // An excluded latest snapshot is a veto even if today's profile inputs look eligible.
     sqlx::query("UPDATE mm_match_snapshots SET scorecard = json_set(scorecard, '$.eligible', json('false')) WHERE match_id = ?")
@@ -1839,6 +1874,18 @@ async fn scheduler_unattended_runs_one_subject_at_a_time_and_respects_policy() {
     for level in [Level::L2Supervised, Level::L1Assisted] {
         let (pool, rules) = setup(level).await;
         let pair = tracked_pair(&pool, &rules, "candidate").await;
+        let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+        policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+        AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+        for profile_id in ["candidate", "edited", "target"] {
+            super::scheduler::enqueue(
+                &pool,
+                profile_id,
+                super::scheduler::Trigger::MatchStatus,
+            )
+            .await
+            .unwrap();
+        }
         let backend = std::sync::Arc::new(ScriptedLlmBackend::new(vec![
             call(
                 "transition_match",
@@ -1919,6 +1966,12 @@ async fn scheduler_unattended_runs_one_subject_at_a_time_and_respects_policy() {
 async fn scheduler_intake_completion_enqueues_the_completed_batch() {
     let _serial = serial().await;
     let (pool, _) = setup(Level::L2Supervised).await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy
+        .steps
+        .insert(Step::AcceptExtraction, StepMode::Suggest);
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     let report = crate::ai::intake_commands::run_batch_with(
         &pool,
         None,
@@ -2038,6 +2091,16 @@ async fn scheduler_defers_proposals_and_skips_inactive_profiles() {
         finish(),
     ]);
     super::run(&pool, &session(&backend), "candidate", None)
+        .await
+        .unwrap();
+    super::scheduler::enqueue(
+        &pool,
+        "candidate",
+        super::scheduler::Trigger::MatchStatus,
+    )
+    .await
+    .unwrap();
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::MatchStatus)
         .await
         .unwrap();
     super::scheduler::scan(&pool).await.unwrap();
@@ -2185,6 +2248,335 @@ async fn scheduler_repeats_the_periodic_scan_after_draining_work() {
     .await
     .unwrap();
     assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+async fn clear_work(pool: &SqlitePool) {
+    sqlx::query("DELETE FROM mm_agent_work")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scheduler_scan_queues_only_actionable_profiles() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let pair = tracked_pair(&pool, &rules, "candidate").await;
+    // target and candidate already have a match; edited has neither a match nor a search.
+    super::scheduler::scan(&pool).await.unwrap();
+    assert_eq!(queued(&pool).await, ["edited"]);
+    clear_work(&pool).await;
+
+    let backend = ScriptedLlmBackend::new(vec![
+        call("find_matches", json!({"rule_set_id":rules})),
+        finish(),
+    ]);
+    super::run(&pool, &session(&backend), "edited", None)
+        .await
+        .unwrap();
+    super::scheduler::scan(&pool).await.unwrap();
+    assert!(queued(&pool).await.is_empty());
+
+    sqlx::query("INSERT INTO mm_intake_notes(profile_id,org_id,batch_id,note_text,label,created_at) VALUES('target','default','scan','Smoking: never','entry',?)")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    super::scheduler::scan(&pool).await.unwrap();
+    assert_eq!(queued(&pool).await, ["target"]);
+    clear_work(&pool).await;
+    sqlx::query("DELETE FROM mm_intake_notes WHERE profile_id='target'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    suggestion(&pool, "candidate", "smoking", 0.9, false, false).await;
+    super::scheduler::scan(&pool).await.unwrap();
+    assert_eq!(queued(&pool).await, ["candidate"]);
+    clear_work(&pool).await;
+
+    sqlx::query("UPDATE mm_matches SET status='feedback', outcome=NULL WHERE id=?")
+        .bind(&pair)
+        .execute(&pool)
+        .await
+        .unwrap();
+    clear_work(&pool).await;
+    super::scheduler::scan(&pool).await.unwrap();
+    assert_eq!(queued(&pool).await, ["candidate", "target"]);
+}
+
+#[tokio::test]
+async fn scheduler_enqueue_coalesces_reason_and_snapshots_trigger() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    tracked_pair(&pool, &rules, "candidate").await;
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Scan)
+        .await
+        .unwrap();
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Inbound)
+        .await
+        .unwrap();
+    // A later scan must not hide the waiting event.
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Scan)
+        .await
+        .unwrap();
+    let (reason, generation): (Option<String>, i64) =
+        sqlx::query_as("SELECT reason, generation FROM mm_agent_work WHERE profile_id='target'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("inbound"));
+    assert_eq!(generation, 2);
+
+    let backend = ScriptedLlmBackend::new(vec![finish()]);
+    let _guard = super::runtime_lock().lock().await;
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    let runs = repo::runs(&pool).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].trigger.as_deref(), Some("inbound"));
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("idle"));
+    assert!(queued(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn scheduler_retains_work_as_retry_after_step_limit_and_failure() {
+    let _serial = serial().await;
+    for failure in [false, true] {
+        let (pool, _) = setup(Level::L2Supervised).await;
+        let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+        policy.steps.insert(Step::FindMatches, StepMode::Auto);
+        policy.budgets.steps_per_run = 1;
+        AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+        super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Inbound)
+            .await
+            .unwrap();
+        let backend = if failure {
+            ScriptedLlmBackend::new(vec![call("set_interest", json!({"interest":true}))])
+        } else {
+            ScriptedLlmBackend::new(vec![call("list_work", json!({}))])
+        };
+        let _guard = super::runtime_lock().lock().await;
+        super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+            .await
+            .unwrap();
+        drop(_guard);
+        let runs = repo::runs(&pool).await.unwrap();
+        assert_eq!(runs[0].status, if failure { "failed" } else { "step_limit" });
+        assert_eq!(runs[0].stop_reason.as_deref(), Some("work_pending"));
+        assert_eq!(queued(&pool).await, ["target"]);
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT reason FROM mm_agent_work WHERE profile_id='target'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(reason.as_deref(), Some("retry"));
+    }
+}
+
+#[tokio::test]
+async fn scheduler_cooldown_skips_scan_and_retry_but_not_events() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    tracked_pair(&pool, &rules, "candidate").await;
+    let backend = ScriptedLlmBackend::new(vec![finish(), finish()]);
+    let _guard = super::runtime_lock().lock().await;
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Scan)
+        .await
+        .unwrap();
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(repo::runs(&pool).await.unwrap().len(), 1);
+
+    for trigger in [super::scheduler::Trigger::Scan, super::scheduler::Trigger::Retry] {
+        super::scheduler::enqueue(&pool, "target", trigger).await.unwrap();
+        super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(repo::runs(&pool).await.unwrap().len(), 1);
+    }
+
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Inbound)
+        .await
+        .unwrap();
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    let runs = repo::runs(&pool).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].trigger.as_deref(), Some("inbound"));
+}
+
+#[tokio::test]
+async fn scheduler_profile_run_cap_skips_even_events() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    tracked_pair(&pool, &rules, "candidate").await;
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.budgets.profile_runs_per_day = 1;
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    let backend = ScriptedLlmBackend::new(vec![finish()]);
+    let _guard = super::runtime_lock().lock().await;
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Inbound)
+        .await
+        .unwrap();
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    super::scheduler::enqueue(&pool, "target", super::scheduler::Trigger::Inbound)
+        .await
+        .unwrap();
+    super::scheduler::process_next(&pool, &session(&backend), &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    assert_eq!(repo::runs(&pool).await.unwrap().len(), 1);
+    assert_eq!(queued(&pool).await, ["target"]);
+}
+
+#[tokio::test]
+async fn scheduler_daily_model_cap_names_the_daily_budget() {
+    let _serial = serial().await;
+    let (pool, _) = setup(Level::L2Supervised).await;
+    IntakeRepo::insert_profile_with_note(
+        &pool,
+        &profile("intake"),
+        "daily",
+        "Smoking: never",
+        "entry",
+    )
+    .await
+    .unwrap();
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.budgets.model_calls_per_hour = 10;
+    policy.budgets.model_calls_per_day = 10;
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    let old_run = repo::start(&pool, "intake", None, None).await.unwrap();
+    for _ in 0..9 {
+        sqlx::query("INSERT INTO mm_agent_model_calls(org_id,run_id,kind,started_at) VALUES('default',?,'agent',?)")
+            .bind(old_run)
+            .bind(chrono::Utc::now().timestamp() - 7200)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let backend = ScriptedLlmBackend::new(vec![call("run_extraction", json!({}))]);
+    let run = super::run(&pool, &session(&backend), "intake", None)
+        .await
+        .unwrap();
+    let runs = repo::runs(&pool).await.unwrap();
+    assert_eq!(runs[0].status, "model_call_limit");
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("model_call_limit"));
+    let traces = repo::traces(&pool, Some(run), false).await.unwrap();
+    assert_eq!(traces[0].observation["budget"], "model_calls_per_day");
+}
+
+#[tokio::test]
+async fn scheduler_records_stop_reasons_for_idle_limits_failures_and_recovery() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    tracked_pair(&pool, &rules, "candidate").await;
+    let backend = ScriptedLlmBackend::new(vec![finish()]);
+    super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo::runs(&pool).await.unwrap()[0].stop_reason.as_deref(),
+        Some("idle")
+    );
+
+    let (pool, _) = setup(Level::L2Supervised).await;
+    IntakeRepo::insert_profile_with_note(&pool, &profile("intake"), "stop", "Smoking: never", "entry")
+        .await
+        .unwrap();
+    let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+    policy.budgets.steps_per_run = 1;
+    AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    let backend = ScriptedLlmBackend::new(vec![call("list_work", json!({}))]);
+    super::run(&pool, &session(&backend), "intake", None)
+        .await
+        .unwrap();
+    let runs = repo::runs(&pool).await.unwrap();
+    assert_eq!(runs[0].status, "step_limit");
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("intake_pending"));
+
+    let (pool, _) = setup(Level::L2Supervised).await;
+    let backend = ScriptedLlmBackend::new(vec![call("set_interest", json!({"interest":true}))]);
+    super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    let runs = repo::runs(&pool).await.unwrap();
+    assert_eq!(runs[0].status, "failed");
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("work_pending"));
+
+    let (pool, _) = setup(Level::L2Supervised).await;
+    sqlx::query("INSERT INTO mm_agent_runs (org_id, profile_id, status, actor, created_at) VALUES ('default','target','running','agent','t')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    crate::runtime::recovery::recover(&pool).await.unwrap();
+    let stop: Option<String> =
+        sqlx::query_scalar("SELECT stop_reason FROM mm_agent_runs WHERE status='interrupted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stop.as_deref(), Some("interrupted"));
+}
+
+#[tokio::test]
+async fn scheduler_finish_refuses_executable_next_and_allows_proposed() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let backend = ScriptedLlmBackend::new(vec![
+        finish(),
+        call("find_matches", json!({"rule_set_id":rules})),
+        finish(),
+    ]);
+    let run = super::run(&pool, &session(&backend), "edited", None)
+        .await
+        .unwrap();
+    let traces = repo::traces(&pool, Some(run), false).await.unwrap();
+    assert_eq!(traces[0].observation["finished"], false);
+    assert_eq!(traces[0].observation["reason"], "work_pending");
+    assert_eq!(traces[0].observation["next"]["tool"], "find_matches");
+    let runs = repo::runs(&pool).await.unwrap();
+    assert_eq!(runs[0].status, "finished");
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("idle"));
+
+    let (pool, _) = setup(Level::L1Assisted).await;
+    let backend = ScriptedLlmBackend::new(vec![finish()]);
+    let run = super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    let traces = repo::traces(&pool, Some(run), false).await.unwrap();
+    assert_eq!(traces[0].observation["finished"], true);
+    assert_eq!(
+        repo::runs(&pool).await.unwrap()[0].stop_reason.as_deref(),
+        Some("idle")
+    );
+}
+
+#[tokio::test]
+async fn list_work_stops_offering_find_matches_after_an_executed_search() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let backend = ScriptedLlmBackend::new(vec![
+        call("find_matches", json!({"rule_set_id":rules})),
+        finish(),
+    ]);
+    super::run(&pool, &session(&backend), "edited", None)
+        .await
+        .unwrap();
+    let backend = ScriptedLlmBackend::new(vec![call("list_work", json!({})), finish()]);
+    let run = super::run(&pool, &session(&backend), "edited", None)
+        .await
+        .unwrap();
+    let traces = repo::traces(&pool, Some(run), false).await.unwrap();
+    assert!(traces[0].observation["next"].is_null());
 }
 
 // Move the persisted clock facts, without sleeps, to exercise worker expiry.
@@ -2570,6 +2962,7 @@ async fn model_budget_is_shared_across_runs_and_has_a_rolling_window() {
     let (pool, _) = setup(Level::L2Supervised).await;
     let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
     policy.budgets.model_calls_per_hour = 1;
+    policy.steps.insert(Step::FindMatches, StepMode::Suggest);
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     let backend = ScriptedLlmBackend::new(vec![finish(), finish()]);
     super::run(&pool, &session(&backend), "target", None)
@@ -2742,7 +3135,7 @@ async fn model_reservations_are_atomic_and_survive_invalid_replies() {
         .execute(&pool)
         .await
         .unwrap();
-    let id = repo::start(&pool, "target", None).await.unwrap();
+    let id = repo::start(&pool, "target", None, None).await.unwrap();
     let (a, b) = tokio::join!(
         super::budgets::reserve_model_call(&pool, id, "agent"),
         super::budgets::reserve_model_call(&pool, id, "agent")
@@ -3471,6 +3864,9 @@ async fn request_info_scripted_policy_scope_and_screening() {
         let (pool, _) = setup(level).await;
         crate::telegram::repo::create_link(&pool, "target", 100, 100, None, Locale::En).await.unwrap();
         crate::telegram::repo::set_consent(&pool, "target").await.unwrap();
+        let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
+        policy.steps.insert(Step::FindMatches, StepMode::Suggest);
+        AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
         if level == Level::L2Supervised {
             let mut policy = AutonomyRepo::load_policy(&pool).await.unwrap();
             policy.steps.insert(Step::RequestInfo, StepMode::Auto);

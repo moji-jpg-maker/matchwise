@@ -11,6 +11,8 @@ pub struct Run {
     pub profile_id: String,
     pub batch_id: Option<String>,
     pub status: String,
+    pub trigger: Option<String>,
+    pub stop_reason: Option<String>,
     pub actor: String,
     pub created_at: String,
     pub finished_at: Option<String>,
@@ -53,10 +55,11 @@ pub async fn start(
     pool: &SqlitePool,
     profile_id: &str,
     batch_id: Option<&str>,
+    trigger: Option<&str>,
 ) -> Result<i64, String> {
     let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
-    let id = sqlx::query("INSERT INTO mm_agent_runs (org_id, profile_id, batch_id, status, actor, created_at) VALUES (?, ?, ?, 'running', 'system', ?)")
-        .bind(ORG).bind(profile_id).bind(batch_id).bind(Utc::now().to_rfc3339()).execute(&mut *transaction).await.map_err(|error| error.to_string())?.last_insert_rowid();
+    let id = sqlx::query("INSERT INTO mm_agent_runs (org_id, profile_id, batch_id, status, trigger, actor, created_at) VALUES (?, ?, ?, 'running', ?, 'system', ?)")
+        .bind(ORG).bind(profile_id).bind(batch_id).bind(trigger).bind(Utc::now().to_rfc3339()).execute(&mut *transaction).await.map_err(|error| error.to_string())?.last_insert_rowid();
     sqlx::query("UPDATE mm_agent_runs SET actor = ? WHERE id = ?")
         .bind(format!("agent:{id}"))
         .bind(id)
@@ -70,9 +73,15 @@ pub async fn start(
     Ok(id)
 }
 
-pub async fn finish(pool: &SqlitePool, id: i64, status: &str) -> Result<(), String> {
-    sqlx::query("UPDATE mm_agent_runs SET status = ?, finished_at = ? WHERE id = ? AND org_id = ?")
+pub async fn finish(
+    pool: &SqlitePool,
+    id: i64,
+    status: &str,
+    stop_reason: Option<&str>,
+) -> Result<(), String> {
+    sqlx::query("UPDATE mm_agent_runs SET status = ?, stop_reason = COALESCE(stop_reason, ?), finished_at = ? WHERE id = ? AND org_id = ?")
         .bind(status)
+        .bind(stop_reason)
         .bind(Utc::now().to_rfc3339())
         .bind(id)
         .bind(ORG)
@@ -96,6 +105,8 @@ pub async fn runs(pool: &SqlitePool) -> Result<Vec<Run>, String> {
             profile_id: row.get("profile_id"),
             batch_id: row.get("batch_id"),
             status: row.get("status"),
+            trigger: row.get("trigger"),
+            stop_reason: row.get("stop_reason"),
             actor: row.get("actor"),
             created_at: row.get("created_at"),
             finished_at: row.get("finished_at"),

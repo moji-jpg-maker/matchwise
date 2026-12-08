@@ -103,6 +103,7 @@ export function AgentRuns() {
       <button className="underline" onClick={() => { setTraces([]); setSelected(run.id); }}>{t('agent.runNumber', { id: fmt.number(run.id) })}</button>
       <Link className="underline font-mono text-xs" href={`/profile?id=${encodeURIComponent(run.profile_id)}`}>{run.profile_id}</Link>
       <span>{t(`agent.status.${run.status}`)}</span>
+      {run.stop_reason && <span className="text-xs text-gray-500">{run.stop_reason}</span>}
       <time className="text-xs text-gray-500">{run.created_at}</time>
     </div>)}
     {selected !== null && <div className="space-y-2">

@@ -12,7 +12,7 @@ use super::engine::{ask_field, completion_ctx, editable_queue, maybe_start_child
 use super::render;
 use super::repo::{self, Link};
 use super::types::{button, Reply};
-use crate::mm::repository::{MmRepository, ORG};
+use crate::mm::repository::MmRepository;
 use chrono::{DateTime, Duration, Utc};
 use matchmaking_core::{Actor, FieldRegistry, Locale, Profile};
 use rand::RngCore;
@@ -442,8 +442,13 @@ async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>) -> R {
     sqlx::query("UPDATE mm_registrations SET state = 'complete', completed_at = ?, updated_at = ? WHERE chat_id = ?")
         .bind(&now).bind(&now).bind(chat_id).execute(pool).await.map_err(err)?;
     repo::clear_state(pool, chat_id).await.map_err(err)?;
-    sqlx::query("INSERT INTO mm_agent_work (org_id, profile_id) VALUES (?, ?) ON CONFLICT(org_id, profile_id) DO UPDATE SET generation = generation + 1")
-        .bind(ORG).bind(&link.profile_id).execute(pool).await.map_err(err)?;
+    crate::agent::scheduler::enqueue(
+        pool,
+        &link.profile_id,
+        crate::agent::scheduler::Trigger::Registration,
+    )
+    .await
+    .map_err(err)?;
     MmRepository::audit_as(pool, Actor::Candidate, "register_profile", "profile", &link.profile_id, None).await;
     out.push(Reply::with_keyboard(
         chat_id,

@@ -2128,6 +2128,7 @@ async fn admin_pause_stops_the_agent_tick_before_any_model_call_and_resume_keeps
     sqlx::query("UPDATE mm_profiles SET status='active' WHERE id='p1'").execute(&pool).await.unwrap();
     let policy = matchmaking_core::autonomy::AutonomyPolicy::preset(matchmaking_core::autonomy::Level::L4Autonomous);
     crate::mm::autonomy_repo::AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+    MmRepository::create_rule_set(&pool, "pause rules", "", &matchmaking_core::default_ruleset(), None).await.unwrap();
     crate::agent::scheduler::scan(&pool).await.unwrap();
     let api = ScriptApi::default();
     let c = ctx(900);

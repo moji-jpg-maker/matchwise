@@ -80,12 +80,7 @@ pub(crate) async fn note_inbound(
         .execute(pool)
         .await
         .map_err(|error| error.to_string())?;
-    sqlx::query("INSERT INTO mm_agent_work (org_id, profile_id) VALUES (?, ?) ON CONFLICT(org_id, profile_id) DO UPDATE SET generation = generation + 1")
-        .bind(crate::mm::repository::ORG)
-        .bind(profile_id)
-        .execute(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+    scheduler::enqueue(pool, profile_id, scheduler::Trigger::Inbound).await?;
     Ok(true)
 }
 
@@ -225,9 +220,9 @@ async fn perform(
     };
     let (status, observation) = match result {
         Ok(observation) => ("executed", observation),
-        Err(error) if error == budgets::MODEL_CALL_LIMIT => (
+        Err(error) if budgets::is_model_call_limit(&error) => (
             budgets::MODEL_CALL_LIMIT,
-            json!({"budget":"model_calls_per_hour"}),
+            json!({"budget":budgets::budget_name(&error)}),
         ),
         Err(error) if matches!(error.as_str(), "introduction_limit" | "message_limit") => {
             let budget = if error == "introduction_limit" { "open_introductions_per_profile" } else { "messages_per_candidate_per_day" };
@@ -237,7 +232,7 @@ async fn perform(
     };
     repo::update(pool, trace_id, status, &observation).await?;
     if matches!(status, budgets::MODEL_CALL_LIMIT | "introduction_limit" | "message_limit") {
-        repo::finish(pool, run_id, status).await?;
+        repo::finish(pool, run_id, status, Some(status)).await?;
     }
     MmRepository::audit_as(
         pool,
@@ -251,6 +246,103 @@ async fn perform(
     Ok(json!({"status":status,"result":observation}))
 }
 
+/// The one next-action decision shared by `list_work` and `finish`. A profile
+/// that already ran `find_matches` is not asked to search again, so an
+/// unmatched profile can become idle.
+pub(crate) async fn next_action(
+    pool: &SqlitePool,
+    target: &str,
+) -> Result<Option<Value>, String> {
+    let suggestions = crate::ai::repo::pending_suggestions(pool, target)
+        .await
+        .map_err(|error| error.to_string())?;
+    let intake_note = crate::mm::intake_repo::IntakeRepo::note_for_profile(pool, target)
+        .await
+        .map_err(|error| error.to_string())?;
+    let extraction_attempted = crate::ai::repo::latest_profile_run(pool, target)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some();
+    let matches = crate::mm::match_repo::MatchRepo::list(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    let rules = MmRepository::list_rule_sets(pool, false)
+        .await
+        .map_err(|error| error.to_string())?;
+    let target_matches = matches
+        .iter()
+        .filter(|(pair, _)| pair.profile_a == target || pair.profile_b == target)
+        .count();
+    let searched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id=s.run_id
+         WHERE r.org_id=? AND r.profile_id=? AND s.status='executed'
+           AND s.action LIKE '%\"tool\":\"find_matches\"%')",
+    )
+    .bind(crate::mm::repository::ORG)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let next = if intake_note.is_some() && !extraction_attempted {
+        json!({"tool":"run_extraction","args":{}})
+    } else if let Some(suggestion) = suggestions.first() {
+        json!({"tool":"accept_suggestion","args":{"suggestion_id":suggestion.id}})
+    } else if target_matches == 0 && !rules.is_empty() && !searched {
+        json!({"tool":"find_matches","args":{"rule_set_id":rules[0].0.id}})
+    } else {
+        Value::Null
+    };
+    Ok(if next.is_null() { None } else { Some(next) })
+}
+
+/// Would the current policy execute the next action right now? A proposed
+/// action still lets the run finish and wait for a person.
+async fn executable_next(
+    pool: &SqlitePool,
+    session: &Session<'_>,
+    target: &str,
+) -> Result<Option<(Value, &'static str)>, String> {
+    let Some(next) = next_action(pool, target).await? else {
+        return Ok(None);
+    };
+    let action = protocol::Action {
+        tool: next["tool"].as_str().unwrap_or_default().to_string(),
+        args: next["args"].clone(),
+    };
+    if action.validate().is_err() {
+        return Ok(None);
+    }
+    if matches!(
+        policy_decision(pool, &action, target, session).await,
+        Ok(Decision::Execute)
+    ) {
+        let reason = if matches!(action.tool.as_str(), "run_extraction" | "accept_suggestion") {
+            "intake_pending"
+        } else {
+            "work_pending"
+        };
+        Ok(Some((next, reason)))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn classify_stop(
+    pool: &SqlitePool,
+    session: &Session<'_>,
+    target: &str,
+    status: &'static str,
+) -> &'static str {
+    match status {
+        "finished" => "idle",
+        "step_limit" | "failed" => match executable_next(pool, session, target).await {
+            Ok(Some((_, reason))) => reason,
+            _ => status,
+        },
+        other => other,
+    }
+}
+
 pub async fn run(
     pool: &SqlitePool,
     session: &Session<'_>,
@@ -260,7 +352,9 @@ pub async fn run(
     let _guard = runtime_lock()
         .try_lock()
         .map_err(|_| "An agent operation is already running")?;
-    run_subject(pool, session, target, batch_id).await
+    run_subject(pool, session, target, batch_id)
+        .await
+        .map(|(run_id, _)| run_id)
 }
 
 async fn run_subject(
@@ -268,12 +362,13 @@ async fn run_subject(
     session: &Session<'_>,
     target: &str,
     batch_id: Option<&str>,
-) -> Result<i64, String> {
+) -> Result<(i64, &'static str), String> {
     run_subject_cancellable(
         pool,
         session,
         target,
         batch_id,
+        None,
         &tokio_util::sync::CancellationToken::new(),
     )
     .await
@@ -284,8 +379,9 @@ async fn run_subject_cancellable(
     session: &Session<'_>,
     target: &str,
     batch_id: Option<&str>,
+    trigger: Option<&str>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<i64, String> {
+) -> Result<(i64, &'static str), String> {
     ensure_open(pool, session).await?;
     let stored = MmRepository::get_profile(pool, target)
         .await
@@ -294,19 +390,21 @@ async fn run_subject_cancellable(
     if stored.status != "active" {
         return Err("Target is inactive".into());
     }
-    let run_id = repo::start(pool, target, batch_id).await?;
+    let run_id = repo::start(pool, target, batch_id, trigger).await?;
     let outcome = run_loop(pool, session, target, run_id, cancel).await;
-    repo::finish(pool, run_id, outcome.as_deref().unwrap_or("failed")).await?;
+    let status = outcome.unwrap_or("failed");
+    let stop_reason = classify_stop(pool, session, target, status).await;
+    repo::finish(pool, run_id, status, Some(stop_reason)).await?;
     MmRepository::audit_as(
         pool,
         Actor::Agent { run_id },
         "agent_run_finished",
         "agent_run",
         &run_id.to_string(),
-        Some(outcome.as_deref().unwrap_or("failed")),
+        Some(status),
     )
     .await;
-    Ok(run_id)
+    Ok((run_id, status))
 }
 
 pub async fn run_batch(
@@ -325,7 +423,11 @@ pub async fn run_batch(
     }
     let mut runs = Vec::new();
     for note in notes {
-        runs.push(run_subject(pool, session, &note.profile_id, Some(batch_id)).await?);
+        runs.push(
+            run_subject(pool, session, &note.profile_id, Some(batch_id))
+                .await?
+                .0,
+        );
     }
     Ok(runs)
 }
@@ -393,7 +495,7 @@ async fn run_loop(
             _ = policy_closed => return Ok("stopped"),
             reply = &mut completion => match reply {
                 Some(Ok(reply)) => reply,
-                Some(Err(error)) if error == budgets::MODEL_CALL_LIMIT => return Ok(budgets::MODEL_CALL_LIMIT),
+                Some(Err(error)) if budgets::is_model_call_limit(&error) => return Ok(budgets::MODEL_CALL_LIMIT),
                 Some(Err(error)) if error == "step_limit" => return Ok("step_limit"),
                 Some(Err(error)) => return Err(error),
                 None => return Ok("stopped"),
@@ -476,7 +578,10 @@ async fn run_loop(
         if let Some(status @ ("model_call_limit" | "introduction_limit" | "message_limit")) = observation["status"].as_str() {
             return Ok(match status { "introduction_limit" => "introduction_limit", "message_limit" => "message_limit", _ => budgets::MODEL_CALL_LIMIT });
         }
-        if action.tool == "finish" && status == "executing" {
+        if action.tool == "finish"
+            && status == "executing"
+            && observation["result"]["finished"].as_bool() == Some(true)
+        {
             return Ok("finished");
         }
         history.push(json!({"tool":action.tool,"observation":observation}));

@@ -98,9 +98,14 @@ pub async fn apply_config(pool: &SqlitePool, config: &RuntimeConfig, level: Leve
     let mut wanted = AutonomyPolicy::preset(level);
     wanted.paused = current.paused;
     wanted.budgets.model_calls_per_hour = config.autonomy.model_calls_per_hour;
+    wanted.budgets.model_calls_per_day = config.autonomy.model_calls_per_day;
     wanted.budgets.steps_per_run = config.autonomy.steps_per_run;
+    wanted.budgets.profile_cooldown_minutes = config.autonomy.profile_cooldown_minutes;
+    wanted.budgets.profile_runs_per_day = config.autonomy.profile_runs_per_day;
     wanted.budgets.open_introductions_per_profile = config.autonomy.open_introductions_per_profile;
     wanted.budgets.messages_per_candidate_per_day = config.autonomy.messages_per_candidate_per_day;
+    wanted.budgets.follow_up_after_days = config.autonomy.follow_up_after_days;
+    wanted.budgets.close_after_days = config.autonomy.close_after_days;
     wanted.min_confidence = current.min_confidence;
 
     let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_agent_policy WHERE org_id = 'default'")

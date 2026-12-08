@@ -387,11 +387,22 @@ async fn flow(live: Option<(AiConfig, String)>, token: Option<String>) {
         );
     }
 
-    let runs = super::super::run_batch(&pool, &session, "phase0")
+    super::super::scheduler::enqueue_batch(&pool, "phase0")
         .await
-        .expect("intake agent run");
+        .unwrap();
+    super::super::scheduler::scan(&pool).await.unwrap();
+    let _guard = super::super::runtime_lock().lock().await;
+    super::super::scheduler::process_next(&pool, &session, &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    let runs = repo::runs(&pool).await.unwrap();
     assert_eq!(runs.len(), 1, "expected one intake run");
-    let trace = repo::traces(&pool, Some(runs[0]), false).await.unwrap();
+    assert_eq!(runs[0].profile_id, "intake");
+    assert_eq!(runs[0].trigger.as_deref(), Some("intake_batch"));
+    assert_eq!(runs[0].status, "finished");
+    assert_eq!(runs[0].stop_reason.as_deref(), Some("idle"));
+    let trace = repo::traces(&pool, Some(runs[0].id), false).await.unwrap();
     let steps: Vec<_> = trace
         .iter()
         .map(|entry| {
@@ -512,9 +523,27 @@ async fn flow(live: Option<(AiConfig, String)>, token: Option<String>) {
     } else {
         &scripted_close
     };
-    let run = super::super::run(&pool, close_session, "candidate", None)
+    sqlx::query("DELETE FROM mm_agent_work")
+        .execute(&pool)
         .await
         .unwrap();
+    super::super::scheduler::enqueue(
+        &pool,
+        "candidate",
+        super::super::scheduler::Trigger::MatchStatus,
+    )
+    .await
+    .unwrap();
+    let _guard = super::super::runtime_lock().lock().await;
+    super::super::scheduler::process_next(&pool, close_session, &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    let run: i64 =
+        sqlx::query_scalar("SELECT MAX(id) FROM mm_agent_runs WHERE profile_id='candidate'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     if is_live {
         let trace = repo::traces(&pool, Some(run), false).await.unwrap();
         eprintln!("live close trace: {trace:#?}");
@@ -686,21 +715,21 @@ async fn observe_registration() {
     println!("last_model_call_started_at: {last_call:?}");
     println!("mm_registrations: {registrations:#?}");
     for (_, profile_id, _, _, _) in &registrations {
-        let work: Vec<(i64, Option<String>, i64)> =
-            sqlx::query_as("SELECT id, batch_id, generation FROM mm_agent_work WHERE profile_id = ?")
+        let work: Vec<(i64, Option<String>, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, batch_id, generation, reason FROM mm_agent_work WHERE profile_id = ?")
                 .bind(profile_id)
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        let runs: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, status, finished_at FROM mm_agent_runs WHERE profile_id = ? ORDER BY id",
+        let runs: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, finished_at, trigger, stop_reason FROM mm_agent_runs WHERE profile_id = ? ORDER BY id",
         )
         .bind(profile_id)
         .fetch_all(&pool)
         .await
         .unwrap();
         println!("profile {profile_id}: work={work:?} runs={runs:?}");
-        for (run_id, status, _) in &runs {
+        for (run_id, status, _, trigger, stop_reason) in &runs {
             let steps: Vec<(i64, String, String, String, String)> = sqlx::query_as(
                 "SELECT turn, action, status, created_at, substr(observation, 1, 240) FROM mm_agent_steps WHERE run_id = ? ORDER BY turn",
             )
@@ -713,7 +742,7 @@ async fn observe_registration() {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            println!("  run {run_id} status={status} model_calls={calls} steps={steps:?}");
+            println!("  run {run_id} status={status} trigger={trigger:?} stop_reason={stop_reason:?} model_calls={calls} steps={steps:?}");
         }
         let outbox: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT kind, status, created_at, sent_at, last_error FROM mm_outbox WHERE profile_id = ? ORDER BY id",
@@ -861,7 +890,56 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
         assert_eq!(stored.profile.fields.get("city").map(|field| field.source), Some(Provenance::User));
     }
 
-    let run = super::super::run(&pool, &session, &target, None).await.expect("registration agent run");
+    let run = if is_live {
+        let runtime = super::super::scheduler::AgentRuntime::default();
+        runtime.start(pool.clone()).await;
+        wait_for("both registrations active and a registration run", || async {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM mm_profiles WHERE status='active'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let triggered: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM mm_agent_runs WHERE trigger='registration'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            active >= 2 && triggered >= 1
+        })
+        .await;
+        wait_for("one proposed introduction", || async {
+            MatchRepo::list(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(pair, _)| pair.status == MatchStatus::IntroductionProposed)
+        })
+        .await;
+        let run: i64 = sqlx::query_scalar(
+            "SELECT MAX(id) FROM mm_agent_runs WHERE trigger='registration'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        runtime.stop().await;
+        run
+    } else {
+        super::super::scheduler::scan(&pool).await.unwrap();
+        let _guard = super::super::runtime_lock().lock().await;
+        super::super::scheduler::process_next(&pool, &session, &Default::default())
+            .await
+            .unwrap();
+        drop(_guard);
+        let runs = repo::runs(&pool).await.unwrap();
+        assert_eq!(runs.len(), 1, "expected one registration run");
+        assert_eq!(runs[0].profile_id, target);
+        assert_eq!(runs[0].trigger.as_deref(), Some("registration"));
+        assert_eq!(runs[0].status, "finished");
+        assert_eq!(runs[0].stop_reason.as_deref(), Some("idle"));
+        runs[0].id
+    };
     if is_live {
         let trace = repo::traces(&pool, Some(run), false).await.unwrap();
         eprintln!("live registration trace: {trace:#?}");
@@ -940,7 +1018,28 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
     ]);
     let scripted_close = self::session(&close);
     let close_session = if session.mode.is_cloud { &session } else { &scripted_close };
-    let close_run = super::super::run(&pool, close_session, &target, None).await.unwrap();
+    sqlx::query("DELETE FROM mm_agent_work")
+        .execute(&pool)
+        .await
+        .unwrap();
+    super::super::scheduler::enqueue(
+        &pool,
+        &target,
+        super::super::scheduler::Trigger::MatchStatus,
+    )
+    .await
+    .unwrap();
+    let _guard = super::super::runtime_lock().lock().await;
+    super::super::scheduler::process_next(&pool, close_session, &Default::default())
+        .await
+        .unwrap();
+    drop(_guard);
+    let close_run: i64 =
+        sqlx::query_scalar("SELECT MAX(id) FROM mm_agent_runs WHERE profile_id=?")
+            .bind(&target)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     if is_live {
         let trace = repo::traces(&pool, Some(close_run), false).await.unwrap();
         eprintln!("live registration close trace: {trace:#?}");

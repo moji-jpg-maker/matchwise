@@ -193,22 +193,31 @@ impl Level {
 #[serde(default, deny_unknown_fields)]
 pub struct Budgets {
     pub model_calls_per_hour: u32,
+    pub model_calls_per_day: u32,
     pub steps_per_run: u32,
+    pub profile_cooldown_minutes: u32,
+    pub profile_runs_per_day: u32,
     pub open_introductions_per_profile: u32,
     pub messages_per_candidate_per_day: u32,
+    pub follow_up_after_days: u32,
+    pub close_after_days: u32,
 }
 
 impl Default for Budgets {
     fn default() -> Self {
-        Self { model_calls_per_hour: 120, steps_per_run: 20,
-            open_introductions_per_profile: 1, messages_per_candidate_per_day: 3 }
+        Self { model_calls_per_hour: 120, model_calls_per_day: 1200, steps_per_run: 20,
+            profile_cooldown_minutes: 15, profile_runs_per_day: 12,
+            open_introductions_per_profile: 1, messages_per_candidate_per_day: 3,
+            follow_up_after_days: 3, close_after_days: 21 }
     }
 }
 
 impl Budgets {
     /// Usage is measured before the next operation, so equality exhausts a limit.
     pub fn model_call_allowed(&self, used: u64) -> bool { used < u64::from(self.model_calls_per_hour) }
+    pub fn model_call_allowed_today(&self, used: u64) -> bool { used < u64::from(self.model_calls_per_day) }
     pub fn step_allowed(&self, used: u64) -> bool { used < u64::from(self.steps_per_run) }
+    pub fn profile_run_allowed(&self, used_today: u64) -> bool { used_today < u64::from(self.profile_runs_per_day) }
     pub fn introduction_allowed(&self, a_open: u64, b_open: u64) -> bool {
         a_open < u64::from(self.open_introductions_per_profile)
             && b_open < u64::from(self.open_introductions_per_profile)
@@ -269,6 +278,15 @@ impl AutonomyPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
             return Err("The confidence threshold must be between 0 and 1".into());
+        }
+        if self.budgets.model_calls_per_day < self.budgets.model_calls_per_hour {
+            return Err("The daily model-call limit must be at least the hourly limit".into());
+        }
+        if self.budgets.profile_runs_per_day == 0 {
+            return Err("The per-profile daily run limit must be at least 1".into());
+        }
+        if self.budgets.follow_up_after_days >= self.budgets.close_after_days {
+            return Err("The follow-up window must be shorter than the close window".into());
         }
         for (step, mode) in &self.steps {
             if let StepMode::ReviewWindow { minutes } = mode {

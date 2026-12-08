@@ -16,7 +16,7 @@ pub struct Recovered {
 pub async fn recover(pool: &SqlitePool) -> Result<Recovered, String> {
     let now = Utc::now().to_rfc3339();
     let interrupted_runs = sqlx::query(
-        "UPDATE mm_agent_runs SET status = 'interrupted', finished_at = ? WHERE status = 'running'",
+        "UPDATE mm_agent_runs SET status = 'interrupted', stop_reason = 'interrupted', finished_at = ? WHERE status = 'running'",
     )
     .bind(now)
     .execute(pool)

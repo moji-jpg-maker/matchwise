@@ -626,7 +626,7 @@ pub async fn extract_profile_in_mode(
                         view.llm_status = "ok".into();
                     }
                     Err(e) => {
-                        if actor.is_agent() && e == crate::agent::budgets::MODEL_CALL_LIMIT { return Err(e); }
+                        if actor.is_agent() && crate::agent::budgets::is_model_call_limit(&e) { return Err(e); }
                         view.llm_status = "failed".into();
                         view.llm_error = Some(e);
                     }
@@ -710,7 +710,7 @@ pub async fn extract_profile_in_mode(
                             view.llm_status = "ok".into();
                         }
                         Err(e) => {
-                            if actor.is_agent() && e == crate::agent::budgets::MODEL_CALL_LIMIT { return Err(e); }
+                            if actor.is_agent() && crate::agent::budgets::is_model_call_limit(&e) { return Err(e); }
                             view.llm_status = "failed".into();
                             view.llm_error = Some(e);
                         }

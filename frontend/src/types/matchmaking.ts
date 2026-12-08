@@ -930,7 +930,9 @@ export interface AgentRun {
   id: number;
   profile_id: string;
   batch_id: string | null;
-  status: 'running' | 'finished' | 'failed' | 'stopped' | 'step_limit' | 'model_call_limit';
+  status: 'running' | 'finished' | 'failed' | 'stopped' | 'step_limit' | 'model_call_limit' | 'introduction_limit' | 'message_limit' | 'interrupted';
+  trigger: string | null;
+  stop_reason: string | null;
   actor: string;
   created_at: string;
   finished_at: string | null;

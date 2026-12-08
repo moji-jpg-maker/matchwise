@@ -197,3 +197,72 @@ production DB trace above was captured with `observe_registration` against a sna
 - `mm_registrations` has no `org_id`; it is single-org like `mm_telegram_links`.
 - Consent text is version 3 (`repo::CONSENT_VERSION`); any stored link at version 2 will re-prompt.
 - `docs/matchmaking/M13_PLAN.md` still lists Phase 3 as planned; this section supersedes it for what is built.
+
+## Phase 4 — trigger-driven scheduler (built, tested and deployed)
+
+**Built:** one additive migration (`migrations/20261207010000_add_agent_triggers.sql`) adds
+`mm_agent_work.reason`, `mm_agent_runs.trigger`, `mm_agent_runs.stop_reason`, the
+`(org_id, profile_id, created_at)` run index, backfills historical stop reasons (`finished` → `idle`,
+otherwise the status) and recreates the match-status trigger with reason `match_status`.
+`scheduler::enqueue(pool, profile_id, Trigger)` is now the only work writer: events bump `generation`
+and replace the reason, while `scan` uses `DO NOTHING`. `note_inbound`, registration completion,
+`enqueue_batch` and the scan all route through it; the dequeue snapshots the current reason into
+`mm_agent_runs.trigger`.
+
+The scan now queues only actionable profiles (unprocessed intake note, pending suggestion, unmatched and
+never-searched, awaiting-outcome match, or a due follow-up). `process_next` applies the per-profile
+rolling-24h run cap and, for `scan`/`retry` only, the cooldown; registration, inbound, batch and
+match-status events bypass cooldown. Non-idle runs keep the item and rewrite its reason to `retry`; an idle
+`finished` run deletes it. `tick_once` runs the same selection query before constructing an HTTP backend.
+
+`list_work.next` and `finish` share one next-action helper. `find_matches` is no longer offered after an
+executed search, so unmatched profiles can become idle. `finish` returns
+`{"finished":false,"reason":"intake_pending"|"work_pending","next":...}` while the current policy would
+execute the next action; a proposed action still allows finishing. Run stop reasons are `idle`,
+`intake_pending`/`work_pending` (step-limit or failure with an executable next action), or the exit cause
+(`stopped`, `step_limit`, `failed`, `model_call_limit`, `introduction_limit`, `message_limit`);
+recovery writes `interrupted`. `Budgets` now carries `model_calls_per_day`,
+`profile_cooldown_minutes`, `profile_runs_per_day`, `follow_up_after_days` and `close_after_days`
+(1200/15/12/3/21), validates day ≥ hour, runs/day ≥ 1 and follow-up < close, and `apply_config` copies all
+five. `reserve_model_call` enforces both hourly and rolling-24h caps and names the exhausted budget.
+`Run`/`AgentRun` expose `trigger` and `stop_reason`, and the runs list shows the stop reason.
+
+**Verified:**
+- `cargo test --offline -p matchwise --lib agent::` → 85 passed, 0 failed, 4 ignored.
+- `cargo test --offline -p matchwise --lib` → 598 passed, 0 failed, 13 ignored.
+- Scripted `phase_zero_scripted` and `phase_three_registration_scripted` are green; both now drive
+  `scan` + `process_next` and assert the first run's trigger and idle stop reason.
+- New scheduler tests cover actionable-only scan, reason coalescing/trigger snapshot, retry retention,
+  cooldown bypass, the run cap, the daily model-cap budget name, stop reasons (idle, step-limit,
+  failure, recovery), finish refusal/allowance and `find_matches` suppression.
+- `cd frontend/src-tauri && cargo build --release --bin matchwise` succeeded; binary
+  `target/release/matchwise`, SHA-256 `c6b31799239c6327c6377a38ed1681099d9621960f57e19277552d8eb4b893cf`.
+- Production deploy via `packaging/deploy.sh` succeeded: unit stopped, data backed up to
+  `/var/backups/matchwise/data-20261207T172145Z.tar`, previous binary kept at
+  `/var/backups/matchwise/matchwise-20261207T172145Z.bin`, new binary installed, unit restarted,
+  `/healthz` returned `ok`. `open_registration` remained `true`.
+- Journal after restart is clean: migration applied, `recovery: 0 interrupted runs, 0 orphaned work items`,
+  daemon ready and Telegram bot `@mmatchwise_bot` running.
+- `matchwise doctor --deep` (with the service env): 7 ok, 0 warnings, 0 failed (config, database with 38
+  migrations, disk, model HTTP 200, telegram `getMe`, admin chat delivery, clock).
+
+**Live production observation (two human-driven test chats, 2026-12-07 18:42–19:06 UTC):** the two prior
+test accounts were wiped first (fresh backup `/var/backups/matchwise/data-20261207T180857Z.tar`), then both
+chats registered fresh through `@mmatchwise_bot`. Registration completion enqueued `registration` and the
+scheduler started the runs with no manual invocation:
+- run 86 (`registration`) searched with no candidate yet and ended `idle`;
+- run 87 (`registration`) found the other profile (score 80), created match `fb7d1d36`, analysed it, moved
+  `recommended → reviewed → approved → introduction_proposed`, and ended `idle` (12 model calls);
+- the introduction and `both_interested` messages were delivered; both candidates accepted, moving the match
+  to `contact_exchanged`;
+- status changes produced runs 88–91 with `trigger=match_status`, all `idle`;
+- an inbound report ("We met for the first time yesterday") produced run 92 with `trigger=inbound`, which
+  recorded `outcome=first_meeting` (`outcome_by=agent:92`) and ended `idle`.
+Both profiles' work queues drained to empty. The agent's attempt to transition the match to `closed` was
+denied by policy/invariant (`policy_or_invariant_denied`); closing remains the matchmaker's/Phase 5 action.
+One registration UX gap surfaced: finishing a near-complete profile through `/edit` fills the field but does
+not finalize the registration; a subsequent `/start` runs `begin_wizard → complete()` and finalizes it.
+Follow-up and close day values are stored in policy but consumed only in Phase 5. Manual `run`/`run_batch`
+still bypass cooldown and the per-profile run cap, as intended, but not model-call budgets. A binary rollback
+after this policy shape requires restoring the pre-deploy data backup
+(`/var/backups/matchwise/data-20261207T172145Z.tar`).
