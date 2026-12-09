@@ -1,6 +1,6 @@
 'use client';
 
-import { fieldLabel } from '@/lib/field-label';
+import { fieldLabel, optionLabel } from '@/lib/field-label';
 import React from 'react';
 import { Plus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -101,7 +101,7 @@ export function RecordsInput({ defs, entries, entryLabel, addLabel, onChange }: 
                     >
                       <option value="">{t('profile.notSet')}</option>
                       {kindOptions(d.kind).map((o) => (
-                        <option key={o} value={o}>{o.replace(/_/g, ' ')}</option>
+                        <option key={o} value={o}>{optionLabel(d, o, locale)}</option>
                       ))}
                     </select>
                   )}

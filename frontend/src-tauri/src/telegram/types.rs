@@ -30,6 +30,18 @@ pub struct Message {
     /// Photos sent together (an album) share this id and arrive as one update each.
     #[serde(default)]
     pub media_group_id: Option<String>,
+    /// A phone number the person shared with the bot through a contact button.
+    #[serde(default)]
+    pub contact: Option<Contact>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Contact {
+    pub phone_number: String,
+    #[serde(default)]
+    pub user_id: Option<i64>,
+    #[serde(default)]
+    pub first_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +105,19 @@ pub struct InlineButton {
 
 pub type Keyboard = Vec<Vec<InlineButton>>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyKeyboardButton {
+    pub text: String,
+    #[serde(default)]
+    pub request_contact: bool,
+}
+
+pub type ReplyKeyboard = Vec<Vec<ReplyKeyboardButton>>;
+
+pub fn contact_button(text: impl Into<String>) -> ReplyKeyboard {
+    vec![vec![ReplyKeyboardButton { text: text.into(), request_contact: true }]]
+}
+
 pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton {
     InlineButton { text: text.into(), callback_data: data.into() }
 }
@@ -101,10 +126,17 @@ pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
+    /// A message with a reply keyboard whose single button shares the person's phone number.
+    RequestContact { chat_id: i64, text: String, button_text: String },
+    /// A message that also removes an earlier reply keyboard (for example the phone-sharing button).
+    RemoveKeyboard { chat_id: i64, text: String },
     /// Stop the spinner on a tapped button, optionally with a short toast.
     AnswerCallback { id: String, text: Option<String> },
     /// Replace (Some) or remove (None) the buttons of an earlier message.
     EditMarkup { chat_id: i64, message_id: i64, keyboard: Option<Keyboard> },
+    /// Send a profile's photos before an introduction card or preview. The worker resolves the ids against the
+    /// photo table and the local store.
+    SendPhotos { chat_id: i64, profile_id: String, photo_ids: Vec<String> },
 }
 
 impl Reply {
@@ -113,5 +145,14 @@ impl Reply {
     }
     pub fn with_keyboard(chat_id: i64, text: impl Into<String>, keyboard: Keyboard) -> Reply {
         Reply::Send { chat_id, text: text.into(), keyboard: Some(keyboard) }
+    }
+    pub fn request_contact(chat_id: i64, text: impl Into<String>, button_text: impl Into<String>) -> Reply {
+        Reply::RequestContact { chat_id, text: text.into(), button_text: button_text.into() }
+    }
+    pub fn remove_keyboard(chat_id: i64, text: impl Into<String>) -> Reply {
+        Reply::RemoveKeyboard { chat_id, text: text.into() }
+    }
+    pub fn photos(chat_id: i64, profile_id: impl Into<String>, photo_ids: Vec<String>) -> Reply {
+        Reply::SendPhotos { chat_id, profile_id: profile_id.into(), photo_ids }
     }
 }

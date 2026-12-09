@@ -23,7 +23,7 @@ pub fn now_str() -> String {
 /// version 1. Version 3 adds self-registration and says plainly that a model provider may process redacted profile
 /// data and that other candidates only ever see an approved introduction card. A link on an older version is asked
 /// again, and nothing is stored from it until it agrees.
-pub const CONSENT_VERSION: i64 = 3;
+pub const CONSENT_VERSION: i64 = 4;
 pub const INVITE_HOURS: i64 = 48;
 pub const MAX_FAILED_CODES: i64 = 5;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789"; // no 0/O, 1/I/L, U
@@ -387,6 +387,8 @@ pub struct OutboxRow {
     pub kind: String,
     pub text: String,
     pub keyboard: Option<Keyboard>,
+    pub media: Vec<String>,
+    pub media_sent_at: Option<String>,
     pub match_id: Option<String>,
     pub attempts: i64,
     pub status: String,
@@ -397,6 +399,10 @@ pub struct OutboxRow {
 
 fn row_to_outbox(r: &sqlx::sqlite::SqliteRow) -> Result<OutboxRow, sqlx::Error> {
     let kb: Option<String> = r.get("keyboard");
+    let media: Vec<String> = r
+        .get::<Option<String>, _>("media")
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
     Ok(OutboxRow {
         id: r.get("id"),
         actor: r.get("actor"),
@@ -404,6 +410,8 @@ fn row_to_outbox(r: &sqlx::sqlite::SqliteRow) -> Result<OutboxRow, sqlx::Error> 
         kind: r.get("kind"),
         text: r.get("text"),
         keyboard: kb.map(|k| serde_json::from_str(&k).map_err(|e| bad(e.to_string()))).transpose()?,
+        media,
+        media_sent_at: r.get("media_sent_at"),
         match_id: r.get("match_id"),
         attempts: r.get("attempts"),
         status: r.get("status"),
@@ -413,20 +421,54 @@ fn row_to_outbox(r: &sqlx::sqlite::SqliteRow) -> Result<OutboxRow, sqlx::Error> 
     })
 }
 
-const OUTBOX_COLS: &str = "id, actor, profile_id, kind, text, keyboard, match_id, attempts, status, created_at, sent_at, last_error";
+const OUTBOX_COLS: &str = "id, actor, profile_id, kind, text, keyboard, media, media_sent_at, match_id, attempts, status, created_at, sent_at, last_error";
 
 pub async fn enqueue(pool: &SqlitePool, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>) -> Result<i64, sqlx::Error> {
     let mut connection = pool.acquire().await?;
     enqueue_on_as(&mut connection, matchmaking_core::autonomy::Actor::System, profile_id, kind, text, keyboard, match_id).await
 }
 
+/// Queue a message that first sends the profile's photos (by id) and then the text.
+pub async fn enqueue_with_media(pool: &SqlitePool, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>, media: &[String]) -> Result<i64, sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    enqueue_on_as_with_media(&mut connection, matchmaking_core::autonomy::Actor::System, profile_id, kind, text, keyboard, match_id, media).await
+}
+
 pub(crate) async fn enqueue_on_as(connection: &mut sqlx::SqliteConnection, actor: matchmaking_core::autonomy::Actor, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>) -> Result<i64, sqlx::Error> {
+    enqueue_on_as_with_media(connection, actor, profile_id, kind, text, keyboard, match_id, &[]).await
+}
+
+pub(crate) async fn enqueue_on_as_with_media(
+    connection: &mut sqlx::SqliteConnection,
+    actor: matchmaking_core::autonomy::Actor,
+    profile_id: &str,
+    kind: &str,
+    text: &str,
+    keyboard: Option<&Keyboard>,
+    match_id: Option<&str>,
+    media: &[String],
+) -> Result<i64, sqlx::Error> {
     let now = now_str();
     let kb = keyboard.map(|k| serde_json::to_string(k)).transpose().map_err(|e| bad(e.to_string()))?;
-    let r = sqlx::query("INSERT INTO mm_outbox (profile_id, kind, text, keyboard, match_id, status, attempts, next_attempt_at, created_at, actor) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)")
-        .bind(profile_id).bind(kind).bind(text).bind(kb).bind(match_id).bind(&now).bind(&now).bind(actor.as_text())
+    let media = if media.is_empty() { None } else { Some(serde_json::to_string(media).map_err(|e| bad(e.to_string()))?) };
+    let r = sqlx::query("INSERT INTO mm_outbox (profile_id, kind, text, keyboard, media, match_id, status, attempts, next_attempt_at, created_at, actor) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)")
+        .bind(profile_id).bind(kind).bind(text).bind(kb).bind(media).bind(match_id).bind(&now).bind(&now).bind(actor.as_text())
         .execute(connection).await?;
     Ok(r.last_insert_rowid())
+}
+
+/// Record that the queued photos have gone out, so a retry only sends the text.
+pub async fn mark_media_sent(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE mm_outbox SET media_sent_at = ? WHERE id = ?").bind(now_str()).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// The profile's photos that can be shared, in display order. Failed photos are never introduced.
+pub async fn shareable_photo_ids(pool: &SqlitePool, profile_id: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM mm_profile_photos WHERE profile_id = ? AND status != 'failed' ORDER BY position, created_at")
+        .bind(profile_id)
+        .fetch_all(pool)
+        .await
 }
 
 pub async fn due(pool: &SqlitePool, limit: i64) -> Result<Vec<OutboxRow>, sqlx::Error> {

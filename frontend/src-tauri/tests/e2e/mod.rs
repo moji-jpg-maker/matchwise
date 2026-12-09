@@ -44,7 +44,7 @@ impl Bot {
     fn enqueue(&self, chat: i64, text: &str, callback: Option<(i64, &str)>) -> i64 {
         let mut wire = self.wire.lock().unwrap();
         let id = wire.updates.len() as i64 + 1;
-        let from = json!({"id":chat,"is_bot":false,"language_code":"en"});
+        let from = json!({"id":chat,"is_bot":false,"language_code":"en","username":format!("user{chat}")});
         let address = json!({"id":chat,"type":"private"});
         wire.updates.push(match callback {
             Some((message_id, data)) => json!({"update_id":id,"callback_query":{
@@ -72,7 +72,12 @@ impl Bot {
                                 .flatten()
                                 .filter_map(Json::as_array)
                                 .flatten()
-                                .any(|button| button["callback_data"] == data)
+                                .any(|button| {
+                                    let tail = data.strip_prefix("edit:").unwrap_or(data);
+                                    button["callback_data"]
+                                        .as_str()
+                                        .map_or(false, |actual| actual == data || actual.ends_with(&format!(":{tail}")))
+                                })
                         {
                             return index as i64 + 1;
                         }
@@ -573,45 +578,46 @@ fn registration_answers() -> Vec<(&'static str, Value)> {
     vec![
         ("full_name", Value::Text("Sara Karimi".into())),
         ("gender", Value::Text("female".into())),
-        ("age", Value::Num(29.0)),
         ("date_of_birth", Value::Text("1995-01-01".into())),
+        ("province", Value::Text("Fars".into())),
+        ("city", Value::Text("Shiraz".into())),
+        ("birth_province", Value::Text("Fars".into())),
+        ("birth_city", Value::Text("Shiraz".into())),
+        ("family_origin", Value::Text("Shiraz".into())),
+        ("phone", Value::Text("09123456789".into())),
         ("height_cm", Value::Num(165.0)),
         ("weight_kg", Value::Num(60.0)),
-        ("birthplace", Value::Text("Shiraz".into())),
-        ("city", Value::Text("Shiraz".into())),
-        ("province", Value::Text("Fars".into())),
-        ("family_origin", Value::Text("Shiraz".into())),
-        ("education", Value::Text("master".into())),
-        ("occupation", Value::Text("Engineer".into())),
-        ("employment_status", Value::Text("employed".into())),
-        ("financial_situation", Value::Text("stable".into())),
-        ("religion", Value::Text("Islam".into())),
-        ("religiosity", Value::Text("moderate".into())),
         ("marital_status", Value::Text("never_married".into())),
         ("has_children", Value::Bool(false)),
-        ("children_count", Value::Num(0.0)),
         ("accepts_children", Value::Bool(true)),
         ("siblings_count", Value::Num(2.0)),
         ("father_occupation", Value::Text("Teacher".into())),
         ("mother_occupation", Value::Text("Nurse".into())),
+        ("education", Value::Text("master".into())),
+        ("employment_status", Value::Text("employed".into())),
+        ("occupation", Value::Text("Engineer".into())),
+        ("financial_situation", Value::Text("stable".into())),
+        ("religion", Value::Text("Islam".into())),
+        ("religiosity", Value::Text("moderate".into())),
         ("smoking", Value::Text("never".into())),
         ("health_notes", Value::Text("None".into())),
         ("lifestyle_notes", Value::Text("Active".into())),
         ("about", Value::Text("I love hiking.".into())),
-        ("telegram_username", Value::Text("sara_k".into())),
-        ("phone", Value::Text("09123456789".into())),
     ]
 }
 
 /// Drive one chat through the whole wizard on the fake bot.
 async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
     wait_update(pool, bot.enqueue(chat, "/start", None)).await;
-    let message = bot.button(chat, "reg:lang:en").await;
-    wait_update(pool, bot.enqueue(chat, "", Some((message, "reg:lang:en")))).await;
     let (message, challenge) = bot.button_prefix(chat, "reg:human:").await;
     wait_update(pool, bot.enqueue(chat, "", Some((message, &challenge)))).await;
     let message = bot.button(chat, "reg:consent:y").await;
     wait_update(pool, bot.enqueue(chat, "", Some((message, "reg:consent:y")))).await;
+
+    // A photo is required for completion; give the draft one directly.
+    let profile_id: String = sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap();
+    sqlx::query("INSERT INTO mm_profile_photos (id, profile_id, org_id, mime, size_bytes, position, source, status, created_at) VALUES (?, ?, 'default', 'image/jpeg', 10, 0, 'upload', 'ready', ?)")
+        .bind(format!("photo-{chat}")).bind(&profile_id).bind(telegram_repo::now_str()).execute(pool).await.unwrap();
 
     let registry = MmRepository::registry(pool).await.unwrap();
     for (key, value) in registration_answers() {
@@ -641,6 +647,11 @@ async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
             }
         }
     }
+    // The optional partner-preference section is skipped, then the review gate is confirmed explicitly.
+    let message = bot.button(chat, "edit:skipsec").await;
+    wait_update(pool, bot.enqueue(chat, "", Some((message, "edit:skipsec")))).await;
+    let message = bot.button(chat, "edit:finish").await;
+    wait_update(pool, bot.enqueue(chat, "", Some((message, "edit:finish")))).await;
     sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ? AND state = 'complete'")
         .bind(chat)
         .fetch_one(pool)

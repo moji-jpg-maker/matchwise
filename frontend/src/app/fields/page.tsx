@@ -88,6 +88,10 @@ export default function FieldsPage() {
 
   const save = async () => {
     if (!draft) return;
+    if (!draft.existing && !draft.labelFa.trim()) {
+      toast.error(t('fields.labelFaRequired'));
+      return;
+    }
     setSaving(true);
     try {
       await invoke('mm_save_field', {

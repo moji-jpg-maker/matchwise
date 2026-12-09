@@ -65,7 +65,7 @@ fn siblings_are_summed_not_concatenated() {
 fn education_longest_match_wins() {
     assert_eq!(value("کارشناسی ارشد مهندسی", "education"), txt("master"));
     assert_eq!(value("کارشناسی مهندسی", "education"), txt("bachelor"));
-    assert_eq!(value("فوق دیپلم", "education"), txt("other"));
+    assert_eq!(value("فوق دیپلم", "education"), txt("associate"));
     assert_eq!(value("دیپلم", "education"), txt("diploma"));
     assert_eq!(value("PhD in physics", "education"), txt("doctorate"));
 }
@@ -216,7 +216,16 @@ fn a_completion_date_is_not_read_as_a_date_of_birth() {
 #[test]
 fn labelled_lines_for_each_custom_field_kind() {
     let mut reg = default_registry();
-    let def = |key: &str, kind: FieldKind| FieldDef { key: key.into(), label: key.replace('_', " "), label_fa: None, kind, sensitive: false, required: false };
+    let def = |key: &str, kind: FieldKind| FieldDef {
+        key: key.into(),
+        label: key.replace('_', " "),
+        label_fa: None,
+        option_labels_fa: None,
+        kind,
+        derived: false,
+        sensitive: false,
+        required: false,
+    };
     reg.register(def("siblings", FieldKind::Number));
     reg.register(def("owns_car", FieldKind::Bool));
     reg.register(def("diet", FieldKind::Choice(vec!["vegan".into(), "omnivore".into()])));

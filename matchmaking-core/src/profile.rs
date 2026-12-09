@@ -54,6 +54,10 @@ pub enum Value {
 pub struct Entry {
     pub value: Value,
     pub source: Provenance,
+    /// The text exactly as the candidate typed it (or the label of the button they tapped). `None` when the
+    /// value was written by a matchmaker or the app, so a plain `set` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
 }
 
 /// A profile is a bag of registry-defined fields, not a fixed table row.
@@ -80,8 +84,25 @@ impl Profile {
                 return false;
             }
         }
-        self.fields.insert(key.to_string(), Entry { value, source });
+        self.fields.insert(key.to_string(), Entry { value, source, raw: None });
         true
+    }
+
+    /// Set a field while remembering the exact text the candidate typed. A blank raw string is treated as absent.
+    pub fn set_with_raw(&mut self, key: &str, value: Value, source: Provenance, raw: Option<String>) -> bool {
+        if let Some(existing) = self.fields.get(key) {
+            if source.rank() < existing.source.rank() {
+                return false;
+            }
+        }
+        let raw = raw.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        self.fields.insert(key.to_string(), Entry { value, source, raw });
+        true
+    }
+
+    /// The exact text the candidate typed for a field, when it was recorded.
+    pub fn raw(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).and_then(|e| e.raw.as_deref()).filter(|r| !r.trim().is_empty())
     }
 
     /// Drop a field. Only for undoing an agent's own write; a person's edit goes through `set`.
@@ -131,6 +152,9 @@ impl Profile {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionContext {
     pub big5_applies: bool,
+    /// How many usable photos the profile has. Every profile needs at least one.
+    #[serde(default)]
+    pub photo_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +268,11 @@ fn age_from_dob(dob: &str, today: (i32, u32, u32)) -> Option<i32> {
     Some(age)
 }
 
+/// The age a stored ISO birth date implies today, or `None` if the date is not a real past date.
+pub fn age_from_date(dob: &str) -> Option<i32> {
+    age_from_dob(dob, today())
+}
+
 fn today() -> (i32, u32, u32) {
     // No chrono dependency in this crate; use the system clock via std.
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -295,8 +324,8 @@ fn check_scalar(key: &str, def: &crate::field::FieldDef, v: &Value, is_child: bo
             let n = *n;
             match key {
                 "age" if is_child => {
-                    // A child's age is a non-negative whole number, not the adult 18–120 range.
-                    if !is_integer(n) || !(0.0..=120.0).contains(&n) {
+                    // A child's age is a whole number in a plausible range, not the adult 18–120 range.
+                    if !is_integer(n) || !(0.0..=60.0).contains(&n) {
                         FieldCheck::Issue(CompletionIssueKind::Invalid, None)
                     } else {
                         FieldCheck::Filled
@@ -317,7 +346,7 @@ fn check_scalar(key: &str, def: &crate::field::FieldDef, v: &Value, is_child: bo
                     }
                 }
                 "siblings_count" => {
-                    if !is_integer(n) || !(0.0..=30.0).contains(&n) {
+                    if !is_integer(n) || !(0.0..=20.0).contains(&n) {
                         FieldCheck::Issue(CompletionIssueKind::Invalid, None)
                     } else {
                         FieldCheck::Filled
@@ -330,8 +359,29 @@ fn check_scalar(key: &str, def: &crate::field::FieldDef, v: &Value, is_child: bo
                         FieldCheck::Filled
                     }
                 }
-                "height_cm" | "weight_kg" => {
-                    if n <= 0.0 {
+                "height_cm" => {
+                    if !(120.0..=230.0).contains(&n) {
+                        FieldCheck::Issue(CompletionIssueKind::Invalid, None)
+                    } else {
+                        FieldCheck::Filled
+                    }
+                }
+                "weight_kg" => {
+                    if !(30.0..=250.0).contains(&n) {
+                        FieldCheck::Issue(CompletionIssueKind::Invalid, None)
+                    } else {
+                        FieldCheck::Filled
+                    }
+                }
+                "partner_age_min" | "partner_age_max" => {
+                    if !is_integer(n) || !(18.0..=80.0).contains(&n) {
+                        FieldCheck::Issue(CompletionIssueKind::Invalid, None)
+                    } else {
+                        FieldCheck::Filled
+                    }
+                }
+                "partner_height_min" | "partner_height_max" => {
+                    if !(120.0..=230.0).contains(&n) {
                         FieldCheck::Issue(CompletionIssueKind::Invalid, None)
                     } else {
                         FieldCheck::Filled
@@ -396,6 +446,10 @@ impl Profile {
             Some(Value::Bool(b)) => Some(*b),
             _ => None,
         };
+        let employment = match self.get("employment_status") {
+            Some(Value::Text(t)) => Some(t.as_str()),
+            _ => None,
+        };
         let child_rows: Vec<BTreeMap<String, Value>> = match self.get("children") {
             Some(Value::Records(rows)) => rows.clone(),
             _ => vec![],
@@ -410,6 +464,8 @@ impl Profile {
                 has_children == Some(true) || !child_rows.is_empty()
             } else if is_big5(key) {
                 context.big5_applies || any_big5_stored
+            } else if key == "occupation" {
+                !matches!(employment, Some("unemployed" | "student" | "not_applicable"))
             } else {
                 true
             };
@@ -500,7 +556,14 @@ impl Profile {
             }
         }
 
-        let completeness = if applicable == 0 { None } else { Some(filled as f64 / applicable as f64) };
+        // A photo is required for every profile, independently of the field registry.
+        applicable += 1;
+        if context.photo_count == 0 {
+            issues.push(CompletionIssue::new("photos", CompletionIssueKind::Missing, None));
+        } else {
+            filled += 1;
+        }
+        let completeness = Some(filled as f64 / applicable as f64);
         CompletionReport { applicable, filled, completeness, issues }
     }
 }

@@ -18,7 +18,7 @@ use crate::mm::match_repo::{MatchRepo, MatchRow};
 use crate::mm::repository::{MmRepository, StoredProfile};
 use matchmaking_core::{
     describe_preference_for, first_name_for, first_name_opt, localize_digits, validate_preference_for, Condition, ConditionOp, FieldDef, FieldKind,
-    FieldRegistry, Interest, Locale, MatchStatus, Preference, Profile, Provenance, Strength, Value,
+    FieldRegistry, Interest, Locale, MatchStatus, Preference, Profile, Provenance, Strength, TransitionContext, TransitionRequest, Value,
 };
 use serde_json::{json, Value as Json};
 use sqlx::SqlitePool;
@@ -61,6 +61,11 @@ fn pretty(s: &str) -> String {
     s.replace('_', " ")
 }
 
+/// Human wording for one stored option key, using the field's Persian labels when it has them.
+fn option_label(def: &FieldDef, option: &str, loc: Locale) -> String {
+    def.option_label_for(option, loc)
+}
+
 fn num(loc: Locale, value: impl std::fmt::Display) -> String {
     localize_digits(loc, &value.to_string())
 }
@@ -69,7 +74,7 @@ fn greeting_name(profile: &Profile, loc: Locale) -> String {
     first_name_opt(profile, true).unwrap_or_else(|| loc.pick("there", "دوست عزیز").to_string())
 }
 
-fn normalize_digits(text: &str) -> String {
+pub(super) fn normalize_digits(text: &str) -> String {
     text.chars()
         .filter_map(|ch| match ch {
             '۰'..='۹' => char::from_digit(ch as u32 - '۰' as u32, 10),
@@ -159,6 +164,13 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
         };
         return Ok(if speak { vec![reply] } else { vec![] });
     }
+    if let Some(contact) = msg.contact.as_ref() {
+        return match existing {
+            None => Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))]),
+            Some(link) if !link.consented => Ok(vec![consent_prompt(chat_id, loc)]),
+            Some(link) => contact_message(pool, &link, contact).await,
+        };
+    }
     let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(vec![Reply::text(chat_id, loc.pick("I can only read text messages for now.", "فعلاً فقط پیام‌های متنی را می‌توانم بخوانم."))]);
     };
@@ -173,6 +185,80 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
         Some(link) if !link.consented => awaiting_consent(pool, &link, text).await,
         Some(link) => linked(pool, &link, text).await,
     }
+}
+
+/// Turn a shared or typed number into E.164. A leading 0 is read as an Iranian mobile number.
+pub(super) fn to_e164(raw: &str) -> Option<String> {
+    let text = normalize_digits(raw.trim());
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return None;
+    }
+    if text.starts_with('+') {
+        Some(format!("+{digits}"))
+    } else if let Some(rest) = digits.strip_prefix("00") {
+        Some(format!("+{rest}"))
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        Some(format!("+98{rest}"))
+    } else {
+        Some(format!("+{digits}"))
+    }
+}
+
+/// A typed phone number as E.164, only when it is a valid Iranian mobile (`09xxxxxxxxx`, eleven digits).
+pub(super) fn typed_phone(raw: &str) -> Option<String> {
+    let text = normalize_digits(raw.trim());
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    let national = if let Some(rest) = digits.strip_prefix("0098") {
+        rest.to_string()
+    } else if let Some(rest) = digits.strip_prefix("98") {
+        rest.to_string()
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        rest.to_string()
+    } else {
+        digits.clone()
+    };
+    if national.len() != 10 || !national.starts_with('9') {
+        return None;
+    }
+    Some(format!("+98{national}"))
+}
+
+/// Store a phone number the person shared through Telegram's contact button, and continue the wizard when it was
+/// waiting for exactly this field.
+async fn contact_message(pool: &SqlitePool, link: &Link, contact: &super::types::Contact) -> R {
+    let chat_id = link.chat_id;
+    let loc = link.locale;
+    // Only a number the person shared for themselves is accepted; a forwarded contact is not.
+    if contact.user_id != Some(chat_id) {
+        return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
+    }
+    let Some(phone) = to_e164(&contact.phone_number) else {
+        return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
+    };
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    if reg.validate_value_for("phone", &Value::Text(phone.clone()), loc).is_err() {
+        return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
+    }
+    let actor = edit_actor(pool, chat_id).await?;
+    let saved = match save_answer_as(pool, link, &reg, "phone", Value::Text(phone.clone()), actor, Some(contact.phone_number.clone())).await? {
+        SaveOutcome::Saved => render::answer_echo(loc, reg.get("phone").map(|d| d.label_for(loc)).unwrap_or("phone"), &phone),
+        SaveOutcome::Refused(msg) => return Ok(vec![Reply::text(chat_id, msg)]),
+        SaveOutcome::Invalid(e) => return Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&e)))]),
+    };
+    if let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? {
+        if state_str(&st, "current").as_deref() == Some("phone") {
+            return match state_str(&st, "flow").as_deref() {
+                Some("register") => {
+                    let out = vec![Reply::remove_keyboard(chat_id, saved)];
+                    super::registration::advance_with_note(pool, link, &reg, &st, out, None).await
+                }
+                Some("edit") => advance_edit(pool, link, &reg, &st, vec![Reply::text(chat_id, saved)]).await,
+                _ => Ok(vec![Reply::text(chat_id, saved)]),
+            };
+        }
+    }
+    Ok(vec![Reply::remove_keyboard(chat_id, saved)])
 }
 
 /// Store a photo sent by someone who is linked and has agreed to the notice, and reply as their matchmaker will.
@@ -219,6 +305,15 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
         // The inbox shows one line per album, not one per photo, and only for a photo that was kept.
         if repo::first_kept_of_album(chat_id, msg.media_group_id.as_deref()) {
             repo::add_message(pool, &link.profile_id, "in", render::photo_inbox_marker(), None).await.map_err(err)?;
+        }
+    }
+    // During the registration photo step, a received photo unlocks the Continue button.
+    if super::registration::collecting(pool, chat_id).await.map_err(err)? {
+        if let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? {
+            if state_str(&st, "step").as_deref() == Some("photo") {
+                let kb = vec![vec![button(render::registration_photo_continue_button(loc), "reg:photo:done")]];
+                return say(Reply::with_keyboard(chat_id, render::registration_photo_prompt(loc, true), kb));
+            }
         }
     }
     say(Reply::text(chat_id, render::photo_received_text(loc)))
@@ -472,7 +567,41 @@ async fn open_match(pool: &SqlitePool, link: &Link, m: &MatchRow) -> R {
     if !awaiting {
         text.push_str(&format!("\n{}: {}", loc.pick("Status", "وضعیت"), render::friendly_status(loc, m.status, mine != Interest::Unknown, &card.title)));
     }
-    Ok(vec![if awaiting { Reply::with_keyboard(link.chat_id, text, notify::intro_keyboard(loc, &m.id)) } else { Reply::text(link.chat_id, text) }])
+    let keyboard = if awaiting {
+        Some(notify::intro_keyboard(loc, &m.id))
+    } else if matches!(
+        m.status,
+        MatchStatus::ContactExchanged | MatchStatus::Conversation | MatchStatus::Meeting | MatchStatus::Feedback
+    ) {
+        Some(outcome_keyboard(loc, &m.id))
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    let photos = repo::shareable_photo_ids(pool, &other).await.map_err(err)?;
+    if !photos.is_empty() {
+        out.push(Reply::photos(link.chat_id, other.clone(), photos));
+    }
+    out.push(match keyboard {
+        Some(kb) => Reply::with_keyboard(link.chat_id, text, kb),
+        None => Reply::text(link.chat_id, text),
+    });
+    Ok(out)
+}
+
+/// The four states a person can report after an introduction has been delivered. Each is a lifecycle move and is
+/// checked before it is recorded; an illegal move answers with an explanation rather than failing silently.
+pub(super) fn outcome_keyboard(loc: Locale, match_id: &str) -> Keyboard {
+    vec![
+        vec![
+            button(loc.pick("We met", "آشنا شدیم"), format!("outcome:met:{match_id}")),
+            button(loc.pick("Not interested", "علاقه‌ای ندارم"), format!("outcome:no:{match_id}")),
+        ],
+        vec![
+            button(loc.pick("In conversation", "در حال گفتگو"), format!("outcome:talking:{match_id}")),
+            button(loc.pick("We reached a conclusion", "به نتیجه رسیدیم"), format!("outcome:done:{match_id}")),
+        ],
+    ]
 }
 
 async fn show_status(pool: &SqlitePool, link: &Link) -> R {
@@ -624,25 +753,27 @@ pub(super) fn editable(def: &FieldDef) -> bool {
 /// Big Five applicability for one profile, from any questionnaire response targeting a Big Five field.
 pub(super) async fn completion_ctx(pool: &SqlitePool, profile_id: &str) -> Result<matchmaking_core::CompletionContext, String> {
     let ids = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
-    Ok(matchmaking_core::CompletionContext { big5_applies: ids.contains(profile_id) })
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+    Ok(matchmaking_core::CompletionContext {
+        big5_applies: ids.contains(profile_id),
+        photo_count: photos.get(profile_id).copied().unwrap_or(0),
+    })
 }
 
-/// Required fields that still need work, in registry order, filtered to what the bot can edit.
-pub(super) fn editable_queue(profile: &Profile, reg: &FieldRegistry, ctx: &matchmaking_core::CompletionContext) -> Vec<String> {
-    let report = profile.completion_report(reg, ctx);
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = vec![];
-    for issue in report.issues {
-        if seen.insert(issue.field.clone()) && reg.get(&issue.field).map_or(false, editable) {
-            out.push(issue.field);
-        }
-    }
-    out
-}
-
-fn child_state(flow: &str, queue: Vec<String>, rows: &[std::collections::BTreeMap<String, Value>], row: usize, sub: usize, count: usize) -> Json {
+fn child_state(
+    flow: &str,
+    queue: Vec<String>,
+    rows: &[std::collections::BTreeMap<String, Value>],
+    row: usize,
+    sub: usize,
+    count: usize,
+    section: Json,
+    sections: Json,
+) -> Json {
     json!({
         "flow": flow,
+        "section": section,
+        "sections": sections,
         "queue": queue,
         "current": "children",
         "child": {
@@ -664,7 +795,7 @@ fn ask_child_field(chat_id: i64, loc: Locale, parent: &FieldDef, sub: &FieldDef,
     match &sub.kind {
         FieldKind::Choice(opts) => {
             text.push_str(loc.pick("Choose one:", "یکی را انتخاب کنید:"));
-            let kb = rows(opts.iter().enumerate().map(|(i, o)| button(pretty(o), format!("edit:c:{i}"))).collect(), 2);
+            let kb = rows(opts.iter().enumerate().map(|(i, o)| button(option_label(sub, o, loc), format!("edit:c:{i}"))).collect(), 2);
             Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::Bool => Reply::with_keyboard(
@@ -683,25 +814,27 @@ fn ask_child_field(chat_id: i64, loc: Locale, parent: &FieldDef, sub: &FieldDef,
     }
 }
 
-/// Begin the staged child-record editor: collect exactly `children_count` complete rows.
+/// Begin the staged child-record editor. The count is derived from the rows, so rows are collected one at a time
+/// and the person is asked whether to add another after each one.
 async fn start_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, queue: Vec<String>) -> R {
     let def = reg.get("children").ok_or("children field missing")?.clone();
     let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
     let p = load_profile(pool, &link.profile_id).await?;
-    let count = match p.profile.get("children_count") {
-        Some(Value::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
-        _ => 0,
-    };
     let mut rows: Vec<std::collections::BTreeMap<String, Value>> = match p.profile.get("children") {
         Some(Value::Records(r)) => r.clone(),
         _ => vec![],
     };
-    rows.resize(count, std::collections::BTreeMap::new());
-    if count == 0 || subs.is_empty() {
-        return advance_after_child(pool, link, reg, flow, queue, vec![]).await;
+    if subs.is_empty() {
+        return advance_after_child(pool, link, reg, flow, queue, json!(0), Json::Null, vec![]).await;
     }
-    repo::set_state(pool, link.chat_id, &child_state(flow, queue, &rows, 0, 0, count)).await.map_err(err)?;
-    Ok(vec![ask_child_field(link.chat_id, link.locale, &def, &subs[0], 0, count)])
+    let row = rows.len();
+    rows.push(std::collections::BTreeMap::new());
+    let count = row + 1;
+    let prev = repo::get_state(pool, link.chat_id).await.map_err(err)?;
+    let section = prev.as_ref().and_then(|s| s.get("section")).cloned().unwrap_or(json!(0));
+    let sections = prev.as_ref().and_then(|s| s.get("sections")).cloned().unwrap_or(Json::Null);
+    repo::set_state(pool, link.chat_id, &child_state(flow, queue, &rows, row, 0, count, section, sections)).await.map_err(err)?;
+    Ok(vec![ask_child_field(link.chat_id, link.locale, &def, &subs[0], row, count)])
 }
 
 /// Record one child sub-field value, then ask the next sub-field or finish the editor.
@@ -722,16 +855,27 @@ async fn apply_child_value(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, 
         next_row += 1;
         next_sub = 0;
     }
-    if next_row >= count {
-        return finish_child_editor(pool, link, reg, st, rows).await;
+    if next_sub == 0 && next_row >= count {
+        // This child is complete. Ask whether there is another one instead of finishing outright.
+        st["child"]["rows"] = serde_json::to_value(&rows).unwrap_or(Json::Null);
+        st["child"]["row"] = json!(next_row);
+        st["child"]["sub"] = json!(0);
+        st["child"]["count"] = json!(next_row + 1);
+        repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
+        return Ok(vec![Reply::with_keyboard(
+            link.chat_id,
+            link.locale.pick("Add another child?", "فرزند دیگری هم هست؟"),
+            vec![vec![
+                button(link.locale.pick("Yes, add another", "بله، یکی دیگر"), "edit:childmore:1"),
+                button(link.locale.pick("No, that is all", "نه، همین‌هاست"), "edit:childmore:0"),
+            ]],
+        )]);
     }
     st["child"]["rows"] = serde_json::to_value(&rows).unwrap_or(Json::Null);
     st["child"]["row"] = json!(next_row);
     st["child"]["sub"] = json!(next_sub);
     repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
-    let mut out = vec![Reply::text(link.chat_id, link.locale.pick("Saved.", "ذخیره شد."))];
-    out.push(ask_child_field(link.chat_id, link.locale, &def, &subs[next_sub], next_row, count));
-    Ok(out)
+    Ok(vec![ask_child_field(link.chat_id, link.locale, &def, &subs[next_sub], next_row, count)])
 }
 
 /// Save all collected child rows atomically and continue the queue.
@@ -760,23 +904,30 @@ async fn finish_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry
     if !p.profile.set("children", value, Provenance::User) {
         return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your matchmaker has already filled this in, so only they can change it.", "مشاورتان قبلاً این را پر کرده است، پس فقط او می‌تواند آن را تغییر دهد."))]);
     }
+    derive_after_save(&mut p.profile, "children");
     MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
     MmRepository::audit_as(pool, actor, "update", "profile", &link.profile_id, Some("children")).await;
     let flow = state_str(&st, "flow").unwrap_or_else(|| "edit".to_string());
     let queue = state_list(&st, "queue");
-    let out = vec![Reply::text(link.chat_id, link.locale.pick("Saved.", "ذخیره شد."))];
-    advance_after_child(pool, link, reg, &flow, queue, out).await
+    let section = st.get("section").cloned().unwrap_or(json!(0));
+    let sections = st.get("sections").cloned().unwrap_or(Json::Null);
+    advance_after_child(pool, link, reg, &flow, queue, section, sections, vec![]).await
 }
 
-async fn advance_after_child(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, mut queue: Vec<String>, out: Vec<Reply>) -> R {
-    if queue.first().map(|k| k == "children").unwrap_or(false) {
-        queue.remove(0);
-    }
-    if flow == "register" {
-        Box::pin(super::registration::next_question(pool, link, reg, queue, out)).await
-    } else {
-        Box::pin(continue_edit_queue(pool, link, reg, queue, out)).await
-    }
+async fn advance_after_child(
+    pool: &SqlitePool,
+    link: &Link,
+    reg: &FieldRegistry,
+    flow: &str,
+    queue: Vec<String>,
+    section: Json,
+    sections: Json,
+    out: Vec<Reply>,
+) -> R {
+    // `advance` removes the current question (`children`) itself; removing it here would skip the next field.
+    let current = queue.first().cloned();
+    let st = json!({"flow": flow, "section": section, "sections": sections, "queue": queue, "current": current, "multi": []});
+    Box::pin(super::registration::advance(pool, link, reg, &st, out)).await
 }
 
 async fn child_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
@@ -797,6 +948,23 @@ async fn child_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str,
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let def = reg.get("children").cloned().ok_or("children field missing")?;
     let FieldKind::Records(subs) = &def.kind else { return Ok(out) };
+    if let Some(flag) = rest.strip_prefix("childmore:") {
+        let mut rows: Vec<std::collections::BTreeMap<String, Value>> =
+            st["child"]["rows"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
+        if flag == "1" {
+            let row = rows.len();
+            rows.push(std::collections::BTreeMap::new());
+            let mut st = st.clone();
+            st["child"]["rows"] = serde_json::to_value(&rows).unwrap_or(Json::Null);
+            st["child"]["row"] = json!(row);
+            st["child"]["sub"] = json!(0);
+            st["child"]["count"] = json!(row + 1);
+            repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
+            out.push(ask_child_field(link.chat_id, link.locale, &def, &subs[0], row, row + 1));
+            return Ok(out);
+        }
+        return finish_child_editor(pool, link, &reg, st, rows).await;
+    }
     let sub = st["child"]["sub"].as_u64().unwrap_or(0) as usize;
     let Some(sd) = subs.get(sub) else { return Ok(out) };
     let value: Option<Value> = match (rest.split_once(':'), &sd.kind) {
@@ -827,82 +995,127 @@ pub(super) async fn maybe_start_children(pool: &SqlitePool, link: &Link, reg: &F
 async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = load_profile(pool, &link.profile_id).await?;
-    let ctx = completion_ctx(pool, &link.profile_id).await?;
-    let queue = editable_queue(&p.profile, &reg, &ctx);
+    // A registration in progress keeps its guided wizard; anything else gets the six-section picker.
+    if p.status == "draft" && super::registration::collecting(pool, link.chat_id).await.map_err(err)? {
+        if let Some(st) = repo::get_state(pool, link.chat_id).await.map_err(err)? {
+            if state_str(&st, "flow").as_deref() == Some("register") {
+                return super::registration::resume(pool, link).await;
+            }
+        }
+        return super::registration::begin_wizard(pool, link).await;
+    }
     let intro = Reply::text(
         link.chat_id,
         link.locale.pick(
-            "Let's complete your profile. You can skip any question, or send /cancel to stop.",
-            "بیایید پروفایل شما را کامل کنیم. می‌توانید هر پرسشی را رد کنید یا برای توقف /cancel را بفرستید.",
+            "Choose a section to edit. You can skip any question, or send /cancel to stop.",
+            "بخشی را برای ویرایش انتخاب کنید. می‌توانید هر پرسشی را رد کنید یا برای توقف /cancel را بفرستید.",
         ),
     );
-    if let Some(replies) = maybe_start_children(pool, link, &reg, "edit", &queue).await? {
-        let mut out = vec![intro];
-        out.extend(replies);
-        return Ok(out);
-    }
-    if let Some(first) = queue.first().cloned() {
-        repo::set_state(pool, link.chat_id, &json!({"flow": "edit", "queue": queue, "current": first, "multi": []})).await.map_err(err)?;
-        let mut out = vec![intro];
-        out.push(ask_field(link.chat_id, link.locale, reg.get(&first).ok_or("field missing")?, &[]));
-        return Ok(out);
-    }
-    // A registration finished through `/edit` must end in the same completion pipeline as the wizard.
-    if p.status == "draft" && super::registration::collecting(pool, link.chat_id).await.map_err(err)? {
-        return super::registration::complete(pool, link, vec![]).await;
-    }
-    // everything required is filled: offer to change anything
-    let buttons: Vec<InlineButton> = reg.defs().filter(|d| editable(d)).take(30).map(|d| button(d.label_for(link.locale).to_string(), format!("edit:f:{}", d.key))).collect();
-    Ok(vec![Reply::with_keyboard(
-        link.chat_id,
-        link.locale.pick("Your profile is complete. What would you like to change?", "پروفایل شما کامل است. چه چیزی را می‌خواهید تغییر دهید؟"),
-        rows(buttons, 2),
-    )])
+    let mut out = vec![intro];
+    out.extend(super::registration::section_menu(pool, link, &reg, vec![]).await?);
+    Ok(out)
 }
 
 pub(super) fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[String]) -> Reply {
-    let mut text = format!("<b>{}</b>\n", render::esc(def.label_for(loc)));
-    if def.sensitive {
-        text.push_str(loc.pick(
-            "This is sensitive information and Telegram will carry it. Skip it if you prefer to tell your matchmaker in person.\n",
-            "این اطلاعات حساس است و از طریق تلگرام منتقل می‌شود. اگر ترجیح می‌دهید حضوری به مشاورتان بگویید، آن را رد کنید.\n",
-        ));
+    ask_field_opts(chat_id, loc, def, selected, None, true, false, None, false, None)
+}
+
+/// The question message. `progress` is the section/question line shown by the guided wizard; `warn_sensitive`
+/// controls the one-per-section warning; `wizard` adds the «قبلی»/«رد کردن» navigation row; `note` is an optional
+/// `✓ label: value` line for the answer just given; `skip_all` adds «همه را رد کن» on the first partner question.
+/// `rev` is the wizard revision token: when set, every button carries it so a tap on an older question is refused.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ask_field_opts(
+    chat_id: i64,
+    loc: Locale,
+    def: &FieldDef,
+    selected: &[String],
+    progress: Option<String>,
+    warn_sensitive: bool,
+    wizard: bool,
+    note: Option<String>,
+    skip_all: bool,
+    rev: Option<&str>,
+) -> Reply {
+    let cb = |data: String| match rev {
+        Some(rev) => format!("edit:{rev}:{data}"),
+        None => format!("edit:{data}"),
+    };
+    let mut text = String::new();
+    if let Some(note) = note {
+        text.push_str(&note);
+        text.push('\n');
     }
-    let skip = button(loc.pick("Skip", "رد کردن"), "edit:skip");
+    if let Some(progress) = progress {
+        text.push_str(&format!("<i>{}</i>\n", render::esc(&progress)));
+    }
+    text.push_str(&format!("<b>{}</b>\n", render::esc(def.label_for(loc))));
+    if warn_sensitive && def.sensitive {
+        text.push_str(loc.pick("Only your matchmaker sees this.\n", "فقط مشاورتان آن را می‌بیند.\n"));
+    }
+    let partner = def.key.starts_with("partner_");
+    let skip = button(if partner { render::not_important_button(loc) } else { loc.pick("Skip", "رد کردن") }, cb("skip".into()));
+    let partner_skip_all = |kb: &mut Keyboard| {
+        if skip_all && partner {
+            kb.push(vec![button(loc.pick("Skip all of these", "همه را رد کن"), cb("skipsec".into()))]);
+        }
+    };
+    let nav = |kb: &mut Keyboard| {
+        if wizard {
+            kb.push(vec![button(render::back_button(loc), cb("back".into())), skip.clone()]);
+        } else {
+            kb.push(vec![skip.clone()]);
+        }
+    };
+    // A short hint only where it helps.
+    let hint = match def.key.as_str() {
+        "date_of_birth" => Some(loc.pick("For example 1370/5/5 or 1991-07-27.", "مثلاً ۱۳۷۰/۵/۵ یا 1991-07-27.")),
+        "height_cm" => Some(loc.pick("In centimetres.", "به سانتی‌متر.")),
+        "partner_age_min" | "partner_height_min" => Some(loc.pick("For example 25 to 32.", "مثلاً ۲۵ تا ۳۲.")),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        text.push_str(&format!("<i>{}</i>\n", render::esc(hint)));
+    }
     match &def.kind {
         FieldKind::Choice(opts) => {
-            text.push_str(loc.pick("Choose one:", "یکی را انتخاب کنید:"));
-            let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(pretty(o), format!("edit:c:{i}"))).collect(), 2);
-            kb.push(vec![skip]);
+            let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(option_label(def, o, loc), cb(format!("c:{i}")))).collect(), 2);
+            partner_skip_all(&mut kb);
+            nav(&mut kb);
             Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::MultiChoice(opts) => {
-            text.push_str(loc.pick("Choose all that apply, then tap Done:", "همه موارد مناسب را انتخاب کنید، سپس «انجام شد» را بزنید:"));
             let mut kb = rows(
                 opts.iter()
                     .enumerate()
-                    .map(|(i, o)| button(format!("{}{}", if selected.contains(o) { "✓ " } else { "" }, pretty(o)), format!("edit:m:{i}")))
+                    .map(|(i, o)| button(format!("{}{}", if selected.contains(o) { "✓ " } else { "" }, option_label(def, o, loc)), cb(format!("m:{i}"))))
                     .collect(),
                 2,
             );
-            kb.push(vec![button(loc.pick("Done", "انجام شد"), "edit:done"), skip]);
+            kb.push(vec![button(loc.pick("Done", "انجام شد"), cb("done".into())), skip.clone()]);
+            partner_skip_all(&mut kb);
+            nav(&mut kb);
             Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::Bool => {
-            text.push_str(loc.pick("Yes or no?", "بله یا خیر؟"));
-            Reply::with_keyboard(chat_id, text, vec![vec![button(loc.pick("Yes", "بله"), "edit:b:1"), button(loc.pick("No", "خیر"), "edit:b:0")], vec![skip]])
+            let mut kb = vec![vec![button(loc.pick("Yes", "بله"), cb("b:1".into())), button(loc.pick("No", "خیر"), cb("b:0".into()))]];
+            partner_skip_all(&mut kb);
+            nav(&mut kb);
+            Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::Number => {
-            text.push_str(loc.pick("Send a number.", "یک عدد بفرستید."));
-            Reply::with_keyboard(chat_id, text, vec![vec![skip]])
+            let mut kb = vec![];
+            partner_skip_all(&mut kb);
+            nav(&mut kb);
+            Reply::with_keyboard(chat_id, text, kb)
         }
         _ => {
-            text.push_str(loc.pick("Type your answer.", "پاسخ خود را بنویسید."));
             let mut kb = vec![];
             if has_not_applicable(&def.key) {
-                kb.push(vec![button(not_applicable_phrase(loc), "edit:na")]);
+                kb.push(vec![button(not_applicable_phrase(loc), cb("na".into()))]);
             }
-            kb.push(vec![skip]);
+            partner_skip_all(&mut kb);
+            nav(&mut kb);
             Reply::with_keyboard(chat_id, text, kb)
         }
     }
@@ -910,8 +1123,8 @@ pub(super) fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[S
 
 /// Free-text fields where "None / not applicable" is a real, storable answer.
 const NOT_APPLICABLE_FIELDS: &[&str] = &[
-    "health_notes", "lifestyle_notes", "birthplace", "province", "family_origin", "financial_situation",
-    "religion", "occupation", "father_occupation", "mother_occupation",
+    "health_notes", "lifestyle_notes", "financial_situation", "religion", "occupation", "father_occupation",
+    "mother_occupation",
 ];
 
 fn has_not_applicable(key: &str) -> bool {
@@ -924,17 +1137,43 @@ fn not_applicable_phrase(loc: Locale) -> &'static str {
 
 pub(super) fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
     let t = text.trim();
+    if def.key == "date_of_birth" {
+        return matchmaking_core::jalaali::parse_date_input(t).map(Value::Text);
+    }
     match &def.kind {
-        FieldKind::Number => parse_number(t).map(Value::Num),
+        FieldKind::Number => parse_number(t).map(|mut n| {
+            // A height typed in metres (`1.79`) is accepted as centimetres.
+            if def.key == "height_cm" && n > 0.0 && n < 10.0 {
+                n *= 100.0;
+            }
+            Value::Num(n)
+        }),
         FieldKind::Text => (t.chars().count() <= 500).then(|| Value::Text(t.to_string())),
         FieldKind::Bool => parse_bool_word(t).map(Value::Bool),
-        FieldKind::Choice(opts) => opts.iter().find(|o| pretty(o).eq_ignore_ascii_case(t) || o.eq_ignore_ascii_case(t)).map(|o| Value::Text(o.clone())),
+        FieldKind::Choice(opts) => opts
+            .iter()
+            .find(|o| {
+                pretty(o).eq_ignore_ascii_case(t)
+                    || o.eq_ignore_ascii_case(t)
+                    || def.option_label_for(o, Locale::Fa).eq_ignore_ascii_case(t)
+                    || def.option_label_for(o, Locale::En).eq_ignore_ascii_case(t)
+            })
+            .map(|o| Value::Text(o.clone())),
         FieldKind::MultiChoice(opts) => {
             let picked: Option<Vec<String>> = t
                 .split([',', '،'])
                 .map(|p| p.trim())
                 .filter(|p| !p.is_empty())
-                .map(|p| opts.iter().find(|o| pretty(o).eq_ignore_ascii_case(p) || o.eq_ignore_ascii_case(p)).cloned())
+                .map(|p| {
+                    opts.iter()
+                        .find(|o| {
+                            pretty(o).eq_ignore_ascii_case(p)
+                                || o.eq_ignore_ascii_case(p)
+                                || def.option_label_for(o, Locale::Fa).eq_ignore_ascii_case(p)
+                                || def.option_label_for(o, Locale::En).eq_ignore_ascii_case(p)
+                        })
+                        .cloned()
+                })
                 .collect();
             picked.filter(|v| !v.is_empty()).map(Value::List)
         }
@@ -950,6 +1189,30 @@ pub(super) fn state_list(st: &Json, key: &str) -> Vec<String> {
     st.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+/// Keep the derived fields in step with their source after an answer. A matchmaker's own value outranks this.
+pub(super) fn derive_after_save(profile: &mut Profile, key: &str) {
+    match key {
+        "date_of_birth" => {
+            if let Some(Value::Text(dob)) = profile.get("date_of_birth").cloned() {
+                if let Some(age) = matchmaking_core::age_from_date(&dob) {
+                    profile.set("age", Value::Num(age as f64), Provenance::User);
+                }
+            }
+        }
+        "children" => {
+            if let Some(Value::Records(rows)) = profile.get("children").cloned() {
+                profile.set("children_count", Value::Num(rows.len() as f64), Provenance::User);
+            }
+        }
+        "has_children" => {
+            if matches!(profile.get("has_children"), Some(Value::Bool(false))) {
+                profile.set("children_count", Value::Num(0.0), Provenance::User);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Who supplied an edit: the candidate while their registration is collecting, otherwise the matchmaker.
 async fn edit_actor(pool: &SqlitePool, chat_id: i64) -> Result<matchmaking_core::autonomy::Actor, String> {
     if super::registration::collecting(pool, chat_id).await.map_err(err)? {
@@ -957,6 +1220,13 @@ async fn edit_actor(pool: &SqlitePool, chat_id: i64) -> Result<matchmaking_core:
     } else {
         Ok(matchmaking_core::autonomy::Actor::Matchmaker)
     }
+}
+
+/// What happened to an answer: it was stored, the matchmaker's value outranks it, or it failed validation.
+pub(super) enum SaveOutcome {
+    Saved,
+    Refused(String),
+    Invalid(String),
 }
 
 /// The same, recording who supplied the value: the matchmaker in the app, or the candidate in the bot.
@@ -967,13 +1237,14 @@ pub(super) async fn save_answer_as(
     key: &str,
     value: Value,
     actor: matchmaking_core::autonomy::Actor,
-) -> Result<Result<String, String>, String> {
+    raw: Option<String>,
+) -> Result<SaveOutcome, String> {
     if let Err(e) = reg.validate_value_for(key, &value, link.locale) {
-        return Ok(Err(e));
+        return Ok(SaveOutcome::Invalid(e));
     }
     let mut p = load_profile(pool, &link.profile_id).await?;
-    if !p.profile.set(key, value, Provenance::User) {
-        return Ok(Ok(link
+    if !p.profile.set_with_raw(key, value, Provenance::User, raw) {
+        return Ok(SaveOutcome::Refused(link
             .locale
             .pick(
                 "Your matchmaker has already filled this in, so only they can change it. I kept it as it is.",
@@ -981,53 +1252,15 @@ pub(super) async fn save_answer_as(
             )
             .to_string()));
     }
+    derive_after_save(&mut p.profile, key);
     MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
     MmRepository::audit_as(pool, actor, "update", "profile", &link.profile_id, Some(key)).await;
-    Ok(Ok(link.locale.pick("Saved.", "ذخیره شد.").to_string()))
+    Ok(SaveOutcome::Saved)
 }
 
 /// Move to the next question, or finish.
 async fn advance_edit(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, out: Vec<Reply>) -> R {
-    let mut queue = state_list(st, "queue");
-    if !queue.is_empty() {
-        queue.remove(0);
-    }
-    continue_edit_queue(pool, link, reg, queue, out).await
-}
-
-async fn continue_edit_queue(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, queue: Vec<String>, mut out: Vec<Reply>) -> R {
-    if let Some(replies) = maybe_start_children(pool, link, reg, "edit", &queue).await? {
-        out.extend(replies);
-        return Ok(out);
-    }
-    if let Some(next) = queue.first().cloned() {
-        repo::set_state(pool, link.chat_id, &json!({"flow": "edit", "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
-        out.push(ask_field(link.chat_id, link.locale, reg.get(&next).ok_or("field missing")?, &[]));
-        return Ok(out);
-    }
-    let p = load_profile(pool, &link.profile_id).await?;
-    // A registration finished through `/edit` must end in the same completion pipeline as the wizard.
-    if p.status == "draft" && super::registration::collecting(pool, link.chat_id).await.map_err(err)? {
-        return super::registration::complete(pool, link, out).await;
-    }
-    repo::clear_state(pool, link.chat_id).await.map_err(err)?;
-    let loc = link.locale;
-    let ctx = completion_ctx(pool, &link.profile_id).await?;
-    let report = p.profile.completion_report(reg, &ctx);
-    out.push(Reply::text(
-        link.chat_id,
-        match report.completeness {
-            Some(c) if c < 1.0 => {
-                let percent = num(loc, (c * 100.0).round());
-                match loc {
-                    Locale::En => format!("Thank you. Your profile is {percent}% complete; send /edit when you are ready to add the rest."),
-                    Locale::Fa => format!("ممنون. پروفایل شما {percent}٪ کامل است؛ هر وقت آماده بودید برای افزودن بقیه /edit را بفرستید."),
-                }
-            }
-            _ => loc.pick("Thank you. Your profile is complete.", "ممنون. پروفایل شما کامل است.").to_string(),
-        },
-    ));
-    Ok(out)
+    super::registration::advance(pool, link, reg, st, out).await
 }
 
 async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
@@ -1044,12 +1277,24 @@ async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
             let Some(key) = state_str(&st, "current") else { return Ok(vec![]) };
             let def = reg.get(&key).ok_or("field missing")?.clone();
             let Some(value) = parse_typed(&def, text) else {
-                return Ok(vec![Reply::text(chat_id, loc.pick("I could not read that.", "نتوانستم این را بخوانم.")), ask_field(chat_id, loc, &def, &state_list(&st, "multi"))]);
+                let message = if key == "date_of_birth" {
+                    render::date_invalid_text(loc)
+                } else if key == "phone" {
+                    render::phone_invalid_text(loc)
+                } else {
+                    loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()
+                };
+                return Ok(vec![Reply::text(chat_id, message), ask_field_opts(chat_id, loc, &def, &state_list(&st, "multi"), None, false, true, None, false, None)]);
             };
             let actor = edit_actor(pool, chat_id).await?;
-            match save_answer_as(pool, link, &reg, &key, value, actor).await? {
-                Err(msg) => Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))), ask_field(chat_id, loc, &def, &[])]),
-                Ok(msg) => advance_edit(pool, link, &reg, &st, vec![Reply::text(chat_id, msg)]).await,
+            match save_answer_as(pool, link, &reg, &key, value.clone(), actor, Some(text.to_string())).await? {
+                SaveOutcome::Invalid(msg) => Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))), ask_field_opts(chat_id, loc, &def, &[], None, false, true, None, false, None)]),
+                SaveOutcome::Refused(msg) => advance_edit(pool, link, &reg, &st, vec![Reply::text(chat_id, msg)]).await,
+                SaveOutcome::Saved => {
+                    let shown = matchmaking_core::display_value_in(&reg, &key, &value, loc).unwrap_or_default();
+                    let echo = Reply::text(chat_id, render::answer_echo(loc, def.label_for(loc), &shown));
+                    advance_edit(pool, link, &reg, &st, vec![echo]).await
+                }
             }
         }
         Some("pref") => pref_text(pool, link, st, text).await,
@@ -1253,7 +1498,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
 
     // Self-service registration buttons are pressed before consent exists, so they run before the consent gate.
     if verb == "reg" {
-        return super::registration::callback(pool, &link, &cb.id, rest).await;
+        return super::registration::callback(pool, &link, &cb.id, rest, message_id).await;
     }
 
     if verb == "lang" {
@@ -1352,6 +1597,50 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
                 None => Ok(vec![toast(&cb.id, unavailable)]),
             }
         }
+        "outcome" => {
+            let Some((code, match_id)) = rest.split_once(':') else { return Ok(vec![toast(&cb.id, invalid)]) };
+            let Some(m) = MatchRepo::get(pool, match_id).await.map_err(err)? else { return Ok(vec![toast(&cb.id, unavailable)]) };
+            if m.profile_a != link.profile_id && m.profile_b != link.profile_id {
+                return Ok(vec![toast(&cb.id, invalid)]);
+            }
+            let to = match code {
+                "met" => MatchStatus::Meeting,
+                "talking" => MatchStatus::Conversation,
+                "done" => MatchStatus::Feedback,
+                "no" => {
+                    if matches!(m.status, MatchStatus::IntroductionProposed | MatchStatus::BothInterested) {
+                        MatchStatus::Declined
+                    } else {
+                        MatchStatus::Stopped
+                    }
+                }
+                _ => return Ok(vec![toast(&cb.id, invalid)]),
+            };
+            let ctx = TransitionContext { current: m.status, eligible: true, a: m.a_response, b: m.b_response, outcome: m.outcome };
+            let req = TransitionRequest { reason: None, override_reason: None, outcome: None };
+            match matchmaking_core::validate_transition_by_for(matchmaking_core::autonomy::Actor::Candidate, &ctx, to, &req, loc) {
+                Err(e) => Ok(vec![toast(&cb.id, &e)]),
+                Ok(_) => {
+                    crate::mm::match_commands::transition_match_as(
+                        pool,
+                        matchmaking_core::autonomy::Actor::Candidate,
+                        &m.id,
+                        to,
+                        None,
+                        None,
+                        None,
+                        loc,
+                    )
+                    .await?;
+                    out.push(done(&cb.id));
+                    out.push(Reply::text(
+                        chat_id,
+                        loc.pick("Thank you, I have noted that for your matchmaker.", "ممنون، این را برای مشاورتان ثبت کردم."),
+                    ));
+                    Ok(out)
+                }
+            }
+        }
         "set" => match rest {
             "n:on" | "n:off" => {
                 repo::set_notifications(pool, &link.profile_id, rest == "n:on").await.map_err(err)?;
@@ -1404,6 +1693,21 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     let loc = link.locale;
     let invalid = loc.pick("This button is no longer valid.", "این دکمه دیگر معتبر نیست.");
     let closed = loc.pick("This question is no longer open.", "این پرسش دیگر باز نیست.");
+    // Wizard buttons carry a revision token: a tap from an earlier question is refused without moving the wizard.
+    let (rev, rest) = match rest.split_once(':') {
+        Some((token, tail)) if token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit()) => (Some(token), tail),
+        _ => (None, rest),
+    };
+    if let Some(rev) = rev {
+        let current = repo::get_state(pool, chat_id).await.map_err(err)?;
+        if current.as_ref().and_then(|st| state_str(st, "rev")).as_deref() != Some(rev) {
+            return Ok(vec![toast(cb_id, loc.pick("This button is out of date.", "این دکمه قدیمی است."))]);
+        }
+    }
+    // A wizard answer removes the keyboard from the message that was tapped; `with_message_id` fills the id.
+    if rev.is_some() {
+        out.push(Reply::EditMarkup { chat_id, message_id: 0, keyboard: None });
+    }
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     out.push(done(cb_id));
 
@@ -1418,6 +1722,29 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         repo::set_state(pool, chat_id, &json!({"flow": "edit", "queue": [key], "current": key, "multi": []})).await.map_err(err)?;
         out.push(ask_field(chat_id, loc, def, &[]));
         return Ok(out);
+    }
+    if let Some(index) = rest.strip_prefix("sec:") {
+        let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else {
+            return Ok(vec![toast(cb_id, loc.pick("This question is no longer open. Send /edit to start again.", "این پرسش دیگر باز نیست. برای شروع دوباره /edit را بفرستید."))]);
+        };
+        let Ok(index) = index.parse::<usize>() else { return Ok(vec![toast(cb_id, invalid)]) };
+        return super::registration::open_section(pool, link, &reg, &st, index, out).await;
+    }
+    if rest == "finish" {
+        let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else {
+            return Ok(vec![toast(cb_id, loc.pick("This question is no longer open. Send /edit to start again.", "این پرسش دیگر باز نیست. برای شروع دوباره /edit را بفرستید."))]);
+        };
+        return super::registration::confirm(pool, link, &st, out).await;
+    }
+    if rest == "back" || rest == "next" || rest == "skipsec" {
+        let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else {
+            return Ok(vec![toast(cb_id, loc.pick("This question is no longer open. Send /edit to start again.", "این پرسش دیگر باز نیست. برای شروع دوباره /edit را بفرستید."))]);
+        };
+        return match rest {
+            "back" => super::registration::back(pool, link, &reg, &st, out).await,
+            "skipsec" => super::registration::skip_section(pool, link, &reg, &st, out).await,
+            _ => super::registration::advance(pool, link, &reg, &st, out).await,
+        };
     }
     // The same button handling serves the profile editor and the self-service registration wizard.
     let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|s| matches!(state_str(s, "flow").as_deref(), Some("edit") | Some("register"))) else {
@@ -1466,16 +1793,26 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     };
     let Some(value) = value else { return Ok(vec![toast(cb_id, loc.pick("Please choose at least one option, or Skip.", "لطفاً دست‌کم یک گزینه انتخاب کنید یا رد کنید."))]) };
     let actor = edit_actor(pool, chat_id).await?;
-    match save_answer_as(pool, link, &reg, &key, value, actor).await? {
-        Err(msg) => {
+    let shown = matchmaking_core::display_value_in(&reg, &key, &value, loc).unwrap_or_default();
+    match save_answer_as(pool, link, &reg, &key, value, actor, Some(shown.clone())).await? {
+        SaveOutcome::Invalid(msg) => {
             out.push(Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))));
             Ok(out)
         }
-        Ok(msg) => {
+        SaveOutcome::Refused(msg) => {
             out.push(Reply::text(chat_id, msg));
             if registering {
                 super::registration::advance(pool, link, &reg, &st, out).await
             } else {
+                advance_edit(pool, link, &reg, &st, out).await
+            }
+        }
+        SaveOutcome::Saved => {
+            if registering {
+                let echo = render::answer_echo(loc, def.label_for(loc), &shown);
+                super::registration::advance_with_note(pool, link, &reg, &st, out, Some(echo)).await
+            } else {
+                out.push(Reply::text(chat_id, render::answer_echo(loc, def.label_for(loc), &shown)));
                 advance_edit(pool, link, &reg, &st, out).await
             }
         }
@@ -1519,7 +1856,7 @@ async fn pref_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         match &def.kind {
             FieldKind::Choice(opts) | FieldKind::MultiChoice(opts) => {
                 repo::set_state(pool, chat_id, &st).await.map_err(err)?;
-                let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(pretty(o), format!("pref:m:{i}"))).collect(), 2);
+                let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(option_label(&def, o, loc), format!("pref:m:{i}"))).collect(), 2);
                 kb.push(vec![button(done_label, "pref:done")]);
                 out.push(Reply::with_keyboard(chat_id, format!("<b>{}</b>\n{}", render::esc(def.label_for(loc)), loc.pick("Tap every option you mean, then Done:", "هر گزینه‌ای که منظورتان است را بزنید، سپس «تمام»:")), kb));
             }
@@ -1545,7 +1882,7 @@ async fn pref_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         if let Some(pos) = vals.iter().position(|s| *s == opt) { vals.remove(pos); } else { vals.push(opt); }
         st["values"] = json!(vals);
         repo::set_state(pool, chat_id, &st).await.map_err(err)?;
-        let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(format!("{}{}", if vals.contains(o) { "✓ " } else { "" }, pretty(o)), format!("pref:m:{i}"))).collect(), 2);
+        let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(format!("{}{}", if vals.contains(o) { "✓ " } else { "" }, option_label(&def, o, loc)), format!("pref:m:{i}"))).collect(), 2);
         kb.push(vec![button(done_label, "pref:done")]);
         out.push(Reply::EditMarkup { chat_id, message_id: 0, keyboard: Some(kb) }); // caller fills in the message id
         return Ok(out);

@@ -5,9 +5,48 @@ use crate::expr::{CmpOp, Expr, Operand, Side};
 use crate::field::{FieldDef, FieldKind, FieldRegistry};
 use crate::profile::Value;
 use crate::rules::{Rule, RuleKind, RuleScope, RuleSet};
+use std::collections::BTreeMap;
 
 fn f(key: &str, label: &str, label_fa: &str, kind: FieldKind, sensitive: bool, required: bool) -> FieldDef {
-    FieldDef { key: key.into(), label: label.into(), label_fa: Some(label_fa.into()), kind, sensitive, required }
+    FieldDef { key: key.into(), label: label.into(), label_fa: Some(label_fa.into()), option_labels_fa: None, kind, derived: false, sensitive, required }
+}
+
+fn labels(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
+    Some(pairs.iter().map(|(key, label)| ((*key).to_string(), (*label).to_string())).collect())
+}
+
+fn fc(
+    key: &str,
+    label: &str,
+    label_fa: &str,
+    opts: &[&str],
+    opts_fa: &[(&str, &str)],
+    sensitive: bool,
+    required: bool,
+) -> FieldDef {
+    let mut def = f(key, label, label_fa, choice(opts), sensitive, required);
+    def.option_labels_fa = labels(opts_fa);
+    def
+}
+
+fn derived(mut def: FieldDef) -> FieldDef {
+    def.derived = true;
+    def
+}
+
+fn fmc(
+    key: &str,
+    label: &str,
+    label_fa: &str,
+    opts: &[&str],
+    opts_fa: &[(&str, &str)],
+    sensitive: bool,
+    required: bool,
+) -> FieldDef {
+    let kind = FieldKind::MultiChoice(opts.iter().map(|s| s.to_string()).collect());
+    let mut def = f(key, label, label_fa, kind, sensitive, required);
+    def.option_labels_fa = labels(opts_fa);
+    def
 }
 
 fn choice(opts: &[&str]) -> FieldKind {
@@ -19,44 +58,182 @@ pub fn default_registry() -> FieldRegistry {
     let mut r = FieldRegistry::new();
     for d in [
         f("full_name", "Full name", "نام و نام خانوادگی", Text, true, true),
-        f("gender", "Gender", "جنسیت", choice(&["female", "male"]), false, true),
-        f("age", "Age", "سن", Number, false, true),
+        fc("gender", "Gender", "جنسیت", &["female", "male"], &[("female", "زن"), ("male", "مرد")], false, true),
+        derived(f("age", "Age", "سن", Number, false, true)),
         f("date_of_birth", "Date of birth (YYYY-MM-DD)", "تاریخ تولد", Text, false, true),
         f("height_cm", "Height (cm)", "قد", Number, false, true),
         f("weight_kg", "Weight (kg)", "وزن", Number, false, true),
-        f("birthplace", "Birthplace", "محل تولد", Text, false, true),
-        f("city", "Current city", "شهر محل سکونت", Text, false, true),
+        f("birthplace", "Birthplace", "محل تولد", Text, false, false),
+        f("birth_province", "Birth province", "استان محل تولد", Text, false, true),
+        f("birth_city", "Birth city or village", "شهر یا روستای محل تولد", Text, false, true),
+        f("city", "Current city", "شهر یا روستای محل سکونت", Text, false, true),
         f("province", "Province / region", "استان محل سکونت", Text, false, true),
         f("family_origin", "Family origin", "اصالت", Text, false, true),
-        f("education", "Education level", "تحصیلات", choice(&["secondary", "diploma", "bachelor", "master", "doctorate", "other"]), false, true),
+        fc(
+            "education",
+            "Education level",
+            "تحصیلات",
+            &["secondary", "diploma", "associate", "bachelor", "master", "doctorate", "other"],
+            &[
+                ("secondary", "متوسطه"),
+                ("diploma", "دیپلم"),
+                ("associate", "کاردانی یا فوق دیپلم"),
+                ("bachelor", "کارشناسی"),
+                ("master", "کارشناسی ارشد"),
+                ("doctorate", "دکتری"),
+                ("other", "سایر"),
+            ],
+            false,
+            true,
+        ),
         f("occupation", "Occupation", "وضعیت و نوع شغل", Text, false, true),
-        f("employment_status", "Employment status", "وضعیت اشتغال", choice(&["employed", "self_employed", "student", "unemployed", "retired", "not_applicable"]), false, true),
+        fc(
+            "employment_status",
+            "Employment status",
+            "وضعیت اشتغال",
+            &["employed", "self_employed", "student", "unemployed", "retired", "not_applicable"],
+            &[
+                ("employed", "شاغل"),
+                ("self_employed", "خودشاغل"),
+                ("student", "دانشجو"),
+                ("unemployed", "بیکار"),
+                ("retired", "بازنشسته"),
+                ("not_applicable", "هیچ‌کدام"),
+            ],
+            false,
+            true,
+        ),
         f("financial_situation", "Financial situation", "توضیحاتی در مورد شرایط مالی خودم", Text, false, true),
         f("religion", "Religion", "دین", Text, false, true),
-        f("religiosity", "Religious observance", "اعتقادات مذهبی", choice(&["low", "moderate", "high", "not_applicable"]), false, true),
-        f("marital_status", "Marriage history", "سابقه ازدواج", choice(&["never_married", "divorced", "widowed", "separated"]), false, true),
+        fc(
+            "religiosity",
+            "Religious observance",
+            "اعتقادات مذهبی",
+            &["low", "moderate", "high", "not_applicable"],
+            &[("low", "کم"), ("moderate", "متوسط"), ("high", "زیاد"), ("not_applicable", "هیچ‌کدام")],
+            false,
+            true,
+        ),
+        fc(
+            "marital_status",
+            "Marriage history",
+            "سابقه ازدواج",
+            &["never_married", "divorced", "widowed", "separated"],
+            &[
+                ("never_married", "هرگز ازدواج نکرده"),
+                ("divorced", "جدا شده"),
+                ("widowed", "بیوه"),
+                ("separated", "جدا زندگی می‌کند"),
+            ],
+            false,
+            true,
+        ),
         f("has_children", "Has children", "فرزند دارد", Bool, false, true),
-        f("children_count", "Number of children", "تعداد فرزند", Number, false, true),
+        derived(f("children_count", "Number of children", "تعداد فرزند", Number, false, true)),
         f("children", "Children (details)", "فرزندان (جزئیات)", Records(vec![
-            f("gender", "Gender", "جنسیت", choice(&["female", "male"]), false, true),
+            fc("gender", "Gender", "جنسیت", &["female", "male"], &[("female", "دختر"), ("male", "پسر")], false, true),
             f("age", "Age", "سن", Number, false, true),
-            f("custody", "Custody", "حضانت", choice(&["with_me", "shared", "with_other_parent", "other"]), false, true),
-            f("living_arrangement", "Currently living", "محل زندگی فعلی", choice(&["with_me", "with_other_parent", "boarding_or_school", "independent", "other"]), false, true),
+            fc(
+                "custody",
+                "Custody",
+                "حضانت",
+                &["with_me", "shared", "with_other_parent", "other"],
+                &[("with_me", "با من"), ("shared", "مشترک"), ("with_other_parent", "با والد دیگر"), ("other", "سایر")],
+                false,
+                true,
+            ),
+            fc(
+                "living_arrangement",
+                "Currently living",
+                "محل زندگی فعلی",
+                &["with_me", "with_other_parent", "boarding_or_school", "independent", "other"],
+                &[
+                    ("with_me", "با من"),
+                    ("with_other_parent", "با والد دیگر"),
+                    ("boarding_or_school", "خوابگاه یا مدرسه"),
+                    ("independent", "مستقل"),
+                    ("other", "سایر"),
+                ],
+                false,
+                true,
+            ),
             f("notes", "Other circumstances", "سایر شرایط", Text, false, true),
         ]), false, true),
         f("accepts_children", "Accepts a partner's children", "فرزندان همسر را می‌پذیرد", Bool, false, true),
         f("siblings_count", "Number of siblings", "تعداد خواهر و برادر", Number, false, true),
         f("father_occupation", "Father's occupation", "شغل پدر", Text, false, true),
         f("mother_occupation", "Mother's occupation", "شغل مادر", Text, false, true),
-        f("smoking", "Smoking", "میزان استفاده از سیگار", choice(&["never", "occasionally", "regularly"]), false, true),
+        fc(
+            "smoking",
+            "Smoking",
+            "میزان استفاده از سیگار",
+            &["never", "occasionally", "regularly"],
+            &[("never", "هرگز"), ("occasionally", "گاهی"), ("regularly", "منظم")],
+            false,
+            true,
+        ),
         f("health_notes", "Health information", "وضعیت سلامتی شما", Text, false, true),
         f("lifestyle_notes", "Lifestyle", "سبک زندگی", Text, false, true),
         f("about", "About / free-text profile", "مشخصات روانشناختی خودم", Text, false, true),
+        f("partner_age_min", "Partner's minimum age", "حداقل سن همسر", Number, false, false),
+        f("partner_age_max", "Partner's maximum age", "حداکثر سن همسر", Number, false, false),
+        f("partner_height_min", "Partner's minimum height (cm)", "حداقل قد همسر", Number, false, false),
+        f("partner_height_max", "Partner's maximum height (cm)", "حداکثر قد همسر", Number, false, false),
+        fc(
+            "partner_min_education",
+            "Partner's minimum education",
+            "حداقل تحصیلات همسر",
+            &["secondary", "diploma", "associate", "bachelor", "master", "doctorate", "other"],
+            &[
+                ("secondary", "متوسطه"),
+                ("diploma", "دیپلم"),
+                ("associate", "کاردانی یا فوق دیپلم"),
+                ("bachelor", "کارشناسی"),
+                ("master", "کارشناسی ارشد"),
+                ("doctorate", "دکتری"),
+                ("other", "سایر"),
+            ],
+            false,
+            false,
+        ),
+        fmc(
+            "partner_marital_status",
+            "Accepted marriage history",
+            "وضعیت تأهل قابل قبول",
+            &["never_married", "divorced", "widowed", "separated"],
+            &[
+                ("never_married", "هرگز ازدواج نکرده"),
+                ("divorced", "جدا شده"),
+                ("widowed", "بیوه"),
+                ("separated", "جدا زندگی می‌کند"),
+            ],
+            false,
+            false,
+        ),
+        f("partner_accepts_children", "Partner must accept your children", "همسرتان باید فرزندان شما را بپذیرد؟", Bool, false, false),
+        f("partner_location", "Partner's location", "شهر یا محل سکونت همسر", Text, false, false),
+        fc(
+            "partner_religiosity",
+            "Partner's religious observance",
+            "اعتقادات مذهبی همسر",
+            &["low", "moderate", "high", "not_applicable"],
+            &[("low", "کم"), ("moderate", "متوسط"), ("high", "زیاد"), ("not_applicable", "هیچ‌کدام")],
+            false,
+            false,
+        ),
+        fc(
+            "partner_smoking",
+            "Partner's smoking",
+            "مصرف سیگار همسر",
+            &["never", "occasionally", "regularly"],
+            &[("never", "هرگز"), ("occasionally", "گاهی"), ("regularly", "منظم")],
+            false,
+            false,
+        ),
         f("partner_preferences", "Partner preferences", "مشخصاتی که تمایل دارم همسرم داشته باشد", Text, false, false),
         f("telegram_username", "Telegram username", "آی دی من در تلگرام", Text, true, true),
         f("profile_completed_at", "Profile completed at", "تاریخ تکمیل این پروفایل", Text, false, false),
         f("phone", "Primary phone", "شماره خط اصلی من", Text, true, true),
-        f("telegram_phone", "Telegram phone", "شماره تلگرام من", Text, true, false),
         f("big5_extraversion", "Extraversion (Mini-IPIP, 4-20)", "برون‌گرایی (Mini-IPIP، ۴ تا ۲۰)", Number, false, true),
         f("big5_agreeableness", "Agreeableness (Mini-IPIP, 4-20)", "توافق‌پذیری (Mini-IPIP، ۴ تا ۲۰)", Number, false, true),
         f("big5_conscientiousness", "Conscientiousness (Mini-IPIP, 4-20)", "وظیفه‌شناسی (Mini-IPIP، ۴ تا ۲۰)", Number, false, true),
@@ -108,20 +285,21 @@ mod locale_tests {
             ("father_occupation", "شغل پدر"),
             ("mother_occupation", "شغل مادر"),
             ("birthplace", "محل تولد"),
+            ("birth_province", "استان محل تولد"),
+            ("birth_city", "شهر یا روستای محل تولد"),
             ("family_origin", "اصالت"),
             ("health_notes", "وضعیت سلامتی شما"),
             ("smoking", "میزان استفاده از سیگار"),
             ("financial_situation", "توضیحاتی در مورد شرایط مالی خودم"),
-            ("city", "شهر محل سکونت"),
+            ("city", "شهر یا روستای محل سکونت"),
             ("province", "استان محل سکونت"),
             ("about", "مشخصات روانشناختی خودم"),
             ("partner_preferences", "مشخصاتی که تمایل دارم همسرم داشته باشد"),
-            ("telegram_phone", "شماره تلگرام من"),
             ("phone", "شماره خط اصلی من"),
             ("telegram_username", "آی دی من در تلگرام"),
             ("profile_completed_at", "تاریخ تکمیل این پروفایل"),
         ];
-        assert_eq!(expected.len(), 26);
+        assert_eq!(expected.len(), 27);
         for (key, label) in expected {
             let def = reg.get(key).unwrap_or_else(|| panic!("{key} is not a default field"));
             assert_eq!(def.label_fa.as_deref(), Some(label), "{key}");
@@ -130,10 +308,53 @@ mod locale_tests {
 
     #[test]
     fn custom_field_falls_back_to_its_only_label() {
-        let def = FieldDef { key: "x".into(), label: "Hobby".into(), label_fa: None, kind: FieldKind::Text, sensitive: false, required: false };
+        let def = FieldDef {
+            key: "x".into(),
+            label: "Hobby".into(),
+            label_fa: None,
+            option_labels_fa: None,
+            kind: FieldKind::Text,
+            derived: false,
+            sensitive: false,
+            required: false,
+        };
         assert_eq!(def.label_for(Locale::Fa), "Hobby");
         let json = r#"{"key":"x","label":"Hobby","kind":"text"}"#;
         assert!(serde_json::from_str::<FieldDef>(json).is_ok());
+    }
+
+    #[test]
+    fn every_default_choice_option_has_a_persian_label() {
+        fn check(def: &FieldDef) {
+            match &def.kind {
+                FieldKind::Choice(opts) | FieldKind::MultiChoice(opts) => {
+                    for opt in opts {
+                        let label = def.option_label_for(opt, Locale::Fa);
+                        assert_ne!(label, opt.replace('_', " "), "{}.{opt} has no Persian option label", def.key);
+                    }
+                }
+                FieldKind::Records(subs) => subs.iter().for_each(check),
+                _ => {}
+            }
+        }
+        for def in default_registry().defs() {
+            check(def);
+        }
+    }
+
+    #[test]
+    fn unlabeled_option_falls_back_to_a_spaced_key() {
+        let def = FieldDef {
+            key: "x".into(),
+            label: "X".into(),
+            label_fa: None,
+            option_labels_fa: None,
+            kind: choice(&["self_employed"]),
+            derived: false,
+            sensitive: false,
+            required: false,
+        };
+        assert_eq!(def.option_label_for("self_employed", Locale::Fa), "self employed");
     }
 }
 

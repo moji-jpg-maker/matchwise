@@ -58,6 +58,30 @@ pub trait TelegramApi: Send + Sync {
     async fn get_me(&self) -> Result<BotInfo, TgError>;
     async fn get_updates(&self, offset: i64, timeout_secs: u32) -> Result<Vec<Update>, TgError>;
     async fn send_message(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<i64, TgError>;
+    /// Send a message with a reply keyboard whose button asks Telegram to share the person's phone number.
+    async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str) -> Result<i64, TgError> {
+        let _ = button_text;
+        self.send_message(chat_id, html, None).await
+    }
+    /// Send a message and remove any reply keyboard the chat still shows.
+    async fn send_remove_keyboard(&self, chat_id: i64, html: &str) -> Result<i64, TgError> {
+        self.send_message(chat_id, html, None).await
+    }
+    /// Send one photo already known to Telegram by its `file_id`.
+    async fn send_photo(&self, chat_id: i64, file_id: &str) -> Result<(), TgError> {
+        let _ = (chat_id, file_id);
+        Ok(())
+    }
+    /// Upload photo bytes that Telegram does not have yet.
+    async fn send_photo_bytes(&self, chat_id: i64, bytes: Vec<u8>, mime: &str) -> Result<(), TgError> {
+        let _ = (chat_id, bytes, mime);
+        Ok(())
+    }
+    /// Send 2–10 photos already known to Telegram as one album.
+    async fn send_media_group(&self, chat_id: i64, file_ids: &[String]) -> Result<(), TgError> {
+        let _ = (chat_id, file_ids);
+        Ok(())
+    }
     async fn answer_callback(&self, id: &str, text: Option<&str>) -> Result<(), TgError>;
     async fn edit_markup(&self, chat_id: i64, message_id: i64, keyboard: Option<&Keyboard>) -> Result<(), TgError>;
     async fn set_commands(&self) -> Result<(), TgError>;
@@ -71,8 +95,12 @@ pub trait TelegramApi: Send + Sync {
 pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
     match reply {
         Reply::Send { chat_id, text, keyboard } => api.send_message(*chat_id, text, keyboard.as_ref()).await.map(|_| ()),
+        Reply::RequestContact { chat_id, text, button_text } => api.send_contact_request(*chat_id, text, button_text).await.map(|_| ()),
+        Reply::RemoveKeyboard { chat_id, text } => api.send_remove_keyboard(*chat_id, text).await.map(|_| ()),
         Reply::AnswerCallback { id, text } => api.answer_callback(id, text.as_deref()).await,
         Reply::EditMarkup { chat_id, message_id, keyboard } => api.edit_markup(*chat_id, *message_id, keyboard.as_ref()).await,
+        // Photos are resolved by the worker, which has the local store; nothing to do here.
+        Reply::SendPhotos { .. } => Ok(()),
     }
 }
 
@@ -105,6 +133,29 @@ impl HttpTelegramApi {
     async fn call(&self, method: &str, body: Value) -> Result<Value, TgError> {
         let url = format!("{}/bot{}/{}", self.base, self.token, method);
         let resp = self.client.post(&url).json(&body).send().await.map_err(|e| TgError::Network(self.redact(e.to_string())))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| TgError::Network(self.redact(e.to_string())))?;
+        let json: Value = serde_json::from_str(&text).map_err(|_| TgError::Other(format!("unexpected response (HTTP {status})")))?;
+        if json.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(json.get("result").cloned().unwrap_or(Value::Null));
+        }
+        let code = json.get("error_code").and_then(|v| v.as_i64()).unwrap_or(status.as_u16() as i64);
+        let desc = json.get("description").and_then(|v| v.as_str()).unwrap_or("unknown error").to_string();
+        Err(match code {
+            401 => TgError::Unauthorized,
+            403 => TgError::Forbidden,
+            409 => TgError::Conflict,
+            429 => TgError::RateLimited {
+                retry_after_secs: json.pointer("/parameters/retry_after").and_then(|v| v.as_u64()).unwrap_or(5),
+            },
+            400 => TgError::BadRequest(self.redact(desc)),
+            _ => TgError::Other(self.redact(format!("{code}: {desc}"))),
+        })
+    }
+
+    async fn call_multipart(&self, method: &str, form: reqwest::multipart::Form) -> Result<Value, TgError> {
+        let url = format!("{}/bot{}/{}", self.base, self.token, method);
+        let resp = self.client.post(&url).multipart(form).send().await.map_err(|e| TgError::Network(self.redact(e.to_string())))?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| TgError::Network(self.redact(e.to_string())))?;
         let json: Value = serde_json::from_str(&text).map_err(|_| TgError::Other(format!("unexpected response (HTTP {status})")))?;
@@ -180,6 +231,55 @@ impl TelegramApi for HttpTelegramApi {
         }
         let r = self.call("sendMessage", body).await?;
         Ok(r.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str) -> Result<i64, TgError> {
+        let body = json!({
+            "chat_id": chat_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "keyboard": [[{ "text": button_text, "request_contact": true }]],
+                "resize_keyboard": true,
+                "one_time_keyboard": true
+            }
+        });
+        let r = self.call("sendMessage", body).await?;
+        Ok(r.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn send_remove_keyboard(&self, chat_id: i64, html: &str) -> Result<i64, TgError> {
+        let body = json!({
+            "chat_id": chat_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "reply_markup": { "remove_keyboard": true }
+        });
+        let r = self.call("sendMessage", body).await?;
+        Ok(r.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn send_photo(&self, chat_id: i64, file_id: &str) -> Result<(), TgError> {
+        self.call("sendPhoto", json!({ "chat_id": chat_id, "photo": file_id })).await.map(|_| ())
+    }
+
+    async fn send_photo_bytes(&self, chat_id: i64, bytes: Vec<u8>, mime: &str) -> Result<(), TgError> {
+        let extension = match mime {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => "jpg",
+        };
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(format!("photo.{extension}"))
+            .mime_str(mime)
+            .map_err(|e| TgError::Other(self.redact(e.to_string())))?;
+        let form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).part("photo", part);
+        self.call_multipart("sendPhoto", form).await.map(|_| ())
+    }
+
+    async fn send_media_group(&self, chat_id: i64, file_ids: &[String]) -> Result<(), TgError> {
+        let media: Vec<Value> = file_ids.iter().map(|id| json!({ "type": "photo", "media": id })).collect();
+        self.call("sendMediaGroup", json!({ "chat_id": chat_id, "media": media })).await.map(|_| ())
     }
 
     async fn answer_callback(&self, id: &str, text: Option<&str>) -> Result<(), TgError> {

@@ -27,14 +27,36 @@ pub(super) async fn intercept(pool: &SqlitePool, update: &Update, ctx: &Ctx) -> 
         return None;
     }
     let (cmd, arg) = parse_command(msg.text.as_deref()?.trim())?;
-    if !COMMANDS.contains(&cmd.as_str()) {
+    if cmd == "start" || cmd == "help" {
+        return Some(vec![Reply::text(ctx.admin_chat_id, admin_welcome())]);
+    }
+    if cmd != "ops" {
+        // Bare commands belong to the candidate surface; only `/ops ...` is an operator command.
         return None;
     }
-    let text = match run(pool, ctx, &cmd, &arg).await {
+    let mut parts = arg.split_whitespace();
+    let sub = parts.next().unwrap_or("");
+    let rest = parts.collect::<Vec<_>>().join(" ");
+    if !COMMANDS.contains(&sub) {
+        return Some(vec![Reply::text(ctx.admin_chat_id, admin_welcome())]);
+    }
+    let text = match run(pool, ctx, sub, &rest).await {
         Ok(text) => text,
         Err(error) => format!("Failed: {}", esc(&error)),
     };
     Some(vec![Reply::text(ctx.admin_chat_id, text)])
+}
+
+fn admin_welcome() -> String {
+    "<b>Operator chat</b>\n\
+     This chat receives operational alerts and accepts operator commands only. It is not a candidate intake chat.\n\n\
+     /ops status - runtime, gate and queue summary\n\
+     /ops pause - stop starting new model calls\n\
+     /ops resume - allow model calls again\n\
+     /ops spend - model-call budget usage\n\
+     /ops digest - last 24 hours at a glance\n\
+     /ops veto &lt;run_id&gt; - cancel a run's scheduled steps"
+        .to_string()
 }
 
 async fn run(pool: &SqlitePool, ctx: &Ctx, cmd: &str, arg: &str) -> Result<String, String> {

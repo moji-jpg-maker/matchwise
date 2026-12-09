@@ -190,7 +190,16 @@ pub fn missing_fields(i: &Instrument, registry: &FieldRegistry) -> Vec<FieldDef>
     i.subscales
         .iter()
         .filter(|s| registry.get(&s.field).is_none())
-        .map(|s| FieldDef { key: s.field.clone(), label: format!("{} ({})", s.label, i.name), label_fa: None, kind: FieldKind::Number, sensitive: true, required: false })
+        .map(|s| FieldDef {
+            key: s.field.clone(),
+            label: format!("{} ({})", s.label, i.name),
+            label_fa: None,
+            option_labels_fa: None,
+            kind: FieldKind::Number,
+            derived: false,
+            sensitive: true,
+            required: false,
+        })
         .collect()
 }
 

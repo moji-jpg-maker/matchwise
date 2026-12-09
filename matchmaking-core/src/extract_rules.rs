@@ -772,7 +772,7 @@ fn choice_in_value(opts: &[String], value: &str) -> Option<String> {
 /// The highest education level named anywhere in the value. A labelled education field never leaves the rules
 /// ambiguous: "کارشناسی ارشد" names a master's even though it also contains "کارشناسی".
 fn highest_education(opts: &[String], value: &str) -> Option<String> {
-    const ORDER: &[&str] = &["secondary", "diploma", "bachelor", "master", "doctorate"];
+    const ORDER: &[&str] = &["secondary", "diploma", "associate", "bachelor", "master", "doctorate"];
     let needle = value.to_lowercase();
     let mut best: Option<(usize, &str)> = None;
     for (rank, option) in ORDER.iter().enumerate() {
@@ -806,10 +806,11 @@ const SYNONYMS: &[(&str, &[&str])] = &[
     ("separated", &["separated", "جدا زندگی می‌کند"]),
     ("secondary", &["secondary", "دبیرستان", "متوسطه", "سیکل"]),
     ("diploma", &["diploma", "دیپلم"]),
+    ("associate", &["associate", "کاردانی", "فوق دیپلم"]),
     ("bachelor", &["bachelor", "ba", "bsc", "کارشناسی", "لیسانس"]),
     ("master", &["master", "ma", "msc", "کارشناسی ارشد", "فوق لیسانس"]),
     ("doctorate", &["phd", "doctorate", "دکترا", "دکتری"]),
-    ("other", &["other", "فوق دیپلم", "کاردانی", "سایر"]),
+    ("other", &["other", "سایر"]),
     ("employed", &["employed", "full time", "شاغل", "تمام وقت"]),
     ("self_employed", &["self employed", "freelance", "خودشتغل", "آزاد"]),
     ("student", &["student", "دانشجو", "محصل"]),
@@ -1167,8 +1168,8 @@ fn keywords(c: &mut Collector, text: &str, registry: &FieldRegistry, targets: Op
     scan("کارشناسی", "education", Value::Text("bachelor".into()), CONFIDENCE_KEYWORD);
     scan("لیسانس", "education", Value::Text("bachelor".into()), CONFIDENCE_KEYWORD);
     scan("bachelor", "education", Value::Text("bachelor".into()), CONFIDENCE_KEYWORD);
-    scan("فوق دیپلم", "education", Value::Text("other".into()), CONFIDENCE_KEYWORD);
-    scan("کاردانی", "education", Value::Text("other".into()), CONFIDENCE_KEYWORD);
+    scan("فوق دیپلم", "education", Value::Text("associate".into()), CONFIDENCE_KEYWORD);
+    scan("کاردانی", "education", Value::Text("associate".into()), CONFIDENCE_KEYWORD);
     scan("دیپلم", "education", Value::Text("diploma".into()), CONFIDENCE_KEYWORD);
     scan("diploma", "education", Value::Text("diploma".into()), CONFIDENCE_KEYWORD);
 

@@ -1,11 +1,13 @@
 use chrono::Utc;
 use matchmaking_core::{FieldDef, FieldKind, FieldRegistry, Preference, Profile, RuleSet};
+use matchmaking_core::profile::Entry;
 use sqlx::{Row, SqlitePool};
+use std::collections::BTreeMap;
 
 pub const ORG: &str = "default";
 
-/// Version of the default field set. v1 = first M1 release (no `children`), v2 = adds `children`, curated order, v3 = adds the Big Five score fields written by the Mini-IPIP questionnaire, v4 = backfills Persian labels (`label_fa`) on stored default fields, v5 = reclassifies sensitivity (only full_name/telegram_username/phone) and required flags, and appends `not_applicable` options, v6 = canonical Persian labels, `partner_preferences`/`telegram_phone`/`profile_completed_at`, and four never-shared fields.
-const FIELD_SEED_VERSION: i64 = 6;
+/// Version of the default field set. v1 = first M1 release (no `children`), v2 = adds `children`, curated order, v3 = adds the Big Five score fields written by the Mini-IPIP questionnaire, v4 = backfills Persian labels (`label_fa`) on stored default fields, v5 = reclassifies sensitivity (only full_name/telegram_username/phone) and required flags, and appends `not_applicable` options, v6 = canonical Persian labels, `partner_preferences`/`telegram_phone`/`profile_completed_at`, and four never-shared fields, v7 = Persian option labels, derived `age`/`children_count`, structured `partner_*` fields, and retires `telegram_phone` from new seeds, v8 = four location fields (`birth_province`/`birth_city`, retiring `birthplace`) and the `associate` education option.
+const FIELD_SEED_VERSION: i64 = 8;
 
 const NOT_APPLICABLE: &str = "not_applicable";
 
@@ -82,6 +84,156 @@ fn backfill_default_flags(stored: &mut FieldDef, default: &FieldDef) -> bool {
     changed
 }
 
+/// Copy Persian option labels and the derived flag onto a stored default field. A matchmaker's own option
+/// labels are preserved; only a missing map is filled from the default.
+fn backfill_option_labels(stored: &mut FieldDef, default: &FieldDef) -> bool {
+    let mut changed = false;
+    if stored.option_labels_fa.is_none() && default.option_labels_fa.is_some() {
+        stored.option_labels_fa = default.option_labels_fa.clone();
+        changed = true;
+    }
+    if stored.derived != default.derived {
+        stored.derived = default.derived;
+        changed = true;
+    }
+    if let (FieldKind::Records(stored_subs), FieldKind::Records(default_subs)) = (&mut stored.kind, &default.kind) {
+        for sub in stored_subs.iter_mut() {
+            if let Some(default_sub) = default_subs.iter().find(|candidate| candidate.key == sub.key) {
+                changed |= backfill_option_labels(sub, default_sub);
+            }
+        }
+    }
+    changed
+}
+
+/// v8: add the `associate` education option to a stored field whose option list still matches the old default.
+/// A matchmaker who changed the options keeps their list untouched.
+fn backfill_associate_option(stored: &mut FieldDef, default: &FieldDef) -> bool {
+    const OLD: [&str; 6] = ["secondary", "diploma", "bachelor", "master", "doctorate", "other"];
+    if !matches!(stored.key.as_str(), "education" | "partner_min_education") {
+        return false;
+    }
+    let (FieldKind::Choice(stored_opts), FieldKind::Choice(default_opts)) = (&mut stored.kind, &default.kind) else {
+        return false;
+    };
+    if stored_opts.iter().map(String::as_str).eq(OLD.iter().copied()) {
+        if let Some(at) = default_opts.iter().position(|o| o == "associate") {
+            stored_opts.insert(at.min(stored_opts.len()), "associate".to_string());
+        } else {
+            stored_opts.insert(2.min(stored_opts.len()), "associate".to_string());
+        }
+        if let (Some(stored_labels), Some(default_labels)) = (&mut stored.option_labels_fa, &default.option_labels_fa) {
+            if let Some(label) = default_labels.get("associate") {
+                stored_labels.entry("associate".to_string()).or_insert_with(|| label.clone());
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Move existing profiles onto the v7 shape without inventing data: a Telegram phone becomes the primary phone
+/// when there is none, a stored birth date yields the age, and child rows yield the child count. A profile that
+/// only has an age keeps it; no birth date is fabricated.
+async fn migrate_profiles(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), sqlx::Error> {
+    let rows = sqlx::query("SELECT id, data FROM mm_profiles WHERE org_id = ?").bind(ORG).fetch_all(&mut **tx).await?;
+    for row in rows {
+        let id: String = row.get("id");
+        let data: String = row.get("data");
+        let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Entry>>(&data) else { continue };
+        let mut changed = false;
+
+        if let Some(entry) = fields.remove("telegram_phone") {
+            changed = true;
+            fields.entry("phone".to_string()).or_insert(entry);
+        }
+
+        // v8: split the retired `birthplace` into the two birth-location fields. «X، Y» where X is a known
+        // province becomes province + city; anything else becomes the birth city as typed.
+        if let Some(entry) = fields.get("birthplace").cloned() {
+            if let matchmaking_core::Value::Text(text) = &entry.value {
+                let text = text.trim();
+                if !text.is_empty() {
+                    let split = text.split_once(['،', ',']).and_then(|(a, b)| {
+                        let province = matchmaking_core::provinces::match_province(a.trim())?;
+                        let city = b.trim();
+                        (!city.is_empty()).then(|| (province.to_string(), city.to_string()))
+                    });
+                    if let Some((province, city)) = split {
+                        if fields.get("birth_province").is_none() {
+                            fields.insert(
+                                "birth_province".to_string(),
+                                Entry { value: matchmaking_core::Value::Text(province), source: entry.source, raw: entry.raw.clone() },
+                            );
+                            changed = true;
+                        }
+                        if fields.get("birth_city").is_none() {
+                            fields.insert(
+                                "birth_city".to_string(),
+                                Entry { value: matchmaking_core::Value::Text(city), source: entry.source, raw: None },
+                            );
+                            changed = true;
+                        }
+                    } else if fields.get("birth_city").is_none() {
+                        fields.insert(
+                            "birth_city".to_string(),
+                            Entry { value: matchmaking_core::Value::Text(text.to_string()), source: entry.source, raw: entry.raw.clone() },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(Entry { value: matchmaking_core::Value::Text(dob), source, .. }) = fields.get("date_of_birth").cloned() {
+            if let Some(age) = matchmaking_core::age_from_date(&dob) {
+                let value = matchmaking_core::Value::Num(age as f64);
+                if fields.get("age").map(|e| &e.value) != Some(&value) {
+                    fields.insert("age".to_string(), Entry { value, source, raw: None });
+                    changed = true;
+                }
+            }
+        }
+
+        let has_children = match fields.get("has_children").map(|e| &e.value) {
+            Some(matchmaking_core::Value::Bool(b)) => Some(*b),
+            _ => None,
+        };
+        let child_rows = match fields.get("children").map(|e| &e.value) {
+            Some(matchmaking_core::Value::Records(rows)) => Some(rows.len()),
+            _ => None,
+        };
+        let derived_count = match has_children {
+            Some(true) => child_rows.map(|n| n as f64),
+            Some(false) => Some(0.0),
+            None => None,
+        };
+        if let Some(count) = derived_count {
+            let value = matchmaking_core::Value::Num(count);
+            if fields.get("children_count").map(|e| &e.value) != Some(&value) {
+                let source = fields
+                    .get("children")
+                    .or_else(|| fields.get("has_children"))
+                    .map(|e| e.source)
+                    .unwrap_or(matchmaking_core::Provenance::User);
+                fields.insert("children_count".to_string(), Entry { value, source, raw: None });
+                changed = true;
+            }
+        }
+
+        if changed {
+            let data = serde_json::to_string(&fields).map_err(|e| bad(e.to_string()))?;
+            sqlx::query("UPDATE mm_profiles SET data = ? WHERE id = ? AND org_id = ?")
+                .bind(data)
+                .bind(&id)
+                .bind(ORG)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 pub struct MmRepository;
 
 pub struct StoredProfile {
@@ -134,7 +286,9 @@ impl MmRepository {
                     if let Ok(mut stored) = serde_json::from_str::<FieldDef>(&stored_json) {
                         let labels = backfill_persian_labels(&mut stored, def);
                         let flags = backfill_default_flags(&mut stored, def);
-                        if labels || flags {
+                        let options = backfill_option_labels(&mut stored, def);
+                        let associate = backfill_associate_option(&mut stored, def);
+                        if labels || flags || options || associate {
                             let updated = serde_json::to_string(&stored).map_err(|e| bad(e.to_string()))?;
                             sqlx::query("UPDATE mm_field_definitions SET definition = ? WHERE org_id = ? AND key = ?")
                                 .bind(updated)
@@ -157,6 +311,7 @@ impl MmRepository {
                 .bind(FIELD_SEED_VERSION.to_string())
                 .execute(&mut *tx)
                 .await?;
+            migrate_profiles(&mut tx).await?;
             tx.commit().await?;
         }
         let rows = sqlx::query("SELECT definition FROM mm_field_definitions WHERE org_id = ? ORDER BY sort_order, key")
@@ -542,6 +697,18 @@ impl MmRepository {
             .execute(pool).await?;
         Ok(r.rows_affected())
     }
+
+    /// Usable photos per profile. A pending photo counts and a failed one does not, so a profile with only a
+    /// broken upload is still incomplete.
+    pub async fn photo_counts(pool: &SqlitePool) -> Result<BTreeMap<String, usize>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT profile_id, count(*) AS n FROM mm_profile_photos WHERE org_id = ? AND status != 'failed' GROUP BY profile_id",
+        )
+        .bind(ORG)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows.into_iter().map(|r| (r.get::<String, _>("profile_id"), r.get::<i64, _>("n") as usize)).collect())
+    }
 }
 
 #[cfg(test)]
@@ -635,7 +802,9 @@ mod backfill_tests {
             key: "hobby".into(),
             label: "Hobby".into(),
             label_fa: None,
+            option_labels_fa: None,
             kind: FieldKind::Text,
+            derived: false,
             sensitive: true,
             required: false,
         };
@@ -662,7 +831,7 @@ mod backfill_tests {
             Some("دربارهٔ من، به دلخواه"),
             "a matchmaker's custom label is preserved"
         );
-        for key in ["partner_preferences", "telegram_phone", "profile_completed_at"] {
+        for key in ["partner_preferences", "profile_completed_at", "partner_age_min"] {
             assert!(reg.get(key).is_some(), "{key} is inserted");
         }
         let keys: Vec<&str> = reg.keys().map(String::as_str).collect();
@@ -691,7 +860,9 @@ mod backfill_tests {
             key: "hobby".into(),
             label: "Hobby".into(),
             label_fa: None,
+            option_labels_fa: None,
             kind: FieldKind::Text,
+            derived: false,
             sensitive: true,
             required: false,
         };
@@ -725,5 +896,73 @@ mod backfill_tests {
             .await
             .unwrap();
         assert_eq!(version, FIELD_SEED_VERSION.to_string());
+    }
+
+    #[tokio::test]
+    async fn registry_upgrades_v7_to_v8_splits_birthplace_and_adds_associate() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let defaults = default_registry();
+
+        // A stored education field still on the pre-v8 option list gains `associate`.
+        let mut old_education = defaults.get("education").unwrap().clone();
+        if let FieldKind::Choice(opts) = &mut old_education.kind {
+            opts.retain(|o| o != "associate");
+        }
+        for (i, def) in [&old_education].into_iter().enumerate() {
+            sqlx::query("INSERT INTO mm_field_definitions (org_id, key, definition, sort_order) VALUES (?, ?, ?, ?)")
+                .bind(ORG)
+                .bind(&def.key)
+                .bind(serde_json::to_string(def).unwrap())
+                .bind(i as i64)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO mm_meta (org_id, key, value) VALUES (?, 'fields_seed_version', '7')")
+            .bind(ORG)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut split = Profile::new("split");
+        split.set("birthplace", matchmaking_core::Value::Text("فارس، شیراز".into()), matchmaking_core::Provenance::User);
+        MmRepository::insert_profile(&pool, &split).await.unwrap();
+        let mut city_only = Profile::new("city-only");
+        city_only.set("birthplace", matchmaking_core::Value::Text("روستای کن".into()), matchmaking_core::Provenance::User);
+        MmRepository::insert_profile(&pool, &city_only).await.unwrap();
+
+        let reg = MmRepository::registry(&pool).await.unwrap();
+        if let FieldKind::Choice(opts) = &reg.get("education").unwrap().kind {
+            assert!(opts.iter().any(|o| o == "associate"), "associate is added: {opts:?}");
+        }
+        let stored = MmRepository::get_profile(&pool, "split").await.unwrap().unwrap().profile;
+        assert_eq!(stored.get("birth_province"), Some(&matchmaking_core::Value::Text("فارس".into())));
+        assert_eq!(stored.get("birth_city"), Some(&matchmaking_core::Value::Text("شیراز".into())));
+        let stored = MmRepository::get_profile(&pool, "city-only").await.unwrap().unwrap().profile;
+        assert_eq!(stored.get("birth_province"), None);
+        assert_eq!(stored.get("birth_city"), Some(&matchmaking_core::Value::Text("روستای کن".into())));
+    }
+
+    #[test]
+    fn associate_option_is_only_added_to_the_untouched_default_list() {
+        let reg = default_registry();
+        let default = reg.get("education").unwrap().clone();
+
+        let mut untouched = default.clone();
+        if let FieldKind::Choice(opts) = &mut untouched.kind {
+            opts.retain(|o| o != "associate");
+        }
+        assert!(backfill_associate_option(&mut untouched, &default));
+        if let FieldKind::Choice(opts) = &untouched.kind {
+            assert_eq!(opts.iter().position(|o| o == "associate"), Some(2));
+        }
+        assert!(!backfill_associate_option(&mut untouched, &default), "idempotent");
+
+        let mut customized = default.clone();
+        if let FieldKind::Choice(opts) = &mut customized.kind {
+            opts.retain(|o| o != "associate" && o != "other");
+        }
+        assert!(!backfill_associate_option(&mut customized, &default), "a customized list is untouched");
     }
 }

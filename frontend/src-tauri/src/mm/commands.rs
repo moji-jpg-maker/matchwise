@@ -135,7 +135,11 @@ pub(crate) fn summary(sp: &StoredProfile, reg: &matchmaking_core::FieldRegistry,
 /// Big Five applicability for one profile, from any questionnaire response whose instrument targets a Big Five field.
 async fn completion_ctx(pool: &sqlx::SqlitePool, profile_id: &str) -> Result<CompletionContext, String> {
     let ids = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
-    Ok(CompletionContext { big5_applies: ids.contains(profile_id) })
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+    Ok(CompletionContext {
+        big5_applies: ids.contains(profile_id),
+        photo_count: photos.get(profile_id).copied().unwrap_or(0),
+    })
 }
 
 #[tauri::command]
@@ -244,9 +248,13 @@ pub async fn mm_list_profiles(
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let all = MmRepository::list_profiles(pool, include_deactivated.unwrap_or(false)).await.map_err(err)?;
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
     Ok(all
         .iter()
-        .map(|sp| summary(sp, &reg, &CompletionContext { big5_applies: big5.contains(&sp.profile.id) }))
+        .map(|sp| summary(sp, &reg, &CompletionContext {
+            big5_applies: big5.contains(&sp.profile.id),
+            photo_count: photos.get(&sp.profile.id).copied().unwrap_or(0),
+        }))
         .collect())
 }
 
@@ -284,11 +292,15 @@ pub async fn mm_search_profiles(
     let hits = search(&profiles, &filter, include_unknown.unwrap_or(false));
     let by_id: BTreeMap<&str, &StoredProfile> = stored.iter().map(|s| (s.profile.id.as_str(), s)).collect();
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
     Ok(hits
         .into_iter()
         .filter_map(|h| {
             by_id.get(h.profile_id.as_str()).map(|sp| SearchResultRow {
-                summary: summary(sp, &reg, &CompletionContext { big5_applies: big5.contains(&sp.profile.id) }),
+                summary: summary(sp, &reg, &CompletionContext {
+                    big5_applies: big5.contains(&sp.profile.id),
+                    photo_count: photos.get(&sp.profile.id).copied().unwrap_or(0),
+                }),
                 match_result: format!("{:?}", h.result).to_lowercase(),
             })
         })

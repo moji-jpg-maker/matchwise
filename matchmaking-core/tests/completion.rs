@@ -21,6 +21,8 @@ fn valid_profile() -> Profile {
         ("height_cm", n(165.0)),
         ("weight_kg", n(60.0)),
         ("birthplace", txt("Shiraz")),
+        ("birth_province", txt("Fars")),
+        ("birth_city", txt("Shiraz")),
         ("city", txt("Shiraz")),
         ("province", txt("Fars")),
         ("family_origin", txt("Shiraz")),
@@ -53,6 +55,14 @@ fn issue_fields(report: &CompletionReport) -> Vec<&str> {
     report.issues.iter().map(|i| i.field.as_str()).collect()
 }
 
+fn photo_ctx() -> CompletionContext {
+    CompletionContext { photo_count: 1, ..Default::default() }
+}
+
+fn big5_ctx() -> CompletionContext {
+    CompletionContext { big5_applies: true, photo_count: 1 }
+}
+
 fn complete_row(age: f64) -> BTreeMap<String, Value> {
     BTreeMap::from([
         ("gender".to_string(), txt("female")),
@@ -66,11 +76,19 @@ fn complete_row(age: f64) -> BTreeMap<String, Value> {
 #[test]
 fn a_fully_valid_profile_is_complete() {
     let reg = default_registry();
-    let report = valid_profile().completion_report(&reg, &CompletionContext::default());
+    let report = valid_profile().completion_report(&reg, &photo_ctx());
     assert!(report.issues.is_empty(), "{:?}", report.issues);
     assert_eq!(report.completeness, Some(1.0));
     assert_eq!(report.filled, report.applicable);
     assert!(report.is_complete());
+}
+
+#[test]
+fn a_profile_without_a_photo_is_incomplete() {
+    let reg = default_registry();
+    let report = valid_profile().completion_report(&reg, &CompletionContext::default());
+    assert!(!report.is_complete());
+    assert!(report.issues.iter().any(|issue| issue.field == "photos"), "{:?}", report.issues);
 }
 
 #[test]
@@ -86,7 +104,7 @@ fn every_required_applicable_field_reports_a_missing_issue() {
     for key in required {
         let mut p = valid_profile();
         p.fields.remove(&key);
-        let report = p.completion_report(&reg, &CompletionContext::default());
+        let report = p.completion_report(&reg, &photo_ctx());
         assert!(issue_fields(&report).contains(&key.as_str()), "{key} removal was not reported: {:?}", report.issues);
         assert!(report.completeness.unwrap() < 1.0, "{key}");
     }
@@ -98,7 +116,7 @@ fn blank_or_whitespace_text_is_blank_not_filled() {
     for blank in ["", "   ", "\t\n"] {
         let mut p = valid_profile();
         set(&mut p, "about", txt(blank));
-        let report = p.completion_report(&reg, &CompletionContext::default());
+        let report = p.completion_report(&reg, &photo_ctx());
         assert!(
             report.issues.iter().any(|i| i.field == "about" && i.kind == CompletionIssueKind::Blank),
             "{blank:?}: {:?}",
@@ -127,7 +145,7 @@ fn invalid_choices_and_out_of_range_numbers_are_invalid() {
     for (key, value, kind) in cases {
         let mut p = valid_profile();
         set(&mut p, key, value.clone());
-        let report = p.completion_report(&reg, &CompletionContext::default());
+        let report = p.completion_report(&reg, &photo_ctx());
         assert!(
             report.issues.iter().any(|i| i.field == key && i.kind == kind),
             "{key} = {value:?} was not {kind:?}: {:?}",
@@ -144,7 +162,7 @@ fn false_and_zero_are_valid_filled_values() {
     set(&mut p, "accepts_children", Value::Bool(false));
     set(&mut p, "children_count", n(0.0));
     set(&mut p, "siblings_count", n(0.0));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(report.is_complete(), "{:?}", report.issues);
 }
 
@@ -157,7 +175,7 @@ fn children_are_conditional_and_require_exactly_the_count() {
     set(&mut p, "has_children", Value::Bool(true));
     set(&mut p, "children_count", n(2.0));
     set(&mut p, "children", Value::Records(vec![complete_row(4.0), complete_row(7.0)]));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(report.is_complete(), "{:?}", report.issues);
 
     // count/row mismatch
@@ -165,7 +183,7 @@ fn children_are_conditional_and_require_exactly_the_count() {
     set(&mut p, "has_children", Value::Bool(true));
     set(&mut p, "children_count", n(3.0));
     set(&mut p, "children", Value::Records(vec![complete_row(4.0), complete_row(7.0)]));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(
         report.issues.iter().any(|i| i.field == "children" && i.kind == CompletionIssueKind::CountMismatch),
         "{:?}",
@@ -176,7 +194,7 @@ fn children_are_conditional_and_require_exactly_the_count() {
     let mut p = valid_profile();
     set(&mut p, "has_children", Value::Bool(true));
     set(&mut p, "children_count", n(1.0));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(report.issues.iter().any(|i| i.field == "children" && i.kind == CompletionIssueKind::Missing), "{:?}", report.issues);
 
     // a row missing a subfield
@@ -186,7 +204,7 @@ fn children_are_conditional_and_require_exactly_the_count() {
     let mut row = complete_row(4.0);
     row.remove("custody");
     set(&mut p, "children", Value::Records(vec![row]));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(
         report.issues.iter().any(|i| i.field == "children" && i.kind == CompletionIssueKind::IncompleteRecord),
         "{:?}",
@@ -197,7 +215,7 @@ fn children_are_conditional_and_require_exactly_the_count() {
     let mut p = valid_profile();
     set(&mut p, "has_children", Value::Bool(false));
     set(&mut p, "children", Value::Records(vec![complete_row(4.0)]));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(
         report.issues.iter().any(|i| i.field == "children" && i.kind == CompletionIssueKind::Contradiction),
         "{:?}",
@@ -212,13 +230,13 @@ fn age_and_date_of_birth_are_independent_and_both_must_be_adult() {
     let mut p = valid_profile();
     set(&mut p, "age", n(18.0));
     set(&mut p, "date_of_birth", txt("2000-01-01"));
-    assert!(p.completion_report(&reg, &CompletionContext::default()).is_complete());
+    assert!(p.completion_report(&reg, &photo_ctx()).is_complete());
 
     // a minor date of birth is invalid
     let mut p = valid_profile();
     let this_year = 2026;
     set(&mut p, "date_of_birth", txt(&format!("{}-01-01", this_year - 10)));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(
         report.issues.iter().any(|i| i.field == "date_of_birth" && i.kind == CompletionIssueKind::Invalid),
         "{:?}",
@@ -229,7 +247,7 @@ fn age_and_date_of_birth_are_independent_and_both_must_be_adult() {
     let mut p = valid_profile();
     p.fields.remove("age");
     p.fields.remove("date_of_birth");
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert!(issue_fields(&report).contains(&"age"));
     assert!(issue_fields(&report).contains(&"date_of_birth"));
 }
@@ -238,10 +256,10 @@ fn age_and_date_of_birth_are_independent_and_both_must_be_adult() {
 fn big_five_is_required_only_when_applicable() {
     let reg = default_registry();
     // no questionnaire and no stored scores: complete without Big Five
-    assert!(valid_profile().completion_report(&reg, &CompletionContext::default()).is_complete());
+    assert!(valid_profile().completion_report(&reg, &photo_ctx()).is_complete());
 
     // applicable: all five are required
-    let ctx = CompletionContext { big5_applies: true };
+    let ctx = big5_ctx();
     let report = valid_profile().completion_report(&reg, &ctx);
     let big5_issues = report.issues.iter().filter(|i| i.field.starts_with("big5_")).count();
     assert_eq!(big5_issues, 5, "{:?}", report.issues);
@@ -263,6 +281,6 @@ fn big_five_is_required_only_when_applicable() {
     // a stored score makes Big Five applicable even without questionnaire context
     let mut p = valid_profile();
     set(&mut p, "big5_openness", n(12.0));
-    let report = p.completion_report(&reg, &CompletionContext::default());
+    let report = p.completion_report(&reg, &photo_ctx());
     assert_eq!(report.issues.iter().filter(|i| i.field.starts_with("big5_")).count(), 4);
 }

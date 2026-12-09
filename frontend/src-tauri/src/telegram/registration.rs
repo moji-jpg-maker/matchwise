@@ -8,13 +8,15 @@
 //! Abuse is bounded per chat (messages per minute), per organization (new chats per hour) and per day, and a chat can
 //! be blocked outright. An unfinished registration is reminded twice and archived after a week.
 
-use super::engine::{ask_field, completion_ctx, editable_queue, maybe_start_children, parse_typed, save_answer_as, state_list, state_str};
+use super::engine::{
+    ask_field_opts, completion_ctx, editable, maybe_start_children, parse_typed, save_answer_as, state_list, state_str,
+};
 use super::render;
 use super::repo::{self, Link};
 use super::types::{button, Reply};
 use crate::mm::repository::MmRepository;
 use chrono::{DateTime, Duration, Utc};
-use matchmaking_core::{Actor, FieldRegistry, Locale, Profile};
+use matchmaking_core::{display_entry_in, display_value_in, Actor, FieldRegistry, Locale, Profile, Provenance, Value};
 use rand::RngCore;
 use serde_json::{json, Value as Json};
 use sqlx::{Row, SqlitePool};
@@ -198,10 +200,6 @@ pub async fn throttled(pool: &SqlitePool, chat_id: i64) -> Result<bool, String> 
 
 // ------------------------------------------------------------------ entry point
 
-fn language_keyboard() -> super::types::Keyboard {
-    vec![vec![button("English", "reg:lang:en"), button("فارسی", "reg:lang:fa")]]
-}
-
 fn consent_prompt(chat_id: i64, locale: Locale) -> Reply {
     Reply::with_keyboard(
         chat_id,
@@ -218,13 +216,15 @@ fn challenge_prompt(chat_id: i64, locale: Locale, challenge: &str) -> Reply {
     )
 }
 
-/// `/start` in a chat that is not linked. Creates the draft profile and the link, then asks for a language.
-pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Option<&str>, locale: Locale) -> R {
+/// `/start` in a chat that is not linked. Creates the draft profile and the link, then asks the human check.
+/// A new registration always begins in Persian; `/language` still switches it.
+pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Option<&str>, _locale: Locale) -> R {
     match admit(pool, chat_id).await? {
         Admission::Blocked => return Ok(vec![]),
-        Admission::DailyLimit | Admission::HourlyLimit => return Ok(vec![Reply::text(chat_id, render::registration_paused_text(locale))]),
+        Admission::DailyLimit | Admission::HourlyLimit => return Ok(vec![Reply::text(chat_id, render::registration_paused_text(Locale::Fa))]),
         Admission::Allowed => {}
     }
+    let locale = Locale::Fa;
     let profile_id = uuid::Uuid::new_v4().to_string();
     MmRepository::insert_profile_with_status(pool, &Profile::new(&profile_id), "draft").await.map_err(err)?;
     if let Err(e) = repo::create_link(pool, &profile_id, chat_id, user_id, username, locale).await {
@@ -232,15 +232,14 @@ pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Opti
         return Err(format!("{e:?}"));
     }
     let challenge = nonce();
-    put(pool, chat_id, user_id, username, &profile_id, "awaiting_language", locale, &challenge).await?;
+    put(pool, chat_id, user_id, username, &profile_id, "awaiting_challenge", locale, &challenge).await?;
     MmRepository::audit_as(pool, Actor::Candidate, "registration_started", "profile", &profile_id, None).await;
-    Ok(vec![Reply::with_keyboard(chat_id, render::registration_language_text(locale), language_keyboard())])
+    Ok(vec![challenge_prompt(chat_id, locale, &challenge)])
 }
 
 /// Re-send whatever the person is waiting for, so a duplicate `/start` never loses their place.
 pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
     let Some(reg) = get(pool, link.chat_id).await? else {
-        // An invited profile that never finished consent, or an already completed one: the old welcome is right.
         let stored = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?;
         let show = repo::show_first_name(pool).await.map_err(err)?;
         let name = stored.map_or_else(
@@ -252,7 +251,12 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
     match reg.state.as_str() {
-        "awaiting_language" => Ok(vec![Reply::with_keyboard(chat_id, render::registration_language_text(loc), language_keyboard())]),
+        "awaiting_language" => {
+            // Legacy rows: the language picker is gone, so continue to the human check in the stored language.
+            set_state(pool, chat_id, "awaiting_challenge").await?;
+            let challenge = reg.challenge.unwrap_or_else(nonce);
+            Ok(vec![challenge_prompt(chat_id, loc, &challenge)])
+        }
         "awaiting_challenge" => {
             let challenge = reg.challenge.unwrap_or_else(nonce);
             Ok(vec![challenge_prompt(chat_id, loc, &challenge)])
@@ -261,10 +265,11 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
         "collecting" => match repo::get_state(pool, chat_id).await.map_err(err)? {
             Some(st) if state_str(&st, "flow").as_deref() == Some("register") => {
                 let regs = MmRepository::registry(pool).await.map_err(err)?;
-                let Some(key) = state_str(&st, "current") else { return begin_wizard(pool, link).await };
-                match regs.get(&key).cloned() {
-                    Some(def) => Ok(vec![ask_field(chat_id, loc, &def, &state_list(&st, "multi"))]),
-                    None => begin_wizard(pool, link).await,
+                let wizard = Wizard::from_state(&st);
+                match state_str(&st, "step").as_deref() {
+                    Some("review") => review(pool, link, &regs, wizard, vec![]).await,
+                    Some("photo") => photo_step(pool, link, &regs, wizard, vec![]).await,
+                    _ => ask_wizard(pool, link, &regs, wizard, vec![], None).await,
                 }
             }
             _ => begin_wizard(pool, link).await,
@@ -276,7 +281,7 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
 // ------------------------------------------------------------------ buttons
 
 /// Handles `reg:*` button presses.
-pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str) -> R {
+pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, message_id: Option<i64>) -> R {
     let mut out: Vec<Reply> = vec![];
     let chat_id = link.chat_id;
     let loc = link.locale;
@@ -291,6 +296,10 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str) -
     if !ACTIVE_STATES.contains(&reg.state.as_str()) {
         out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
         return Ok(out);
+    }
+    // Answering removes the keyboard from the message that was tapped.
+    if let Some(mid) = message_id {
+        out.push(Reply::EditMarkup { chat_id, message_id: mid, keyboard: None });
     }
     let result = async {
         if let Some(code) = rest.strip_prefix("lang:") {
@@ -331,6 +340,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str) -
                 MmRepository::audit_as(pool, Actor::Candidate, "telegram_consent", "profile", &link.profile_id, Some(&format!("v{}", repo::CONSENT_VERSION))).await;
                 set_state(pool, chat_id, "collecting").await?;
                 let fresh = Link { consented: true, ..link.clone() };
+                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
                 out.extend(begin_wizard(pool, &fresh).await?);
                 return Ok(());
             }
@@ -340,8 +350,36 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str) -
                 out.push(Reply::text(chat_id, render::consent_declined_text(loc)));
                 return Ok(());
             }
-            "photo:skip" => {
-                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_photo_skipped_text(loc)) });
+            "likehome" => {
+                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
+                out.extend(copy_residence_to_birth(pool, link).await?);
+                return Ok(());
+            }
+            "photo:done" => {
+                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
+                let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+                if photos.get(&link.profile_id).copied().unwrap_or(0) == 0 {
+                    out.push(Reply::text(chat_id, render::registration_photo_needed_text(loc)));
+                    return Ok(());
+                }
+                let regs = MmRepository::registry(pool).await.map_err(err)?;
+                let st = repo::get_state(pool, chat_id).await.map_err(err)?.unwrap_or_else(|| json!({}));
+                out.extend(review(pool, link, &regs, Wizard::from_state(&st), vec![]).await?);
+                return Ok(());
+            }
+            _ if rest.starts_with("date:") => {
+                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
+                out.extend(pending_date_choice(pool, link, rest).await?);
+                return Ok(());
+            }
+            _ if rest.starts_with("prov:") => {
+                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
+                out.extend(pending_province_choice(pool, link, rest).await?);
+                return Ok(());
+            }
+            "city:y" | "city:n" => {
+                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
+                out.extend(pending_city_choice(pool, link, rest == "city:y").await?);
                 return Ok(());
             }
             _ => {
@@ -356,51 +394,777 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str) -
 
 // ------------------------------------------------------------------ the wizard
 
-async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
+const SECTION_COUNT: usize = 6;
+
+fn section_of(key: &str) -> usize {
+    match key {
+        "full_name" | "gender" | "date_of_birth" | "province" | "city" | "birth_province" | "birth_city"
+        | "family_origin" | "telegram_username" | "phone" => 0,
+        "height_cm" | "weight_kg" => 1,
+        "marital_status" | "has_children" | "children" | "children_count" | "accepts_children" | "siblings_count"
+        | "father_occupation" | "mother_occupation" => 2,
+        "education" | "occupation" | "employment_status" | "financial_situation" => 3,
+        "religion" | "religiosity" | "smoking" | "health_notes" | "lifestyle_notes" | "about" => 4,
+        key if key.starts_with("partner_") => 5,
+        _ => 0,
+    }
+}
+
+fn system_field(key: &str) -> bool {
+    // `birthplace` is retired: the four location fields replace it.
+    matches!(key, "profile_completed_at" | "telegram_phone" | "birthplace")
+}
+
+/// Whether a field should be asked right now, given the answers already stored. Derived fields are never asked.
+pub(super) fn should_ask(profile: &Profile, key: &str) -> bool {
+    match key {
+        "children" => matches!(profile.get("has_children"), Some(Value::Bool(true)))
+            || matches!(profile.get("children"), Some(Value::Records(rows)) if !rows.is_empty()),
+        "occupation" => !matches!(
+            profile.get("employment_status"),
+            Some(Value::Text(t)) if matches!(t.as_str(), "unemployed" | "student" | "not_applicable")
+        ),
+        "partner_accepts_children" => matches!(profile.get("has_children"), Some(Value::Bool(true))),
+        // The combined range questions fill both ends.
+        "partner_age_max" | "partner_height_max" => false,
+        _ => true,
+    }
+}
+
+fn section_order(section: usize, key: &str) -> usize {
+    match section {
+        0 => match key {
+            "full_name" => 0,
+            "gender" => 1,
+            "date_of_birth" => 2,
+            "province" => 3,
+            "city" => 4,
+            "birth_province" => 5,
+            "birth_city" => 6,
+            "family_origin" => 7,
+            "telegram_username" => 8,
+            "phone" => 9,
+            _ => 10,
+        },
+        3 => match key {
+            "education" => 0,
+            "employment_status" => 1,
+            "occupation" => 2,
+            "financial_situation" => 3,
+            _ => 4,
+        },
+        _ => 0,
+    }
+}
+
+/// Build the six sections in registry order. `for_edit` keeps fields that are already filled so a section can be
+/// reopened and changed; the registration wizard only asks what is still missing.
+fn build_sections(profile: &Profile, reg: &FieldRegistry, for_edit: bool) -> Vec<Vec<String>> {
+    let mut sections = vec![vec![]; SECTION_COUNT];
+    for def in reg.defs() {
+        if !editable(def) || def.derived || system_field(&def.key) {
+            continue;
+        }
+        if !for_edit && profile.get(&def.key).is_some() {
+            continue;
+        }
+        sections[section_of(&def.key)].push(def.key.clone());
+    }
+    for (index, section) in sections.iter_mut().enumerate() {
+        section.sort_by_key(|key| section_order(index, key));
+    }
+    sections
+}
+
+#[derive(Debug, Clone)]
+struct Wizard {
+    flow: String,
+    sections: Vec<Vec<String>>,
+    section: usize,
+    queue: Vec<String>,
+    rev: String,
+}
+
+impl Wizard {
+    fn from_state(st: &Json) -> Wizard {
+        let flow = state_str(st, "flow").unwrap_or_else(|| "register".to_string());
+        let sections = match st.get("sections").and_then(|v| v.as_array()) {
+            Some(list) => list
+                .iter()
+                .map(|section| {
+                    section
+                        .as_array()
+                        .map(|items| items.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default()
+                })
+                .collect(),
+            None => vec![state_list(st, "queue")],
+        };
+        let section = st.get("section").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let rev = state_str(st, "rev").unwrap_or_else(nonce);
+        Wizard { flow, sections, section, queue: state_list(st, "queue"), rev }
+    }
+
+    fn state(&self) -> Json {
+        json!({
+            "flow": self.flow,
+            "section": self.section,
+            "sections": self.sections,
+            "queue": self.queue,
+            "current": self.queue.first(),
+            "multi": [],
+            "rev": self.rev,
+        })
+    }
+}
+
+fn prefill_username(profile: &mut Profile, link: &Link) {
+    if profile.get("telegram_username").is_none() {
+        if let Some(username) = link.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            profile.set("telegram_username", Value::Text(username.to_string()), Provenance::User);
+        }
+    }
+}
+
+fn with_note(reply: Reply, note: Option<String>) -> Reply {
+    let Some(note) = note else { return reply };
+    match reply {
+        Reply::Send { chat_id, text, keyboard } => Reply::Send { chat_id, text: format!("{note}\n{text}"), keyboard },
+        Reply::RequestContact { chat_id, text, button_text } => Reply::RequestContact { chat_id, text: format!("{note}\n{text}"), button_text },
+        other => other,
+    }
+}
+
+fn add_button(reply: Reply, text: &str, data: &str) -> Reply {
+    match reply {
+        Reply::Send { chat_id, text: body, keyboard } => {
+            let mut kb = keyboard.unwrap_or_default();
+            kb.push(vec![button(text.to_string(), data.to_string())]);
+            Reply::Send { chat_id, text: body, keyboard: Some(kb) }
+        }
+        other => other,
+    }
+}
+
+pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
-    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
-    let ctx = completion_ctx(pool, &link.profile_id).await?;
-    let queue = editable_queue(&p.profile, &reg, &ctx);
-    let out = vec![Reply::text(link.chat_id, render::registration_welcome_text(link.locale))];
-    next_question(pool, link, &reg, queue, out).await
+    let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    prefill_username(&mut p.profile, link);
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    let sections = build_sections(&p.profile, &reg, false);
+    let queue = sections.first().cloned().unwrap_or_default();
+    let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
+    ask_wizard(pool, link, &reg, wizard, vec![], Some(render::registration_welcome_text(link.locale))).await
 }
 
-pub(super) async fn next_question(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut queue: Vec<String>, mut out: Vec<Reply>) -> R {
-    if let Some(replies) = maybe_start_children(pool, link, reg, "register", &queue).await? {
-        out.extend(replies);
-        return Ok(out);
-    }
-    if let Some(next) = queue.first().cloned() {
-        repo::set_state(pool, link.chat_id, &json!({"flow": "register", "queue": queue, "current": next, "multi": []})).await.map_err(err)?;
-        out.push(ask_field(link.chat_id, link.locale, reg.get(&next).ok_or("field missing")?, &[]));
-        return Ok(out);
-    }
-    complete(pool, link, out).await
+fn applicable_fields(profile: &Profile, section: &[String]) -> Vec<String> {
+    section.iter().filter(|k| should_ask(profile, k)).cloned().collect()
 }
 
-/// Move to the next question, or finish. Called by the shared `edit:` callback handling and by free text.
+/// Continue the wizard from wherever it is: trim fields that no longer apply, move across sections, and ask the
+/// next question. When every section is done it asks for a photo (if there is none) and then shows the review gate.
+async fn ask_wizard(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard: Wizard, mut out: Vec<Reply>, note: Option<String>) -> R {
+    let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    loop {
+        while let Some(first) = wizard.queue.first().cloned() {
+            if should_ask(&p.profile, &first) {
+                break;
+            }
+            wizard.queue.remove(0);
+        }
+        if !wizard.queue.is_empty() {
+            break;
+        }
+        let mut next = wizard.section + 1;
+        while next < wizard.sections.len() {
+            if !wizard.sections[next].is_empty() {
+                wizard.section = next;
+                wizard.queue = wizard.sections[next].clone();
+                break;
+            }
+            next += 1;
+        }
+        if next >= wizard.sections.len() {
+            return match wizard.flow.as_str() {
+                "register" => {
+                    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+                    if photos.get(&link.profile_id).copied().unwrap_or(0) == 0 {
+                        photo_step(pool, link, reg, wizard, out).await
+                    } else {
+                        review(pool, link, reg, wizard, out).await
+                    }
+                }
+                _ => section_menu(pool, link, reg, out).await,
+            };
+        }
+    }
+    let key = wizard.queue.first().cloned().ok_or("empty queue")?;
+    let def = reg.get(&key).ok_or("field missing")?.clone();
+    // A fresh revision makes every button from an earlier question stale.
+    wizard.rev = nonce();
+    repo::set_state(pool, link.chat_id, &wizard.state()).await.map_err(err)?;
+
+    if key == "children" {
+        if let Some(replies) = maybe_start_children(pool, link, reg, &wizard.flow, &wizard.queue).await? {
+            out.extend(replies);
+            return Ok(out);
+        }
+    }
+
+    let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
+    let position = applicable.iter().position(|k| k == &key).unwrap_or(0);
+    let progress = render::section_progress(link.locale, wizard.section, wizard.sections.len(), position, applicable.len());
+    let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &key).unwrap_or(false);
+    let reply = if key == "phone" && p.profile.get("phone").is_none() {
+        Reply::request_contact(link.chat_id, render::contact_request_text(link.locale), link.locale.pick("Share my phone number", "ارسال شماره تلفن من"))
+    } else {
+        ask_field_opts(link.chat_id, link.locale, &def, &[], Some(progress), position == 0, true, None, skip_all, Some(&wizard.rev))
+    };
+    let reply = if key == "birth_province" {
+        add_button(reply, link.locale.pick("Same as where I live", "مثل محل سکونت"), "reg:likehome")
+    } else {
+        reply
+    };
+    out.push(with_note(reply, note));
+    Ok(out)
+}
+
+/// Move to the next question. Called by the shared `edit:` callback handling, free text, and child records.
 pub async fn advance(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, out: Vec<Reply>) -> R {
-    let mut queue = state_list(st, "queue");
-    if !queue.is_empty() {
-        queue.remove(0);
+    advance_with_note(pool, link, reg, st, out, None).await
+}
+
+pub async fn advance_with_note(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, out: Vec<Reply>, note: Option<String>) -> R {
+    let mut wizard = Wizard::from_state(st);
+    if !wizard.queue.is_empty() {
+        wizard.queue.remove(0);
     }
-    next_question(pool, link, reg, queue, out).await
+    ask_wizard(pool, link, reg, wizard, out, note).await
+}
+
+/// Go back one question, within the section or into the previous one. Answers stay stored.
+pub async fn back(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, out: Vec<Reply>) -> R {
+    let mut wizard = Wizard::from_state(st);
+    let current = wizard.queue.first().cloned();
+    let position = current.as_ref().and_then(|key| wizard.sections.get(wizard.section).and_then(|s| s.iter().position(|k| k == key)));
+    if let Some(position) = position {
+        if position > 0 {
+            wizard.queue = wizard.sections[wizard.section][position - 1..].to_vec();
+        } else if wizard.section > 0 {
+            let mut prev = wizard.section - 1;
+            loop {
+                if !wizard.sections[prev].is_empty() {
+                    wizard.section = prev;
+                    wizard.queue = wizard.sections[prev].clone();
+                    break;
+                }
+                if prev == 0 {
+                    break;
+                }
+                prev -= 1;
+            }
+        }
+    }
+    ask_wizard(pool, link, reg, wizard, out, None).await
+}
+
+/// Skip the rest of the current section (the partner-preferences section's "not important" path).
+pub async fn skip_section(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, out: Vec<Reply>) -> R {
+    let mut wizard = Wizard::from_state(st);
+    wizard.queue.clear();
+    ask_wizard(pool, link, reg, wizard, out, None).await
+}
+
+fn normalize_range(text: &str) -> String {
+    super::engine::normalize_digits(text)
+        .replace("تا", " ")
+        .replace(['-', '–', '—', '٫', ','], " ")
+}
+
+fn parse_range(text: &str) -> Option<(f64, f64)> {
+    let nums: Vec<f64> = normalize_range(text).split_whitespace().filter_map(|p| p.parse::<f64>().ok()).collect();
+    if nums.len() != 2 || !nums.iter().all(|n| n.is_finite()) {
+        return None;
+    }
+    Some((nums[0].min(nums[1]), nums[0].max(nums[1])))
 }
 
 /// A free-text answer to the current question.
 pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
-    let chat_id = link.chat_id;
     let loc = link.locale;
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let Some(key) = state_str(&st, "current") else { return begin_wizard(pool, link).await };
     let Some(def) = reg.get(&key).cloned() else { return begin_wizard(pool, link).await };
-    let Some(value) = parse_typed(&def, text) else {
-        return Ok(vec![Reply::text(chat_id, loc.pick("I could not read that.", "نتوانستم این را بخوانم.")), ask_field(chat_id, loc, &def, &state_list(&st, "multi"))]);
-    };
-    match save_answer_as(pool, link, &reg, &key, value, Actor::Candidate).await? {
-        Err(msg) => Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))), ask_field(chat_id, loc, &def, &[])]),
-        Ok(msg) => advance(pool, link, &reg, &st, vec![Reply::text(chat_id, msg)]).await,
+
+    match key.as_str() {
+        "date_of_birth" => return handle_date(pool, link, &reg, &st, &def, text).await,
+        "province" | "birth_province" => return handle_province(pool, link, &reg, &st, &def, text).await,
+        "city" | "birth_city" => return handle_city(pool, link, &reg, &st, &def, text).await,
+        "partner_age_min" | "partner_height_min" => return handle_range(pool, link, &reg, &st, &def, text).await,
+        "phone" => {
+            let Some(phone) = super::engine::typed_phone(text) else {
+                return reprompt_invalid(pool, link, &reg, &st, &def, render::phone_invalid_text(loc)).await;
+            };
+            let echo = render::answer_echo(loc, def.label_for(loc), &phone);
+            return save_and_advance(pool, link, &reg, &st, &key, Value::Text(phone), Some(text.to_string()), Some(echo)).await;
+        }
+        _ => {}
     }
+
+    let Some(value) = parse_typed(&def, text) else {
+        let message = loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string();
+        return reprompt_invalid(pool, link, &reg, &st, &def, message).await;
+    };
+    let shown = display_value_in(&reg, &key, &value, loc).unwrap_or_default();
+    let echo = render::answer_echo(loc, def.label_for(loc), &shown);
+    save_and_advance(pool, link, &reg, &st, &key, value, Some(text.to_string()), Some(echo)).await
+}
+
+async fn reprompt_invalid(pool: &SqlitePool, link: &Link, _reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, message: String) -> R {
+    let loc = link.locale;
+    let wizard = Wizard::from_state(st);
+    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
+    let position = applicable.iter().position(|k| k == &def.key).unwrap_or(0);
+    let progress = render::section_progress(loc, wizard.section, wizard.sections.len(), position, applicable.len());
+    let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &def.key).unwrap_or(false);
+    Ok(vec![
+        Reply::text(link.chat_id, message),
+        ask_field_opts(link.chat_id, loc, def, &[], Some(progress), false, true, None, skip_all, Some(&wizard.rev)),
+    ])
+}
+
+async fn save_and_advance(
+    pool: &SqlitePool,
+    link: &Link,
+    reg: &FieldRegistry,
+    st: &Json,
+    key: &str,
+    value: Value,
+    raw: Option<String>,
+    echo: Option<String>,
+) -> R {
+    match save_answer_as(pool, link, reg, key, value, Actor::Candidate, raw).await? {
+        super::engine::SaveOutcome::Saved => advance_with_note(pool, link, reg, st, vec![], echo).await,
+        super::engine::SaveOutcome::Refused(msg) => advance_with_note(pool, link, reg, st, vec![Reply::text(link.chat_id, msg)], None).await,
+        super::engine::SaveOutcome::Invalid(msg) => {
+            let def = reg.get(key).cloned().ok_or("field missing")?;
+            let message = format!("{} {}", link.locale.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg));
+            reprompt_invalid(pool, link, reg, st, &def, message).await
+        }
+    }
+}
+
+async fn handle_date(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, text: &str) -> R {
+    let loc = link.locale;
+    match matchmaking_core::jalaali::parse_date(text) {
+        matchmaking_core::jalaali::DateParse::Single(c) => {
+            let value = format!("{} — {}", c.jalali, c.iso);
+            let echo = render::answer_echo(loc, def.label_for(loc), &value);
+            save_and_advance(pool, link, reg, st, "date_of_birth", Value::Text(c.iso), Some(text.to_string()), Some(echo)).await
+        }
+        matchmaking_core::jalaali::DateParse::Ambiguous(list) => {
+            let mut st2 = st.clone();
+            st2["pending_date"] = json!({
+                "raw": text,
+                "candidates": list.iter().map(|c| json!({"iso": c.iso, "label": format!("{} · {}", c.jalali, c.gregorian)})).collect::<Vec<_>>(),
+            });
+            repo::set_state(pool, link.chat_id, &st2).await.map_err(err)?;
+            let mut kb: super::types::Keyboard = list
+                .iter()
+                .enumerate()
+                .map(|(i, c)| vec![button(format!("{} · {}", c.jalali, c.gregorian), format!("reg:date:{i}"))])
+                .collect();
+            kb.push(vec![button(loc.pick("None of these", "هیچ‌کدام"), "reg:date:none")]);
+            Ok(vec![Reply::with_keyboard(
+                link.chat_id,
+                loc.pick("Which date did you mean?", "کدام تاریخ را منظور داشتید؟"),
+                kb,
+            )])
+        }
+        matchmaking_core::jalaali::DateParse::Invalid => {
+            reprompt_invalid(pool, link, reg, st, def, render::date_invalid_text(loc)).await
+        }
+    }
+}
+
+async fn pending_date_choice(pool: &SqlitePool, link: &Link, rest: &str) -> R {
+    let chat_id = link.chat_id;
+    let loc = link.locale;
+    let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else { return Ok(vec![]) };
+    let Some(pending) = st.get("pending_date") else { return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]) };
+    let raw = pending.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let candidates = pending.get("candidates").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let Some(choice) = rest.strip_prefix("date:") else { return Ok(vec![]) };
+    if choice == "none" {
+        let reg = MmRepository::registry(pool).await.map_err(err)?;
+        let def = reg.get("date_of_birth").cloned().ok_or("field missing")?;
+        return reprompt_invalid(pool, link, &reg, &st, &def, render::date_invalid_text(loc)).await;
+    }
+    let Some(index) = choice.parse::<usize>().ok().filter(|i| *i < candidates.len()) else {
+        return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]);
+    };
+    let iso = candidates[index].get("iso").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let label = candidates[index].get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let def = reg.get("date_of_birth").cloned().ok_or("field missing")?;
+    let mut st2 = st.clone();
+    if let Some(obj) = st2.as_object_mut() {
+        obj.remove("pending_date");
+    }
+    repo::set_state(pool, chat_id, &st2).await.map_err(err)?;
+    let echo = render::answer_echo(loc, def.label_for(loc), &label);
+    save_and_advance(pool, link, &reg, &st2, "date_of_birth", Value::Text(iso), Some(raw), Some(echo)).await
+}
+
+async fn handle_province(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, text: &str) -> R {
+    let loc = link.locale;
+    if let Some(canonical) = matchmaking_core::provinces::match_province(text) {
+        let echo = render::answer_echo(loc, def.label_for(loc), canonical);
+        return save_and_advance(pool, link, reg, st, &def.key, Value::Text(canonical.to_string()), Some(text.to_string()), Some(echo)).await;
+    }
+    let suggestions = matchmaking_core::provinces::suggest_provinces(text, 2);
+    if suggestions.is_empty() {
+        return reprompt_invalid(pool, link, reg, st, def, loc.pick("I could not find that province.", "این استان را پیدا نکردم.").to_string()).await;
+    }
+    let mut st2 = st.clone();
+    st2["pending_province"] = json!({
+        "key": def.key,
+        "raw": text,
+        "options": suggestions,
+    });
+    repo::set_state(pool, link.chat_id, &st2).await.map_err(err)?;
+    let mut kb: super::types::Keyboard = suggestions.iter().enumerate().map(|(i, p)| vec![button(*p, format!("reg:prov:{i}"))]).collect();
+    kb.push(vec![button(loc.pick("Save it as typed", "همین را ثبت کن"), "reg:prov:raw")]);
+    Ok(vec![Reply::with_keyboard(
+        link.chat_id,
+        loc.pick("Did you mean one of these?", "منظورتان یکی از این‌ها بود؟"),
+        kb,
+    )])
+}
+
+async fn pending_province_choice(pool: &SqlitePool, link: &Link, rest: &str) -> R {
+    let chat_id = link.chat_id;
+    let loc = link.locale;
+    let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else { return Ok(vec![]) };
+    let Some(pending) = st.get("pending_province") else { return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]) };
+    let key = pending.get("key").and_then(|v| v.as_str()).unwrap_or("province").to_string();
+    let raw = pending.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let options: Vec<String> = pending.get("options").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let choice = rest.strip_prefix("prov:").unwrap_or("");
+    let value = if choice == "raw" {
+        raw.clone()
+    } else {
+        let Some(index) = choice.parse::<usize>().ok().filter(|i| *i < options.len()) else {
+            return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]);
+        };
+        options[index].clone()
+    };
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let def = reg.get(&key).cloned().ok_or("field missing")?;
+    let mut st2 = st.clone();
+    if let Some(obj) = st2.as_object_mut() {
+        obj.remove("pending_province");
+    }
+    repo::set_state(pool, chat_id, &st2).await.map_err(err)?;
+    let echo = render::answer_echo(loc, def.label_for(loc), &value);
+    save_and_advance(pool, link, &reg, &st2, &key, Value::Text(value), Some(raw), Some(echo)).await
+}
+
+fn split_place(text: &str) -> Option<(String, String)> {
+    for sep in ['،', ','] {
+        if let Some((a, b)) = text.split_once(sep) {
+            let a = a.trim();
+            let b = b.trim();
+            if !a.is_empty() && !b.is_empty() {
+                return Some((a.to_string(), b.to_string()));
+            }
+        }
+    }
+    None
+}
+
+async fn handle_city(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, text: &str) -> R {
+    let loc = link.locale;
+    let province_key = if def.key == "birth_city" { "birth_province" } else { "province" };
+    if let Some((first, second)) = split_place(text) {
+        if let Some(province) = matchmaking_core::provinces::match_province(&first) {
+            let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+            let existing = match p.profile.get(province_key) {
+                Some(Value::Text(t)) => Some(t.clone()),
+                _ => None,
+            };
+            if let Some(existing) = existing.filter(|e| e != province) {
+                let mut st2 = st.clone();
+                st2["pending_city"] = json!({"city_key": def.key, "province_key": province_key, "province": province, "city": second, "raw": text, "existing": existing});
+                repo::set_state(pool, link.chat_id, &st2).await.map_err(err)?;
+                let message = match loc {
+                    Locale::En => format!("You entered the province {} but your province is already {}. Should I change it?", province, existing),
+                    Locale::Fa => format!("استان {} را نوشتید اما استان ثبت‌شده شما {} است. تغییر بدهم؟", province, existing),
+                };
+                return Ok(vec![Reply::with_keyboard(
+                    link.chat_id,
+                    message,
+                    vec![vec![
+                        button(loc.pick("Yes, change it", "بله، تغییر بده"), "reg:city:y"),
+                        button(loc.pick("No, keep mine", "نه، همین بماند"), "reg:city:n"),
+                    ]],
+                )]);
+            }
+            return save_place(pool, link, reg, st, province_key, &def.key, province, &second, text).await;
+        }
+    }
+    let echo = render::answer_echo(loc, def.label_for(loc), text);
+    save_and_advance(pool, link, reg, st, &def.key, Value::Text(text.to_string()), Some(text.to_string()), Some(echo)).await
+}
+
+async fn save_place(
+    pool: &SqlitePool,
+    link: &Link,
+    reg: &FieldRegistry,
+    st: &Json,
+    province_key: &str,
+    city_key: &str,
+    province: &str,
+    city: &str,
+    raw: &str,
+) -> R {
+    let loc = link.locale;
+    let _ = save_answer_as(pool, link, reg, province_key, Value::Text(province.to_string()), Actor::Candidate, Some(raw.to_string())).await?;
+    let city_def = reg.get(city_key).cloned().ok_or("field missing")?;
+    let echo = render::answer_echo(loc, city_def.label_for(loc), city);
+    save_and_advance(pool, link, reg, st, city_key, Value::Text(city.to_string()), Some(raw.to_string()), Some(echo)).await
+}
+
+async fn pending_city_choice(pool: &SqlitePool, link: &Link, accept: bool) -> R {
+    let chat_id = link.chat_id;
+    let loc = link.locale;
+    let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else { return Ok(vec![]) };
+    let Some(pending) = st.get("pending_city") else { return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]) };
+    let city_key = pending.get("city_key").and_then(|v| v.as_str()).unwrap_or("city").to_string();
+    let province_key = pending.get("province_key").and_then(|v| v.as_str()).unwrap_or("province").to_string();
+    let province = pending.get("province").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let city = pending.get("city").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw = pending.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let mut st2 = st.clone();
+    if let Some(obj) = st2.as_object_mut() {
+        obj.remove("pending_city");
+    }
+    repo::set_state(pool, chat_id, &st2).await.map_err(err)?;
+    if accept {
+        save_place(pool, link, &reg, &st2, &province_key, &city_key, &province, &city, &raw).await
+    } else {
+        let def = reg.get(&city_key).cloned().ok_or("field missing")?;
+        let echo = render::answer_echo(loc, def.label_for(loc), &city);
+        save_and_advance(pool, link, &reg, &st2, &city_key, Value::Text(city), Some(raw), Some(echo)).await
+    }
+}
+
+async fn handle_range(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, text: &str) -> R {
+    let loc = link.locale;
+    let Some((min, max)) = parse_range(text) else {
+        return reprompt_invalid(pool, link, reg, st, def, loc.pick("Send a range like 25 to 32.", "یک بازه مثل ۲۵ تا ۳۲ بفرستید.").to_string()).await;
+    };
+    let (max_key, label) = if def.key == "partner_age_min" {
+        ("partner_age_max", loc.pick("Partner's age range", "بازه سنی همسر"))
+    } else {
+        ("partner_height_max", loc.pick("Partner's height range", "بازه قد همسر"))
+    };
+    let _ = save_answer_as(pool, link, reg, &def.key, Value::Num(min), Actor::Candidate, Some(text.to_string())).await?;
+    let _ = save_answer_as(pool, link, reg, max_key, Value::Num(max), Actor::Candidate, Some(text.to_string())).await?;
+    let shown = format!("{} – {}", super::engine::normalize_digits(&min.to_string()), super::engine::normalize_digits(&max.to_string()));
+    let echo = render::answer_echo(loc, label, &shown);
+    advance_with_note(pool, link, reg, st, vec![], Some(echo)).await
+}
+
+async fn copy_residence_to_birth(pool: &SqlitePool, link: &Link) -> R {
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let province = match p.profile.get("province") { Some(Value::Text(t)) => t.clone(), _ => String::new() };
+    let city = match p.profile.get("city") { Some(Value::Text(t)) => t.clone(), _ => String::new() };
+    if province.is_empty() || city.is_empty() {
+        return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your residence is not set yet.", "محل سکونت شما هنوز ثبت نشده است."))]);
+    }
+    p.profile.set("birth_province", Value::Text(province), Provenance::User);
+    p.profile.set("birth_city", Value::Text(city), Provenance::User);
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    let st = repo::get_state(pool, link.chat_id).await.map_err(err)?.unwrap_or_else(|| json!({}));
+    // Both birth questions are answered now, so drop them from the queue rather than asking them again.
+    let mut wizard = Wizard::from_state(&st);
+    wizard.queue.retain(|key| key != "birth_province" && key != "birth_city");
+    ask_wizard(pool, link, &reg, wizard, vec![], None).await
+}
+
+/// The required photo step. It cannot be skipped; Continue appears once there is a photo.
+async fn photo_step(pool: &SqlitePool, link: &Link, _reg: &FieldRegistry, mut wizard: Wizard, mut out: Vec<Reply>) -> R {
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+    let count = photos.get(&link.profile_id).copied().unwrap_or(0);
+    wizard.rev = nonce();
+    let mut state = wizard.state();
+    state["step"] = json!("photo");
+    repo::set_state(pool, link.chat_id, &state).await.map_err(err)?;
+    let kb = if count > 0 {
+        vec![vec![button(render::registration_photo_continue_button(link.locale), "reg:photo:done")]]
+    } else {
+        vec![]
+    };
+    out.push(Reply::with_keyboard(link.chat_id, render::registration_photo_prompt(link.locale, count > 0), kb));
+    Ok(out)
+}
+
+/// The review gate: a grouped summary, one edit button per section, and an explicit confirm. Completion is only
+/// reachable through the confirm button (or the crash-repair sweep after it was pressed).
+async fn review(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard: Wizard, mut out: Vec<Reply>) -> R {
+    let loc = link.locale;
+    wizard.rev = nonce();
+    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    let report = p.profile.completion_report(reg, &ctx);
+    let missing: std::collections::BTreeSet<&str> = report.issues.iter().map(|i| i.field.as_str()).collect();
+    let mut text = String::from(render::review_text(loc));
+    for (index, fields) in wizard.sections.iter().enumerate() {
+        if fields.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("\n<b>{}</b>\n", render::esc(render::section_title(loc, index))));
+        let mut any = false;
+        for key in fields {
+            let Some(def) = reg.get(key) else { continue };
+            if !should_ask(&p.profile, key) {
+                continue;
+            }
+            if let Some(entry) = p.profile.fields.get(key) {
+                if let Some(shown) = display_entry_in(reg, key, entry, loc) {
+                    text.push_str(&format!("• {}: {}\n", render::esc(def.label_for(loc)), render::user_text(loc, &shown)));
+                    any = true;
+                    continue;
+                }
+                if let Some(Value::Records(rows)) = p.profile.get(key) {
+                    for (row_index, row) in rows.iter().enumerate() {
+                        let parts: Vec<String> = match &def.kind {
+                            matchmaking_core::FieldKind::Records(subs) => subs
+                                .iter()
+                                .filter_map(|sub| row.get(&sub.key).and_then(|v| display_value_in(reg, &sub.key, v, loc)))
+                                .collect(),
+                            _ => vec![],
+                        };
+                        let label = match loc {
+                            Locale::En => format!("Child {}", row_index + 1),
+                            Locale::Fa => format!("فرزند {}", super::engine::normalize_digits(&(row_index + 1).to_string())),
+                        };
+                        text.push_str(&format!("• {}: {}\n", label, render::user_text(loc, &parts.join(loc.pick(", ", "، ")))));
+                        any = true;
+                    }
+                }
+            }
+            if missing.contains(key.as_str()) {
+                text.push_str(&format!("• ⚠️ {}: {}\n", render::esc(def.label_for(loc)), loc.pick("not complete", "تکمیل نشده")));
+                any = true;
+            }
+        }
+        if !any {
+            text.push_str(&format!("• {}\n", loc.pick("not set", "تنظیم نشده")));
+        }
+    }
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+    let count = photos.get(&link.profile_id).copied().unwrap_or(0);
+    text.push_str(&format!("\n• {}: {}\n", loc.pick("Photos", "عکس‌ها"), super::engine::normalize_digits(&count.to_string())));
+    if count == 0 {
+        text.push_str(&format!("• ⚠️ {}: {}\n", loc.pick("Photos", "عکس‌ها"), loc.pick("not complete", "تکمیل نشده")));
+    }
+    let mut buttons: Vec<super::types::InlineButton> = vec![];
+    for (index, fields) in wizard.sections.iter().enumerate() {
+        if fields.is_empty() {
+            continue;
+        }
+        buttons.push(button(
+            format!("{}: {}", render::review_edit_button(loc), render::section_title(loc, index)),
+            format!("edit:{}:sec:{index}", wizard.rev),
+        ));
+    }
+    let mut kb: super::types::Keyboard = buttons.chunks(2).map(|c| c.to_vec()).collect();
+    kb.push(vec![button(render::review_confirm_button(loc), format!("edit:{}:finish", wizard.rev))]);
+    let mut state = wizard.state();
+    state["step"] = json!("review");
+    repo::set_state(pool, link.chat_id, &state).await.map_err(err)?;
+    out.push(Reply::with_keyboard(link.chat_id, text, kb));
+    Ok(out)
+}
+
+/// The `/edit` section picker. Only six buttons, never the whole registry.
+pub(super) async fn section_menu(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut out: Vec<Reply>) -> R {
+    let loc = link.locale;
+    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let sections = build_sections(&p.profile, reg, true);
+    let mut kb: super::types::Keyboard = vec![];
+    for (index, fields) in sections.iter().enumerate() {
+        if fields.is_empty() {
+            continue;
+        }
+        kb.push(vec![button(render::section_title(loc, index), format!("edit:sec:{index}"))]);
+    }
+    let state = json!({"flow": "edit", "step": "menu", "section": 0, "sections": sections, "queue": [], "multi": []});
+    repo::set_state(pool, link.chat_id, &state).await.map_err(err)?;
+    out.push(Reply::with_keyboard(
+        link.chat_id,
+        loc.pick("Which section would you like to edit?", "کدام بخش را می‌خواهید ویرایش کنید؟"),
+        kb,
+    ));
+    Ok(out)
+}
+
+/// Open one section from the review screen or the `/edit` picker.
+pub async fn open_section(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, index: usize, out: Vec<Reply>) -> R {
+    let mut wizard = Wizard::from_state(st);
+    if index >= wizard.sections.len() || wizard.sections[index].is_empty() {
+        return section_menu(pool, link, reg, out).await;
+    }
+    wizard.section = index;
+    wizard.queue = wizard.sections[index].clone();
+    ask_wizard(pool, link, reg, wizard, out, None).await
+}
+
+/// Jump to the first missing question, keeping the wizard state so the person can finish.
+async fn jump_to(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard: Wizard, key: String, out: Vec<Reply>) -> R {
+    if let Some(index) = wizard.sections.iter().position(|s| s.contains(&key)) {
+        wizard.section = index;
+        let position = wizard.sections[index].iter().position(|k| *k == key).unwrap_or(0);
+        wizard.queue = wizard.sections[index][position..].to_vec();
+    }
+    let note = Some(match link.locale {
+        Locale::En => "⚠️ Some details are still missing.".to_string(),
+        Locale::Fa => "⚠️ برخی اطلاعات هنوز ناقص است.".to_string(),
+    });
+    ask_wizard(pool, link, reg, wizard, out, note).await
+}
+
+/// Confirm the review screen and finish. An incomplete profile jumps to the first missing question and keeps the
+/// state; a complete one is stamped `confirmed` first so a crash is repaired by the sweep.
+pub async fn confirm(pool: &SqlitePool, link: &Link, st: &Json, out: Vec<Reply>) -> R {
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    let report = p.profile.completion_report(&reg, &ctx);
+    if !report.is_complete() {
+        let wizard = Wizard::from_state(st);
+        if report.issues.iter().any(|i| i.field == "photos") {
+            return photo_step(pool, link, &reg, wizard, out).await;
+        }
+        let first = report
+            .issues
+            .iter()
+            .find(|issue| wizard.sections.iter().flatten().any(|key| key == &issue.field))
+            .map(|issue| issue.field.clone());
+        if let Some(key) = first {
+            return jump_to(pool, link, &reg, wizard, key, out).await;
+        }
+        return review(pool, link, &reg, wizard, out).await;
+    }
+    let mut state = st.clone();
+    state["step"] = json!("confirmed");
+    repo::set_state(pool, link.chat_id, &state).await.map_err(err)?;
+    complete(pool, link, out).await
 }
 
 /// Whether this chat's registration has reached the collecting stage.
@@ -409,10 +1173,6 @@ pub(super) async fn collecting(pool: &SqlitePool, chat_id: i64) -> Result<bool, 
 }
 
 /// The stored half of completion: activate the profile, queue the registration work, then stamp the row complete.
-///
-/// Order matters. Activation and the queue event happen before the conditional stamp, so a crash or a failed
-/// enqueue leaves the row `collecting` and the sweep retries instead of losing the trigger. The stamp only matches
-/// a row that is still `collecting`, so a second caller cannot activate or enqueue twice.
 pub(super) async fn finish_stored(pool: &SqlitePool, link: &Link) -> Result<bool, String> {
     let chat_id = link.chat_id;
     MmRepository::set_status(pool, &link.profile_id, "active").await.map_err(err)?;
@@ -438,7 +1198,6 @@ pub(super) async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>
     let ctx = completion_ctx(pool, &link.profile_id).await?;
     let report = p.profile.completion_report(&reg, &ctx);
     if !report.is_complete() {
-        repo::clear_state(pool, chat_id).await.map_err(err)?;
         let only_big5 = !report.issues.is_empty() && report.issues.iter().all(|issue| issue.field.starts_with("big5_"));
         if only_big5 {
             out.push(Reply::text(
@@ -465,11 +1224,7 @@ pub(super) async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>
         return Ok(out);
     }
     finish_stored(pool, link).await?;
-    out.push(Reply::with_keyboard(
-        chat_id,
-        render::registration_complete_text(loc),
-        vec![vec![button(loc.pick("Skip", "رد کردن"), "reg:photo:skip")]],
-    ));
+    out.push(Reply::text(chat_id, render::registration_complete_text(loc)));
     Ok(out)
 }
 
@@ -522,7 +1277,11 @@ pub async fn queue_reminders(pool: &SqlitePool) -> Result<usize, String> {
             if let Some(p) = MmRepository::get_profile(pool, &reg.profile_id).await.map_err(err)? {
                 let registry = MmRepository::registry(pool).await.map_err(err)?;
                 let ctx = completion_ctx(pool, &reg.profile_id).await?;
-                if p.profile.completion_report(&registry, &ctx).is_complete() {
+                let confirmed = repo::get_state(pool, reg.chat_id)
+                    .await
+                    .map_err(err)?
+                    .map_or(false, |st| state_str(&st, "step").as_deref() == Some("confirmed"));
+                if confirmed && p.profile.completion_report(&registry, &ctx).is_complete() {
                     if finish_stored(pool, &link).await? && link.notifications_enabled {
                         repo::enqueue(pool, &reg.profile_id, "registration_complete", &render::registration_completed_notice_text(reg.locale), None, None)
                             .await.map_err(err)?;

@@ -12,7 +12,9 @@ export interface FieldDef {
   key: string;
   label: string;
   label_fa?: string;
+  option_labels_fa?: Record<string, string>;
   kind: FieldKind;
+  derived?: boolean;
   sensitive: boolean;
   required: boolean;
 }

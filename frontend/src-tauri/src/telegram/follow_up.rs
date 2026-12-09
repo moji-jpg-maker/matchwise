@@ -81,7 +81,11 @@ async fn prepare(
         }
         let registry = MmRepository::registry(pool).await.map_err(err)?;
         let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
-        let ctx = matchmaking_core::CompletionContext { big5_applies: big5.contains(&profiles[0].profile.id) };
+        let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+        let ctx = matchmaking_core::CompletionContext {
+            big5_applies: big5.contains(&profiles[0].profile.id),
+            photo_count: photos.get(&profiles[0].profile.id).copied().unwrap_or(0),
+        };
         let report = profiles[0].profile.completion_report(&registry, &ctx);
         let mut missing: Vec<String> = vec![];
         for issue in &report.issues {

@@ -310,7 +310,11 @@ pub async fn tg_remind_profile(state: State<'_, AppState>, profile_id: String) -
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
-    let ctx = matchmaking_core::CompletionContext { big5_applies: big5.contains(&profile_id) };
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+    let ctx = matchmaking_core::CompletionContext {
+        big5_applies: big5.contains(&profile_id),
+        photo_count: photos.get(&profile_id).copied().unwrap_or(0),
+    };
     let report = p.profile.completion_report(&reg, &ctx);
     let mut missing: Vec<String> = vec![];
     for issue in &report.issues {

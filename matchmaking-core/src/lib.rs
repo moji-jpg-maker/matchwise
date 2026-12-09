@@ -16,6 +16,7 @@ pub mod locale;
 pub mod field;
 pub mod intake;
 pub mod jalaali;
+pub mod provinces;
 pub mod preferences;
 pub mod questionnaire;
 pub mod rule_validation;
@@ -35,7 +36,7 @@ pub use field::{FieldDef, FieldKind, FieldRegistry};
 pub use intake::{parse_entries, parse_json_corpus, split_corpus, DropReason, DroppedEntry, IntakeEntry, ParsedCorpus, MAX_ENTRY_CHARS};
 pub use defaults::{default_registry, default_rule_description_fa, default_ruleset};
 pub use profile::{
-    CompletionContext, CompletionIssue, CompletionIssueKind, CompletionReport, Profile, Provenance, ValidationIssue, Value,
+    age_from_date, CompletionContext, CompletionIssue, CompletionIssueKind, CompletionReport, Profile, Provenance, ValidationIssue, Value,
 };
 pub use preferences::{
     describe_preference, describe_preference_for, evaluate_mutual, evaluate_preferences, preferences_to_ruleset, validate_preference, validate_preference_for, MutualOutcome, Preference, Strength,
@@ -55,7 +56,9 @@ pub use lifecycle::{
     TransitionContext, TransitionPlan, TransitionRequest,
 };
 pub use sharing::{
-    anonymous_name, build_introduction_card, build_introduction_card_for, display_value, display_value_for, first_name, first_name_for, first_name_opt, IntroCard, DEFAULT_INTRODUCTION_FIELDS, NEVER_SHARED};
+    anonymous_name, build_introduction_card, build_introduction_card_for, display_entry_in, display_value, display_value_for,
+    display_value_for_def, display_value_in, first_name, first_name_for, first_name_opt, IntroCard, DEFAULT_INTRODUCTION_FIELDS,
+    NEVER_SHARED};
 pub use ai::{
     build_pair_facts, extract_json_object, extraction_prompt, extraction_prompt_for, pair_prompt, pair_prompt_for, parse_extraction, parse_pair_analysis, parse_slim_extraction,
     output_constraint, profile_text_for_ai, slim_extraction_prompt, slim_extraction_prompt_for, AiFact, Claim, Contradiction, Extraction, ExtractionConstraint,

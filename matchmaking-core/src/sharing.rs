@@ -5,9 +5,9 @@
 //! Contact details are exchanged by the matchmaker, never automatically. The card title is always the anonymous
 //! placeholder: the full name stays matchmaker-only.
 
-use crate::field::{FieldKind, FieldRegistry};
+use crate::field::{FieldDef, FieldKind, FieldRegistry};
 use crate::locale::{localize_digits, Locale};
-use crate::profile::{Profile, Value};
+use crate::profile::{Entry, Profile, Value};
 use serde::Serialize;
 
 /// Starting point for a new organization: practical, non-sensitive facts.
@@ -52,18 +52,41 @@ pub fn display_value(v: &Value) -> Option<String> {
 /// [`display_value`] in the reader's language: yes/no, list separators and digits follow the locale.
 /// Stored option keys and free text are shown as they are, apart from digits.
 pub fn display_value_for(v: &Value, locale: Locale) -> Option<String> {
+    display_value_for_def(None, v, locale)
+}
+
+/// Human wording for a value, using the field definition to translate stored option keys when there is one.
+pub fn display_value_for_def(def: Option<&FieldDef>, v: &Value, locale: Locale) -> Option<String> {
+    let option = |text: &str| match def {
+        Some(def) => def.option_label_for(text, locale),
+        None => text.replace('_', " "),
+    };
     let text = match v {
         Value::Bool(b) => Some(if *b { locale.pick("yes", "بله") } else { locale.pick("no", "خیر") }.to_string()),
         Value::Num(n) if n.is_finite() => Some(if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{n}") }),
         Value::Num(_) => None,
         Value::Text(t) => {
             let t = t.trim();
-            if t.is_empty() { None } else { Some(t.replace('_', " ")) }
+            if t.is_empty() { None } else { Some(option(t)) }
         }
-        Value::List(l) if !l.is_empty() => Some(l.iter().map(|s| s.replace('_', " ")).collect::<Vec<_>>().join(locale.pick(", ", "، "))),
+        Value::List(l) if !l.is_empty() => Some(l.iter().map(|s| option(s)).collect::<Vec<_>>().join(locale.pick(", ", "، "))),
         Value::List(_) | Value::Records(_) => None,
     };
     text.map(|t| localize_digits(locale, &t))
+}
+
+/// The single formatting path for a stored value: registry-aware option labels, localized digits, and the
+/// reader's language for yes/no and list separators. Unknown fields fall back to a spaced key.
+pub fn display_value_in(registry: &FieldRegistry, key: &str, v: &Value, locale: Locale) -> Option<String> {
+    display_value_for_def(registry.get(key), v, locale)
+}
+
+/// Show a stored field the way the candidate typed it when that text was recorded, otherwise the formatted value.
+pub fn display_entry_in(registry: &FieldRegistry, key: &str, entry: &Entry, locale: Locale) -> Option<String> {
+    if let Some(raw) = entry.raw.as_deref().filter(|r| !r.trim().is_empty()) {
+        return Some(raw.to_string());
+    }
+    display_value_in(registry, key, &entry.value, locale)
 }
 
 pub fn build_introduction_card(profile: &Profile, registry: &FieldRegistry, fields: &[String], show_first_name: bool) -> IntroCard {
@@ -83,7 +106,7 @@ pub fn build_introduction_card_for(profile: &Profile, registry: &FieldRegistry, 
                 for row in rows {
                     let parts: Vec<String> = subs
                         .iter()
-                        .filter_map(|sub| row.get(&sub.key).and_then(|v| display_value_for(v, locale)))
+                        .filter_map(|sub| row.get(&sub.key).and_then(|v| display_value_for_def(Some(sub), v, locale)))
                         .collect();
                     if !parts.is_empty() {
                         lines.push((def.label_for(locale).to_string(), parts.join(locale.pick(", ", "، "))));
@@ -92,7 +115,7 @@ pub fn build_introduction_card_for(profile: &Profile, registry: &FieldRegistry, 
             }
             continue;
         }
-        if let Some(text) = profile.get(key).and_then(|v| display_value_for(v, locale)) {
+        if let Some(text) = profile.fields.get(key).and_then(|entry| display_entry_in(registry, key, entry, locale)) {
             lines.push((def.label_for(locale).to_string(), text));
         }
     }

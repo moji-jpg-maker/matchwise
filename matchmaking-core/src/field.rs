@@ -1,6 +1,7 @@
 use crate::profile::Value;
 use crate::locale::{localize_digits, Locale};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,7 +23,13 @@ pub struct FieldDef {
     /// Persian display label. Absent for fields a matchmaker defined without one; display falls back to `label`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_fa: Option<String>,
+    /// Persian display labels for the stored option keys of a choice field. Canonical keys stay stored as-is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_labels_fa: Option<BTreeMap<String, String>>,
     pub kind: FieldKind,
+    /// Computed from another field (for example `age` from `date_of_birth`), so it is never asked directly.
+    #[serde(default)]
+    pub derived: bool,
     /// Classification flag only. By default only the four contact/identity fields are
     /// sensitive. Sensitivity does not grant or deny card or AI visibility: cards stay
     /// matchmaker-selected and AI only hard-blocks the `NEVER_SHARED` fields.
@@ -38,6 +45,21 @@ impl FieldDef {
         match locale {
             Locale::En => &self.label,
             Locale::Fa => self.label_fa.as_deref().filter(|text| !text.trim().is_empty()).unwrap_or(&self.label),
+        }
+    }
+
+    /// Human wording for one stored option key. Unlabeled options fall back to the key with underscores spaced.
+    pub fn option_label_for(&self, option: &str, locale: Locale) -> String {
+        match locale {
+            Locale::Fa => self
+                .option_labels_fa
+                .as_ref()
+                .and_then(|labels| labels.get(option))
+                .map(|label| label.trim())
+                .filter(|label| !label.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| option.replace('_', " ")),
+            Locale::En => option.replace('_', " "),
         }
     }
 }

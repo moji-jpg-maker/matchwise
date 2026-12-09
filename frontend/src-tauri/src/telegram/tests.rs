@@ -38,7 +38,7 @@ async fn make_profile(pool: &SqlitePool, id: &str, fields: &[(&str, Value)]) {
 }
 
 fn msg(chat: i64, text: &str) -> Update {
-    serde_json::from_value(json!({"update_id": 1, "message": {"message_id": 10, "from": {"id": chat, "is_bot": false, "username": "u"}, "chat": {"id": chat, "type": "private"}, "text": text}})).unwrap()
+    serde_json::from_value(json!({"update_id": 1, "message": {"message_id": 10, "from": {"id": chat, "is_bot": false, "username": "test_user"}, "chat": {"id": chat, "type": "private"}, "text": text}})).unwrap()
 }
 
 fn tap(chat: i64, data: &str) -> Update {
@@ -48,14 +48,14 @@ fn tap(chat: i64, data: &str) -> Update {
 
 /// One photo, as Telegram sends it: two sizes, smallest first.
 fn photo(chat: i64, file_id: &str, group: Option<&str>) -> Update {
-    serde_json::from_value(json!({"update_id": 3, "message": {"message_id": 20, "from": {"id": chat, "is_bot": false, "username": "u"},
+    serde_json::from_value(json!({"update_id": 3, "message": {"message_id": 20, "from": {"id": chat, "is_bot": false, "username": "test_user"},
         "chat": {"id": chat, "type": "private"}, "media_group_id": group, "caption": "this caption must be ignored",
         "photo": [{"file_id": format!("{file_id}-small"), "width": 90, "height": 90, "file_size": 900},
                   {"file_id": file_id, "width": 800, "height": 800, "file_size": 90_000}]}})).unwrap()
 }
 
 fn document(chat: i64, name: &str, mime: &str, size: i64) -> Update {
-    serde_json::from_value(json!({"update_id": 4, "message": {"message_id": 21, "from": {"id": chat, "is_bot": false, "username": "u"},
+    serde_json::from_value(json!({"update_id": 4, "message": {"message_id": 21, "from": {"id": chat, "is_bot": false, "username": "test_user"},
         "chat": {"id": chat, "type": "private"},
         "document": {"file_id": format!("doc-{name}"), "file_name": name, "mime_type": mime, "file_size": size}}})).unwrap()
 }
@@ -220,61 +220,43 @@ async fn profile_view_hides_only_identity_fields_and_scores() {
 #[tokio::test]
 async fn editing_walks_through_missing_fields() {
     let pool = test_pool().await;
-    // required fields: full_name, gender, age, city, education, occupation, marital_status, has_children
-    make_profile(&pool, "p1", &[("full_name", txt("Sara")), ("gender", txt("female")), ("education", txt("master")), ("occupation", txt("Engineer")), ("marital_status", txt("never_married")), ("has_children", Value::Bool(false))]).await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
     link(&pool, "p1", 100).await;
     let r = say(&pool, 100, "/edit").await;
-    assert!(texts(&r).contains("Age"), "{}", texts(&r));
-    // typed nonsense is rejected and the question is asked again
-    let r = say(&pool, 100, "twenty-nine").await;
-    assert!(texts(&r).contains("could not read that") && texts(&r).contains("Age"));
-    let r = say(&pool, 100, "29").await;
-    assert!(texts(&r).contains("Saved"), "{}", texts(&r));
-    let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
-    assert_eq!(p.profile.get("age"), Some(&Value::Num(29.0)));
-    assert_eq!(p.profile.fields["age"].source, Provenance::User);
-    // answer everything else the completion report still wants
-    let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
-    let mut last = vec![];
-    for (key, value) in required_answers() {
-        if p.profile.get(key).is_some() {
-            continue;
-        }
-        last = answer(&pool, 100, key, value).await;
-    }
-    assert!(texts(&last).contains("profile is complete"), "{}", texts(&last));
-    assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
-    // with everything filled in, /edit offers a menu; changing a choice field uses buttons
-    let r = say(&pool, 100, "/edit").await;
-    assert!(texts(&r).contains("What would you like to change"));
-    let r = press(&pool, 100, "edit:f:smoking").await;
+    assert!(texts(&r).contains("Which section would you like to edit?"), "{}", texts(&r));
     let kb = first_keyboard(&r).unwrap();
-    assert!(kb.iter().flatten().any(|b| b.callback_data == "edit:c:0"));
-    let r = press(&pool, 100, "edit:c:2").await;
-    assert!(texts(&r).contains("Saved"));
+    let sections: Vec<&str> = kb.iter().flatten().filter_map(|b| b.callback_data.strip_prefix("edit:sec:")).collect();
+    assert_eq!(sections, vec!["0", "1", "2", "3", "4", "5"], "the picker offers exactly six sections");
+
+    // Reopening the religion/lifestyle section re-asks its fields; a choice change is stored with display labels.
+    let r = press(&pool, 100, "edit:sec:4").await;
+    assert!(texts(&r).contains("Religion"), "{}", texts(&r));
+    say(&pool, 100, "Islam").await;
+    let r = press(&pool, 100, "edit:c:1").await; // religiosity = moderate
+    assert!(texts(&r).contains("Smoking"), "{}", texts(&r));
+    let r = press(&pool, 100, "edit:c:2").await; // smoking = regularly
+    assert!(texts(&r).contains("✓"), "{}", texts(&r));
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(p.profile.get("smoking"), Some(&txt("regularly")));
-    // pressing an answer button after the question is gone does nothing
-    assert!(texts(&press(&pool, 100, "edit:c:1").await).contains("no longer open"));
 }
 
 #[tokio::test]
 async fn answers_cannot_overwrite_what_the_matchmaker_set_and_skip_works() {
     let pool = test_pool().await;
-    make_profile(&pool, "p1", &[("full_name", txt("Sara")), ("gender", txt("female")), ("education", txt("master")), ("occupation", txt("Engineer")), ("marital_status", txt("never_married")), ("has_children", Value::Bool(false)), ("age", Value::Num(29.0))]).await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara")), ("gender", txt("female")), ("city", txt("Shiraz"))]).await;
     link(&pool, "p1", 100).await;
-    say(&pool, 100, "/edit").await; // asks for the city (the only missing field)
+    say(&pool, 100, "/edit").await;
+    press(&pool, 100, "edit:sec:0").await; // re-asks the identity section
     press(&pool, 100, "edit:skip").await;
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
-    assert!(p.profile.get("city").is_none(), "skipping stores nothing");
-    // change the matchmaker-set age through the menu: refused, value kept
-    say(&pool, 100, "/edit").await;
-    press(&pool, 100, "edit:f:age").await;
-    let r = say(&pool, 100, "35").await;
+    assert!(p.profile.get("full_name").is_some(), "skipping leaves the matchmaker's value in place");
+    // Change a matchmaker-set field: refused, value kept.
+    press(&pool, 100, "edit:f:city").await;
+    let r = say(&pool, 100, "Tehran").await;
     assert!(texts(&r).contains("only they can change it"), "{}", texts(&r));
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
-    assert_eq!(p.profile.get("age"), Some(&Value::Num(29.0)));
-    assert_eq!(p.profile.fields["age"].source, Provenance::Matchmaker);
+    assert_eq!(p.profile.get("city"), Some(&txt("Shiraz")));
+    assert_eq!(p.profile.fields["city"].source, Provenance::Matchmaker);
 }
 
 #[tokio::test]
@@ -671,7 +653,7 @@ async fn consent_from_before_photos_existed_is_asked_again() {
     // the notice gained the photo line, so an older agreement does not cover a photo
     sqlx::query("UPDATE mm_telegram_links SET consent_version = 1 WHERE profile_id = 'p1'").execute(&pool).await.unwrap();
     let r = texts(&handle_update(&pool, photo(100, "file-a", None)).await.unwrap());
-    assert!(r.contains("Photos you send here"), "{r}");
+    assert!(r.contains("photos are shown") || r.contains("عکس‌های شما"), "{r}");
     assert!(photo_rows(&pool, "p1").await.is_empty());
 }
 
@@ -755,6 +737,8 @@ async fn the_tenth_photo_is_the_limit() {
 #[derive(Default)]
 struct MockApi {
     sent: Mutex<Vec<(i64, String)>>,
+    photos: Mutex<Vec<(i64, String)>>,
+    albums: Mutex<Vec<(i64, Vec<String>)>>,
     next: Mutex<Vec<Result<i64, TgError>>>,
     files: Mutex<HashMap<String, Result<Vec<u8>, TgError>>>,
 }
@@ -797,6 +781,18 @@ impl TelegramApi for MockApi {
         }
         r
     }
+    async fn send_photo(&self, chat_id: i64, file_id: &str) -> Result<(), TgError> {
+        self.photos.lock().unwrap().push((chat_id, file_id.to_string()));
+        Ok(())
+    }
+    async fn send_photo_bytes(&self, chat_id: i64, _bytes: Vec<u8>, mime: &str) -> Result<(), TgError> {
+        self.photos.lock().unwrap().push((chat_id, format!("bytes:{mime}")));
+        Ok(())
+    }
+    async fn send_media_group(&self, chat_id: i64, file_ids: &[String]) -> Result<(), TgError> {
+        self.albums.lock().unwrap().push((chat_id, file_ids.to_vec()));
+        Ok(())
+    }
     async fn answer_callback(&self, _i: &str, _t: Option<&str>) -> Result<(), TgError> {
         Ok(())
     }
@@ -821,7 +817,7 @@ async fn outbox_delivery_retries_and_respects_recipients() {
 
     // success
     let id1 = repo::enqueue(&pool, "p1", "x", "hello p1", None, None).await.unwrap();
-    let st = flush_outbox(&pool, &api).await.unwrap();
+    let st = flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
     assert_eq!((st.sent, st.failed), (1, 0));
     assert_eq!(api.sent.lock().unwrap()[0], (100, "hello p1".to_string()));
     assert!(repo::due(&pool, 10).await.unwrap().iter().all(|r| r.id != id1));
@@ -829,14 +825,14 @@ async fn outbox_delivery_retries_and_respects_recipients() {
     // a person who withdrew in the meantime is never messaged
     repo::enqueue(&pool, "p2", "x", "late news", None, None).await.unwrap();
     repo::set_notifications(&pool, "p2", false).await.unwrap();
-    let st = flush_outbox(&pool, &api).await.unwrap();
+    let st = flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
     assert_eq!(st.cancelled, 1);
     assert_eq!(api.sent.lock().unwrap().len(), 1);
 
     // blocked bot: given up, notifications switched off
     repo::enqueue(&pool, "p3", "x", "blocked", None, None).await.unwrap();
     api.script(vec![Err(TgError::Forbidden)]);
-    let st = flush_outbox(&pool, &api).await.unwrap();
+    let st = flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
     assert_eq!(st.failed, 1);
     assert!(!repo::link_by_profile(&pool, "p3").await.unwrap().unwrap().notifications_enabled);
 
@@ -844,13 +840,13 @@ async fn outbox_delivery_retries_and_respects_recipients() {
     repo::set_notifications(&pool, "p3", true).await.unwrap();
     let rl = repo::enqueue(&pool, "p3", "x", "rate", None, None).await.unwrap();
     api.script(vec![Err(TgError::RateLimited { retry_after_secs: 7 })]);
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().retried, 1);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().retried, 1);
     assert!(repo::due(&pool, 10).await.unwrap().iter().all(|r| r.id != rl), "not due again immediately");
     let net = repo::enqueue(&pool, "p1", "x", "flaky", None, None).await.unwrap();
     for attempt in 0..MAX_ATTEMPTS {
         sqlx::query("UPDATE mm_outbox SET next_attempt_at = '2000-01-01T00:00:00+00:00' WHERE id = ?").bind(net).execute(&pool).await.unwrap();
         api.script(vec![Err(TgError::Network("down".into()))]);
-        flush_outbox(&pool, &api).await.unwrap();
+        flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
         let row = repo::outbox_for_profile(&pool, "p1", 20).await.unwrap().into_iter().find(|r| r.id == net).unwrap();
         assert_eq!(row.attempts, attempt + 1);
         assert_eq!(row.status, if attempt + 1 >= MAX_ATTEMPTS { "failed" } else { "pending" });
@@ -858,7 +854,108 @@ async fn outbox_delivery_retries_and_respects_recipients() {
     // a bad token stops the run with an error
     repo::enqueue(&pool, "p1", "x", "auth", None, None).await.unwrap();
     api.script(vec![Err(TgError::Unauthorized)]);
-    assert!(flush_outbox(&pool, &api).await.is_err());
+    assert!(flush_outbox(&pool, &api, &outbox_store()).await.is_err());
+}
+
+async fn insert_photo(pool: &SqlitePool, id: &str, profile: &str, file_id: Option<&str>, status: &str, position: i64) {
+    sqlx::query("INSERT INTO mm_profile_photos (id, profile_id, org_id, mime, size_bytes, position, source, status, telegram_file_id, created_at) VALUES (?, ?, 'default', 'image/jpeg', 10, ?, 'telegram', ?, ?, ?)")
+        .bind(id)
+        .bind(profile)
+        .bind(position)
+        .bind(status)
+        .bind(file_id)
+        .bind(repo::now_str())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn introduction_photos_go_before_the_card_and_are_not_sent_twice() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[("full_name", txt("Sara"))]).await;
+    make_profile(&pool, "pb", &[("full_name", txt("Ali"))]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    insert_photo(&pool, "ph1", "pb", Some("file-1"), "ready", 0).await;
+    insert_photo(&pool, "ph2", "pb", Some("file-2"), "ready", 1).await;
+    let api = MockApi::default();
+
+    let media = repo::shareable_photo_ids(&pool, "pb").await.unwrap();
+    assert_eq!(media, vec!["ph1".to_string(), "ph2".to_string()]);
+    let id = repo::enqueue_with_media(&pool, "pa", "introduction", "card", None, None, &media).await.unwrap();
+    let stats = flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
+    assert_eq!(stats.sent, 1);
+    assert_eq!(api.albums.lock().unwrap().as_slice(), &[(100, vec!["file-1".to_string(), "file-2".to_string()])]);
+    assert_eq!(api.sent.lock().unwrap().as_slice(), &[(100, "card".to_string())]);
+
+    // A retry after the text failed must not send the album again.
+    sqlx::query("UPDATE mm_outbox SET status='pending', next_attempt_at='2000-01-01T00:00:00+00:00' WHERE id=?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
+    assert_eq!(api.albums.lock().unwrap().len(), 1, "photos are not sent twice");
+    assert_eq!(api.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_single_photo_is_sent_as_a_photo_and_pending_photos_are_deferred() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[("full_name", txt("Sara"))]).await;
+    make_profile(&pool, "pb", &[("full_name", txt("Ali"))]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    insert_photo(&pool, "ph1", "pb", Some("file-1"), "ready", 0).await;
+    let api = MockApi::default();
+
+    let id = repo::enqueue_with_media(&pool, "pa", "introduction", "card", None, None, &["ph1".to_string()]).await.unwrap();
+    flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
+    assert_eq!(api.photos.lock().unwrap().as_slice(), &[(100, "file-1".to_string())]);
+    assert!(api.albums.lock().unwrap().is_empty());
+
+    // A photo still downloading keeps the card back for a while.
+    insert_photo(&pool, "ph2", "pb", None, "pending", 1).await;
+    let pending = repo::enqueue_with_media(&pool, "pa", "introduction", "card2", None, None, &["ph2".to_string()]).await.unwrap();
+    let stats = flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
+    assert_eq!(stats.retried, 1);
+    assert_eq!(api.sent.lock().unwrap().len(), 1, "the card waits for its photo");
+    let row = repo::outbox_for_profile(&pool, "pa", 20).await.unwrap().into_iter().find(|r| r.id == pending).unwrap();
+    assert_eq!(row.status, "pending");
+    assert!(row.media_sent_at.is_none());
+
+    // After six waits the ready photos go out alone.
+    sqlx::query("UPDATE mm_outbox SET attempts=6, next_attempt_at='2000-01-01T00:00:00+00:00' WHERE id=?")
+        .bind(pending)
+        .execute(&pool)
+        .await
+        .unwrap();
+    flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
+    assert_eq!(api.sent.lock().unwrap().len(), 2);
+    let _ = id;
+}
+
+#[tokio::test]
+async fn open_match_sends_the_other_profiles_photos_first() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[("full_name", txt("Sara"))]).await;
+    make_profile(&pool, "pb", &[("full_name", txt("Ali"))]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    insert_photo(&pool, "ph1", "pb", Some("file-1"), "ready", 0).await;
+    let m = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &m).await;
+    let replies = say(&pool, 100, &format!("/match 1")).await;
+    match &replies[0] {
+        Reply::SendPhotos { chat_id, profile_id, photo_ids } => {
+            assert_eq!(*chat_id, 100);
+            assert_eq!(profile_id, "pb");
+            assert_eq!(photo_ids, &vec!["ph1".to_string()]);
+        }
+        other => panic!("expected photos first, got {other:?}"),
+    }
+    assert!(matches!(replies.last(), Some(Reply::Send { .. })));
 }
 
 /// A mock that rejects the first poll with 401 and then blocks, so the loop does not spin.
@@ -1145,7 +1242,7 @@ fn has_persian(text: &str) -> bool {
 }
 
 fn msg_in(chat: i64, text: &str, language: &str) -> Update {
-    serde_json::from_value(json!({"update_id": 1, "message": {"message_id": 10, "from": {"id": chat, "is_bot": false, "username": "u", "language_code": language}, "chat": {"id": chat, "type": "private"}, "text": text}})).unwrap()
+    serde_json::from_value(json!({"update_id": 1, "message": {"message_id": 10, "from": {"id": chat, "is_bot": false, "username": "test_user", "language_code": language}, "chat": {"id": chat, "type": "private"}, "text": text}})).unwrap()
 }
 
 #[tokio::test]
@@ -1556,7 +1653,12 @@ async fn agent_template_conversations_accept_with_buttons_or_decline_neutrally_i
                     .any(|e| e.to_status.as_deref() == Some("contact_exchanged")
                         && e.actor == "system"));
                 press(&pool, 200, &format!("intro:y:{m}")).await;
-                assert_eq!(outbox(&pool, "pa").await.len(), 2);
+                let pa_messages = outbox(&pool, "pa").await;
+                assert_eq!(pa_messages.len(), 3, "introduction, both-interested, and the outcome prompt");
+                let outcome = pa_messages.iter().find(|msg| msg.kind == "match_outcome").expect("an outcome prompt");
+                let kb = outcome.keyboard.as_ref().expect("outcome buttons");
+                assert!(kb.iter().flatten().any(|b| b.callback_data == format!("outcome:met:{m}")));
+                assert!(kb.iter().flatten().any(|b| b.callback_data == format!("outcome:no:{m}")));
             } else {
                 assert_eq!(row.status, MatchStatus::Declined);
                 let notice = outbox(&pool, "pa")
@@ -1593,7 +1695,7 @@ async fn agent_outbox_waits_for_open_gate_and_unpause_and_cancels_stale_buttons(
         .await
         .unwrap();
     let api = MockApi::default();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 0);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 0);
     assert!(repo::due(&pool, 20)
         .await
         .unwrap()
@@ -1615,11 +1717,11 @@ async fn agent_outbox_waits_for_open_gate_and_unpause_and_cancels_stale_buttons(
     repo::enqueue(&pool, "pa", "test", "System notice", None, None)
         .await
         .unwrap();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 1);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 1);
     assert_eq!(api.sent.lock().unwrap()[0].1, "System notice");
     policy.paused = false;
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 2);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 2);
     // A same-day resend is refused by the per-day receipt dedupe; age the
     // introduction receipts so this test still exercises outbox cancellation.
     sqlx::query("UPDATE mm_agent_messages SET day=date(reserved_at-86401,'unixepoch')")
@@ -1646,7 +1748,7 @@ async fn agent_outbox_waits_for_open_gate_and_unpause_and_cancels_stale_buttons(
     )
     .await
     .unwrap();
-    let stats = flush_outbox(&pool, &api).await.unwrap();
+    let stats = flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
     assert_eq!((stats.sent, stats.cancelled), (0, 1));
     assert_eq!(api.sent.lock().unwrap().len(), 3);
 }
@@ -1736,7 +1838,7 @@ async fn agent_follow_up_templates_deliver_and_buttons_preserve_candidate_author
                 super::render::reminder_profile_text(locale, &labels)
             );
             let api = MockApi::default();
-            assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 5);
+            assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 5);
             say(&pool, 100, locale.pick("yes", "بله")).await;
             assert_eq!(
                 MatchRepo::get(&pool, &id)
@@ -1798,7 +1900,7 @@ async fn agent_profile_follow_up_delivery_rechecks_gate_pause_and_profile_need()
         .await
         .unwrap();
     let api = MockApi::default();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 0);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 0);
     save_config(
         &pool,
         &AiConfig {
@@ -1812,13 +1914,13 @@ async fn agent_profile_follow_up_delivery_rechecks_gate_pause_and_profile_need()
     .unwrap();
     policy.paused = true;
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 0);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 0);
     policy.paused = false;
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     MmRepository::set_status(&pool, "p", "inactive")
         .await
         .unwrap();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().cancelled, 1);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().cancelled, 1);
     assert!(api.sent.lock().unwrap().is_empty());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_agent_messages")
@@ -1849,7 +1951,7 @@ async fn screened_messages_deliver_escaped_and_block_private_or_stale_content() 
         let id = new_match(&pool, "pa", "pb").await;
         propose(&pool, &id).await;
         let api = MockApi::default();
-        flush_outbox(&pool, &api).await.unwrap();
+        flush_outbox(&pool, &api, &outbox_store()).await.unwrap();
         api.sent.lock().unwrap().clear();
         let actor = Actor::Agent { run_id: 61 };
         for blocked in ["۰۹۱۲۱۲۳۴۵۶۷", "a@example.com", "@candidate", "https://example.org", "Sara Private", "private_handle", "۲۰۰", "70", "Your score is high", &id] {
@@ -1865,10 +1967,10 @@ async fn screened_messages_deliver_escaped_and_block_private_or_stale_content() 
         assert_eq!(message.actor, "agent:61");
         policy.paused = true;
         AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
-        assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 0);
+        assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 0);
         policy.paused = false;
         AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
-        assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 1);
+        assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 1);
         assert_eq!(api.sent.lock().unwrap()[0].1, message.text);
         // One screened message per (profile, match, kind, day): age the receipt
         // so this test can still verify stale-button cancellation.
@@ -1878,7 +1980,7 @@ async fn screened_messages_deliver_escaped_and_block_private_or_stale_content() 
             .unwrap();
         super::agent_message::queue(&pool, actor, "pa", "pb", &id, "How did your conversation go?").await.unwrap();
         make_profile(&pool, "unrelated", &[("full_name", txt("conversation"))]).await;
-        assert_eq!(flush_outbox(&pool, &api).await.unwrap().cancelled, 1);
+        assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().cancelled, 1);
         assert_eq!(api.sent.lock().unwrap().len(), 1);
         assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::IntroductionProposed);
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_audit_log WHERE action='send_message' AND (actor!='agent:61' OR detail IS NOT NULL)").fetch_one(&pool).await.unwrap(), 0);
@@ -1914,7 +2016,7 @@ async fn request_info_delivers_escaped_and_answers_follow_extraction_policy() {
             assert_eq!(message.actor, "agent:62");
             assert!(message.match_id.is_none() && message.keyboard.is_none());
             let api = MockApi::default();
-            assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 1);
+            assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 1);
             let answer = locale.pick("Engineer", "مهندس");
             assert!(!say(&pool, 100, answer).await.is_empty());
             assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
@@ -1951,7 +2053,7 @@ async fn request_info_cancellation_validation_and_budget() {
     super::agent_message::queue_info(&pool, actor, "candidate", "age", "How old are you?").await.unwrap();
     say(&pool, 100, "/cancel").await;
     let api = MockApi::default();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().cancelled, 1);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().cancelled, 1);
     assert!(api.sent.lock().unwrap().is_empty());
     let mut policy = AutonomyPolicy::default();
     policy.budgets.messages_per_candidate_per_day = 1;
@@ -1961,7 +2063,7 @@ async fn request_info_cancellation_validation_and_budget() {
     policy.budgets.messages_per_candidate_per_day = 3;
     AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
     super::agent_message::queue_info(&pool, actor, "candidate", "age", "How old are you?").await.unwrap();
-    assert_eq!(flush_outbox(&pool, &api).await.unwrap().sent, 1);
+    assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 1);
     say(&pool, 100, "not a number").await;
     assert!(repo::get_state(&pool, 100).await.unwrap().is_some());
     assert!(crate::ai::repo::pending_suggestions(&pool, "candidate").await.unwrap().is_empty());
@@ -2011,7 +2113,11 @@ impl TelegramApi for ScriptApi {
 }
 
 fn ctx(admin: i64) -> Ctx {
-    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default() }
+    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store() }
+}
+
+fn outbox_store() -> PhotoStore {
+    PhotoStore::new(std::env::temp_dir().join("mm_outbox_test_photos"))
 }
 
 fn numbered(update_id: i64, chat: i64, text: &str) -> Update {
@@ -2073,14 +2179,38 @@ async fn only_the_admin_chat_can_pause_and_resume() {
     let pool = test_pool().await;
     let api = ScriptApi::default();
     let c = ctx(900);
-    super::worker::process_update(&pool, &api, numbered(1, 100, "/pause"), &c).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(1, 100, "/ops pause"), &c).await.unwrap();
     assert!(!crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused, "a stranger cannot pause");
-    super::worker::process_update(&pool, &api, numbered(2, 900, "/pause"), &c).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(2, 900, "/ops pause"), &c).await.unwrap();
     assert!(crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused);
-    super::worker::process_update(&pool, &api, numbered(3, 900, "/resume"), &c).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(3, 900, "/ops resume"), &c).await.unwrap();
     assert!(!crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused);
     let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_audit_log WHERE actor='operator' AND action IN ('agent_paused','agent_resumed')").fetch_one(&pool).await.unwrap();
     assert_eq!(audited, 2);
+}
+
+#[tokio::test]
+async fn bare_status_serves_the_candidate_and_never_ops_data() {
+    let pool = test_pool().await;
+    let api = ScriptApi::default();
+    let c = ctx(900);
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
+    link(&pool, "p1", 100).await;
+
+    // Bare /status in a candidate chat is the person's own status, not the operator summary.
+    super::worker::process_update(&pool, &api, numbered(1, 100, "/status"), &c).await.unwrap();
+    let sent = api.sent.lock().unwrap().clone();
+    let candidate = &sent.last().expect("a candidate status reply").1;
+    assert!(!candidate.contains("Paused:") && !candidate.contains("Outbox pending"), "ops data leaked: {candidate}");
+    assert!(candidate.contains("Status") && candidate.contains("Profile"), "{candidate}");
+
+    // /ops status is honoured only in the admin chat.
+    super::worker::process_update(&pool, &api, numbered(2, 900, "/ops status"), &c).await.unwrap();
+    let sent = api.sent.lock().unwrap().clone();
+    assert!(sent.last().unwrap().1.contains("Paused:"), "{}", sent.last().unwrap().1);
+    super::worker::process_update(&pool, &api, numbered(3, 100, "/ops status"), &c).await.unwrap();
+    let sent = api.sent.lock().unwrap().clone();
+    assert!(!sent.last().unwrap().1.contains("Paused:"), "candidate chat must not run ops commands");
 }
 
 #[tokio::test]
@@ -2262,7 +2392,7 @@ async fn sandbox_transition_match() {
 async fn start_registration(pool: &SqlitePool, chat: i64) -> String {
     repo::set_meta(pool, "telegram_open_registration", "1").await.unwrap();
     let r = say(pool, chat, "/start").await;
-    assert!(texts(&r).contains("choose a language"), "{}", texts(&r));
+    assert!(first_keyboard(&r).map_or(false, |kb| kb.iter().flatten().any(|b| b.callback_data.starts_with("reg:human:"))), "{}", texts(&r));
     sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap()
 }
 
@@ -2309,50 +2439,106 @@ async fn answer(pool: &SqlitePool, chat: i64, key: &str, value: Value) -> Vec<Re
 }
 
 /// Every required top-level field that applies (no children, no Big Five) in registry order, as a candidate
-/// would answer it.
+/// would answer it. `age` and `children_count` are derived and never asked.
 fn required_answers() -> Vec<(&'static str, Value)> {
     vec![
         ("full_name", txt("Sara Karimi")),
         ("gender", txt("female")),
-        ("age", Value::Num(29.0)),
-        ("date_of_birth", txt("1995-01-01")),
+        ("date_of_birth", txt("1370/10/12")),
+        ("province", txt("Fars")),
+        ("city", txt("Shiraz")),
+        ("birth_province", txt("Fars")),
+        ("birth_city", txt("Shiraz")),
+        ("family_origin", txt("Shiraz")),
+        ("phone", txt("09123456789")),
         ("height_cm", Value::Num(165.0)),
         ("weight_kg", Value::Num(60.0)),
-        ("birthplace", txt("Shiraz")),
-        ("city", txt("Shiraz")),
-        ("province", txt("Fars")),
-        ("family_origin", txt("Shiraz")),
-        ("education", txt("master")),
-        ("occupation", txt("Engineer")),
-        ("employment_status", txt("employed")),
-        ("financial_situation", txt("stable")),
-        ("religion", txt("Islam")),
-        ("religiosity", txt("moderate")),
         ("marital_status", txt("never_married")),
         ("has_children", Value::Bool(false)),
-        ("children_count", Value::Num(0.0)),
         ("accepts_children", Value::Bool(true)),
         ("siblings_count", Value::Num(2.0)),
         ("father_occupation", txt("Teacher")),
         ("mother_occupation", txt("Nurse")),
+        ("education", txt("master")),
+        ("employment_status", txt("employed")),
+        ("occupation", txt("Engineer")),
+        ("financial_situation", txt("stable")),
+        ("religion", txt("Islam")),
+        ("religiosity", txt("moderate")),
         ("smoking", txt("never")),
         ("health_notes", txt("None")),
         ("lifestyle_notes", txt("Active")),
         ("about", txt("I love hiking.")),
-        ("telegram_username", txt("sara_k")),
-        ("phone", txt("09123456789")),
     ]
+}
+
+/// Answer every required question, skip the optional partner-preference section, and stop on the review gate.
+async fn answer_to_review(pool: &SqlitePool, chat: i64) -> Vec<Reply> {
+    for (key, value) in required_answers() {
+        answer(pool, chat, key, value).await;
+    }
+    skip_partner_and_review(pool, chat).await
+}
+
+/// Skip the optional partner section (the wizard is already on it) and stop on the review gate.
+async fn skip_partner_and_review(pool: &SqlitePool, chat: i64) -> Vec<Reply> {
+    let mut review = press(pool, chat, "edit:skipsec").await;
+    let has_confirm = |r: &[Reply]| {
+        first_keyboard(r).map_or(false, |kb| {
+            kb.iter()
+                .flatten()
+                .any(|b| b.callback_data == "edit:finish" || b.callback_data.ends_with(":finish"))
+        })
+    };
+    if !has_confirm(&review) {
+        // The required photo step sits between the last section and the review.
+        handle_update(pool, photo(chat, &format!("review-photo-{chat}"), None)).await.unwrap();
+        review = press(pool, chat, "reg:photo:done").await;
+    }
+    assert!(has_confirm(&review), "the review gate offers a confirm button: {}", texts(&review));
+    review
+}
+
+/// Walk the whole registration through the review gate and confirm it.
+async fn finish_registration(pool: &SqlitePool, chat: i64) -> Vec<Reply> {
+    answer_to_review(pool, chat).await;
+    press(pool, chat, "edit:finish").await
+}
+
+/// Confirm the review gate after the required answers were already supplied.
+async fn confirm_review(pool: &SqlitePool, chat: i64) -> Vec<Reply> {
+    skip_partner_and_review(pool, chat).await;
+    press(pool, chat, "edit:finish").await
 }
 
 /// Start a registration and walk it through language, challenge and consent, stopping at the first question.
 async fn registration_through_consent(pool: &SqlitePool, chat: i64) -> String {
+    registration_through_consent_in(pool, chat, "en").await
+}
+
+async fn registration_through_consent_in(pool: &SqlitePool, chat: i64, lang: &str) -> String {
     let profile = start_registration(pool, chat).await;
-    let r = press(pool, chat, "reg:lang:en").await;
+    let r = press(pool, chat, &format!("reg:lang:{lang}")).await;
     let nonce = challenge_nonce(&r);
     press(pool, chat, &format!("reg:human:{nonce}")).await;
     let r = press(pool, chat, "reg:consent:y").await;
-    assert!(texts(&r).contains("Let's build your profile"), "{}", texts(&r));
+    assert!(texts(&r).contains("Let's build your profile") || texts(&r).contains("پروفایل"), "{}", texts(&r));
     profile
+}
+
+/// A message with no `from.username`, as Telegram sends for accounts that never set one.
+fn msg_no_username(chat: i64, text: &str) -> Update {
+    serde_json::from_value(json!({"update_id": 11, "message": {"message_id": 12, "from": {"id": chat, "is_bot": false}, "chat": {"id": chat, "type": "private"}, "text": text}})).unwrap()
+}
+
+/// A shared contact, as Telegram sends after the request-contact button is tapped.
+fn contact_update(chat: i64, phone: &str) -> Update {
+    serde_json::from_value(json!({"update_id": 12, "message": {"message_id": 30, "from": {"id": chat, "is_bot": false}, "chat": {"id": chat, "type": "private"},
+        "contact": {"phone_number": phone, "user_id": chat, "first_name": "Sara"}}})).unwrap()
+}
+
+async fn share_contact(pool: &SqlitePool, chat: i64, phone: &str) -> Vec<Reply> {
+    handle_update(pool, contact_update(chat, phone)).await.unwrap()
 }
 
 async fn registration_state(pool: &SqlitePool, chat: i64) -> String {
@@ -2371,7 +2557,7 @@ async fn registration_is_off_until_the_operator_opens_it() {
     let profile = start_registration(&pool, 100).await;
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(stored.status, "draft");
-    assert_eq!(registration_state(&pool, 100).await, "awaiting_language");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
     let link = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
     assert_eq!(link.profile_id, profile);
     assert!(!link.consented);
@@ -2383,13 +2569,9 @@ async fn registration_happy_path_activates_the_profile_and_queues_work() {
     let profile = registration_through_consent(&pool, 100).await;
     assert_eq!(registration_state(&pool, 100).await, "collecting");
 
-    let mut last = vec![];
-    for (key, value) in required_answers() {
-        last = answer(&pool, 100, key, value).await;
-    }
+    let last = finish_registration(&pool, 100).await;
     let done = texts(&last);
     assert!(done.contains("profile is complete"), "{done}");
-    assert!(first_keyboard(&last).unwrap().iter().flatten().any(|b| b.callback_data == "reg:photo:skip"));
 
     let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
         .bind(100)
@@ -2405,6 +2587,17 @@ async fn registration_happy_path_activates_the_profile_and_queues_work() {
     for (key, _) in required_answers() {
         assert_eq!(stored.profile.fields.get(key).map(|f| f.source), Some(Provenance::User), "{key} came from the candidate");
     }
+    let dob = match stored.profile.get("date_of_birth") {
+        Some(Value::Text(dob)) => dob.clone(),
+        other => panic!("expected a stored birth date, got {other:?}"),
+    };
+    assert_eq!(dob, "1992-01-02", "Jalali input is stored as canonical ISO");
+    assert_eq!(
+        stored.profile.get("age"),
+        Some(&Value::Num(matchmaking_core::age_from_date(&dob).unwrap() as f64)),
+        "age is derived from the birth date"
+    );
+    assert_eq!(stored.profile.get("children_count"), Some(&Value::Num(0.0)));
     let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
     assert_eq!(work, 1);
 
@@ -2420,7 +2613,7 @@ async fn registration_happy_path_activates_the_profile_and_queues_work() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(consent_detail.as_deref(), Some("v3"));
+    assert_eq!(consent_detail.as_deref(), Some("v4"));
 }
 
 #[tokio::test]
@@ -2432,15 +2625,14 @@ async fn editing_mid_registration_activates_the_profile_and_queues_registration(
     answer(&pool, 100, "gender", txt("female")).await;
     say(&pool, 100, "/edit").await;
     let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
-    assert_eq!(super::engine::state_str(&st, "current").as_deref(), Some("age"), "the edit continues the same queue");
+    assert_eq!(super::engine::state_str(&st, "current").as_deref(), Some("date_of_birth"), "the edit continues the same queue");
 
-    let mut last = vec![];
     for (key, value) in required_answers().into_iter().skip(2) {
-        last = answer(&pool, 100, key, value).await;
+        answer(&pool, 100, key, value).await;
     }
+    let last = confirm_review(&pool, 100).await;
     let done = texts(&last);
     assert!(done.contains("profile is complete"), "{done}");
-    assert!(first_keyboard(&last).unwrap().iter().flatten().any(|b| b.callback_data == "reg:photo:skip"));
 
     let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
         .bind(100)
@@ -2467,7 +2659,7 @@ async fn editing_mid_registration_activates_the_profile_and_queues_registration(
 
     // A second `/edit` shows the change menu and does not activate or enqueue again.
     let again = texts(&say(&pool, 100, "/edit").await);
-    assert!(again.contains("What would you like to change?"), "{again}");
+    assert!(again.contains("Which section would you like to edit?"), "{again}");
     let work_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id = ?").bind(&profile).fetch_one(&pool).await.unwrap();
     assert_eq!(work_after, 1);
 }
@@ -2481,13 +2673,12 @@ async fn editing_mid_registration_with_a_skip_keeps_the_draft() {
     for (key, value) in required_answers().into_iter().skip(1) {
         answer(&pool, 100, key, value).await;
     }
-    assert_eq!(registration_state(&pool, 100).await, "collecting");
-
-    // `/edit` offers the skipped field; skipping it again finishes the queue with the report still incomplete.
-    say(&pool, 100, "/edit").await;
-    let msg = texts(&press(&pool, 100, "edit:skip").await);
+    skip_partner_and_review(&pool, 100).await;
+    // Confirming the review cannot finish an incomplete profile.
+    let msg = texts(&press(&pool, 100, "edit:finish").await);
     assert!(msg.contains("still missing"), "{msg}");
     assert_eq!(registration_state(&pool, 100).await, "collecting");
+
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(stored.status, "draft");
     assert!(stored.profile.get("full_name").is_none(), "the skipped field stays empty");
@@ -2504,10 +2695,20 @@ async fn registration_sweep_activates_a_complete_draft() {
     for (key, value) in required_answers() {
         stored.profile.set(key, value, Provenance::User);
     }
+    stored.profile.set("telegram_username", txt("test_user"), Provenance::User);
+    stored.profile.set("date_of_birth", txt("1992-01-02"), Provenance::User);
+    stored.profile.set("age", Value::Num(matchmaking_core::age_from_date("1992-01-02").unwrap() as f64), Provenance::User);
+    stored.profile.set("children_count", Value::Num(0.0), Provenance::User);
     MmRepository::update_profile_data(&pool, &stored.profile).await.unwrap();
     assert_eq!(registration_state(&pool, 100).await, "collecting");
     assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
 
+    // A photo is required for completion; give the draft one.
+    handle_update(&pool, photo(100, "sweep-photo", None)).await.unwrap();
+    // Simulate a crash after the review confirm: the state is stamped `confirmed` but the row was never completed.
+    repo::set_state(&pool, 100, &json!({"flow": "register", "step": "confirmed", "section": 5, "sections": [], "queue": [], "multi": []}))
+        .await
+        .unwrap();
     assert_eq!(super::registration::queue_reminders(&pool).await.unwrap(), 1);
 
     let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
@@ -2572,7 +2773,7 @@ async fn stop_archives_the_draft_and_a_later_start_begins_again() {
     let fresh = start_registration(&pool, 100).await;
     assert_ne!(fresh, profile);
     assert_eq!(MmRepository::get_profile(&pool, &fresh).await.unwrap().unwrap().status, "draft");
-    assert_eq!(registration_state(&pool, 100).await, "awaiting_language");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
 }
 
 #[tokio::test]
@@ -2604,11 +2805,11 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
     start_registration(&pool, 100).await;
     press(&pool, 100, "reg:lang:en").await;
     let r = texts(&press(&pool, 100, "reg:human:deadbeef").await);
-    assert!(r.contains("no longer valid"), "{r}");
+    assert!(r.contains("out of date"), "{r}");
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
     // Consent cannot be given out of order.
     let r = texts(&press(&pool, 100, "reg:consent:y").await);
-    assert!(r.contains("no longer valid"), "{r}");
+    assert!(r.contains("out of date"), "{r}");
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
     // Buttons work before consent: that is the whole point of the wizard.
     let r = press(&pool, 100, "reg:lang:fa").await;
@@ -2617,13 +2818,11 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
 
     // After completion every registration button is stale; nothing changes.
     let profile = registration_through_consent(&pool, 200).await;
-    for (key, value) in required_answers() {
-        answer(&pool, 200, key, value).await;
-    }
+    finish_registration(&pool, 200).await;
     assert_eq!(registration_state(&pool, 200).await, "complete");
     for data in ["reg:consent:y", "reg:lang:en", "reg:photo:skip"] {
         let r = texts(&press(&pool, 200, data).await);
-        assert!(r.contains("no longer valid"), "{data}: {r}");
+        assert!(r.contains("out of date"), "{data}: {r}");
     }
     assert_eq!(registration_state(&pool, 200).await, "complete");
     assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
@@ -2635,10 +2834,11 @@ async fn skipping_a_required_field_keeps_the_registration_incomplete() {
     let pool = test_pool().await;
     let profile = registration_through_consent(&pool, 100).await;
     press(&pool, 100, "edit:skip").await;
-    let mut last = vec![];
     for (key, value) in required_answers().into_iter().skip(1) {
-        last = answer(&pool, 100, key, value).await;
+        answer(&pool, 100, key, value).await;
     }
+    skip_partner_and_review(&pool, 100).await;
+    let last = press(&pool, 100, "edit:finish").await;
     let msg = texts(&last);
     assert!(msg.contains("still missing"), "{msg}");
     assert_eq!(registration_state(&pool, 100).await, "collecting");
@@ -2672,7 +2872,8 @@ async fn open_registration_is_bounded_per_chat_per_day_and_per_hour() {
     start_registration(&pool, 100).await;
     let mut throttled = false;
     for _ in 0..21 {
-        throttled |= texts(&say(&pool, 100, "hello").await).contains("too quickly");
+        let t = texts(&say(&pool, 100, "hello").await);
+        throttled |= t.contains("too quickly") || t.contains("خیلی سریع");
     }
     assert!(throttled, "21 messages in a minute are refused");
 
@@ -2689,7 +2890,7 @@ async fn open_registration_is_bounded_per_chat_per_day_and_per_hour() {
     repo::set_meta(&capped, "telegram_registrations_per_day", "1").await.unwrap();
     say(&capped, 400, "/start").await;
     let r = texts(&say(&capped, 500, "/start").await);
-    assert!(r.contains("daily limit"), "{r}");
+    assert!(r.contains("daily limit") || r.contains("سقف روزانه"), "{r}");
     let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations WHERE chat_id = 500").fetch_one(&capped).await.unwrap();
     assert_eq!(registrations, 0);
 
@@ -2705,7 +2906,7 @@ async fn open_registration_is_bounded_per_chat_per_day_and_per_hour() {
             .unwrap();
     }
     let r = texts(&say(&hourly, 600, "/start").await);
-    assert!(r.contains("daily limit"), "the hourly cap uses the same pause text: {r}");
+    assert!(r.contains("daily limit") || r.contains("سقف روزانه"), "the hourly cap uses the same pause text: {r}");
 
     // A blocked chat gets no reply and no draft.
     let blocked = test_pool().await;
@@ -2779,5 +2980,431 @@ async fn config_plumbing_writes_registration_settings_and_consent_is_version_thr
     crate::runtime::provision::apply_config(&pool, &config, matchmaking_core::autonomy::Level::L4Autonomous).await.unwrap();
     assert_eq!(repo::get_meta(&pool, "telegram_open_registration").await.unwrap().as_deref(), Some("1"));
     assert_eq!(repo::get_meta(&pool, "telegram_registrations_per_day").await.unwrap().as_deref(), Some("9"));
-    assert_eq!(repo::CONSENT_VERSION, 3);
+    assert_eq!(repo::CONSENT_VERSION, 4);
+}
+
+
+// ------------------------------------------------------------------ guided wizard regressions
+
+#[tokio::test]
+async fn persian_wizard_shows_persian_option_labels_and_progress() {
+    let pool = test_pool().await;
+    registration_through_consent_in(&pool, 100, "fa").await;
+    let r = say(&pool, 100, "سارا کریمی").await;
+    let text = texts(&r);
+    assert!(text.contains("هویت"), "the progress line is localized: {text}");
+    assert!(text.contains("·"), "{text}");
+    let kb = first_keyboard(&r).unwrap();
+    let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
+    assert!(labels.contains(&"زن") && labels.contains(&"مرد"), "gender options are Persian: {labels:?}");
+    assert!(!labels.iter().any(|l| *l == "female" || *l == "male"), "raw keys leaked: {labels:?}");
+}
+
+#[tokio::test]
+async fn back_and_next_move_within_and_across_sections() {
+    let pool = test_pool().await;
+    registration_through_consent(&pool, 100).await;
+    say(&pool, 100, "Sara Karimi").await;
+    // The next question is gender; back returns to full name, next moves forward again.
+    let back = texts(&press(&pool, 100, "edit:back").await);
+    assert!(back.contains("Full name"), "{back}");
+    let next = texts(&press(&pool, 100, "edit:next").await);
+    assert!(next.contains("Gender"), "{next}");
+}
+
+#[tokio::test]
+async fn review_gate_lists_display_labels_and_blocks_completion_until_confirmed() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent_in(&pool, 100, "fa").await;
+    let review = answer_to_review(&pool, 100).await;
+    let text = texts(&review);
+    assert!(text.contains("مرور پروفایل"), "{text}");
+    assert!(text.contains("زن"), "gender is shown with its Persian label: {text}");
+    assert!(text.contains("هرگز ازدواج نکرده"), "marital status is shown with its Persian label: {text}");
+    let kb = first_keyboard(&review).unwrap();
+    assert!(kb.iter().flatten().any(|b| b.callback_data.ends_with(":sec:0") || b.callback_data == "edit:sec:0"), "each section can be reopened");
+    assert!(kb.iter().flatten().any(|b| b.callback_data.ends_with(":finish") || b.callback_data == "edit:finish"), "the confirm button gates completion");
+    // The review is not completion: the profile stays a draft until the explicit confirm.
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
+
+    let done = texts(&press(&pool, 100, "edit:finish").await);
+    assert!(done.contains("کامل") || done.contains("complete"), "{done}");
+    assert_eq!(registration_state(&pool, 100).await, "complete");
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
+}
+
+#[tokio::test]
+async fn legacy_wizard_state_still_resumes() {
+    let pool = test_pool().await;
+    registration_through_consent(&pool, 100).await;
+    // An in-flight registration written by the previous release: no `sections`/`section` keys.
+    repo::set_state(&pool, 100, &json!({"flow": "register", "queue": ["full_name", "gender"], "current": "full_name", "multi": []}))
+        .await
+        .unwrap();
+    let r = say(&pool, 100, "/start").await;
+    assert!(texts(&r).contains("Full name"), "the legacy queue resumes: {}", texts(&r));
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(super::engine::state_str(&st, "current").as_deref(), Some("full_name"));
+}
+
+#[tokio::test]
+async fn has_children_no_skips_child_rows_and_yes_derives_the_count() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    for (key, value) in required_answers() {
+        if key == "has_children" {
+            break;
+        }
+        answer(&pool, 100, key, value).await;
+    }
+    // Saying yes opens the child record editor, never a separate count question.
+    let r = press(&pool, 100, "edit:b:1").await;
+    let text = texts(&r);
+    assert!(text.contains("Children (details)"), "{text}");
+    assert!(!text.contains("Number of children"), "the count is derived, not asked: {text}");
+    // One child: gender, age, custody, living arrangement, notes, then "add another?".
+    press(&pool, 100, "edit:c:0").await;
+    say(&pool, 100, "5").await;
+    press(&pool, 100, "edit:c:0").await;
+    press(&pool, 100, "edit:c:0").await;
+    say(&pool, 100, "none").await;
+    let r = press(&pool, 100, "edit:childmore:0").await;
+    assert!(texts(&r).contains("Accepts a partner's children"), "{}", texts(&r));
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("children_count"), Some(&Value::Num(1.0)));
+    assert!(matches!(stored.profile.get("children"), Some(Value::Records(rows)) if rows.len() == 1));
+}
+
+#[tokio::test]
+async fn jalali_and_iso_dates_store_iso_and_invalid_input_reprompts() {
+    let def = MmRepository::registry(&test_pool().await).await.unwrap().get("date_of_birth").cloned().unwrap();
+    assert_eq!(super::engine::parse_typed(&def, "1370/10/12"), Some(txt("1992-01-02")));
+    assert_eq!(super::engine::parse_typed(&def, "1991-12-31"), Some(txt("1991-12-31")));
+    assert_eq!(super::engine::parse_typed(&def, "1370/13/40"), None);
+
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    say(&pool, 100, "Sara Karimi").await;
+    press(&pool, 100, "edit:c:0").await; // gender = female
+    let bad = texts(&say(&pool, 100, "not-a-date").await);
+    assert!(bad.contains("date does not look right"), "{bad}");
+    let saved = texts(&say(&pool, 100, "1370/10/12").await);
+    assert!(saved.contains("✓"), "{saved}");
+    let p = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(p.profile.get("date_of_birth"), Some(&txt("1992-01-02")));
+    assert!(matches!(p.profile.get("age"), Some(Value::Num(_))), "age is derived");
+}
+
+#[tokio::test]
+async fn contact_share_stores_e164_and_username_is_prefilled_or_asked() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    // The Telegram username is prefilled from the link, so it is not part of the wizard.
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    let section0: Vec<String> = st["sections"][0].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    assert!(!section0.iter().any(|k| k == "telegram_username"), "prefilled username is not asked: {section0:?}");
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("telegram_username"), Some(&txt("test_user")));
+
+    for (key, value) in required_answers() {
+        if key == "phone" {
+            break;
+        }
+        answer(&pool, 100, key, value).await;
+    }
+    // The phone question asks for contact sharing; a shared number is stored as E.164.
+    let r = share_contact(&pool, 100, "09121234567").await;
+    assert!(texts(&r).contains("Height"), "the wizard advances after the contact: {}", texts(&r));
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("phone"), Some(&txt("+989121234567")));
+
+    // A chat with no Telegram username is asked for it.
+    let pool2 = test_pool().await;
+    repo::set_meta(&pool2, "telegram_open_registration", "1").await.unwrap();
+    handle_update(&pool2, msg_no_username(300, "/start")).await.unwrap();
+    let r = press(&pool2, 300, "reg:lang:en").await;
+    let nonce = challenge_nonce(&r);
+    press(&pool2, 300, &format!("reg:human:{nonce}")).await;
+    press(&pool2, 300, "reg:consent:y").await;
+    let st = repo::get_state(&pool2, 300).await.unwrap().unwrap();
+    let section0: Vec<String> = st["sections"][0].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    assert!(section0.iter().any(|k| k == "telegram_username"), "an absent username is asked: {section0:?}");
+}
+
+#[tokio::test]
+async fn match_outcome_buttons_respect_the_lifecycle() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[("full_name", txt("Sara"))]).await;
+    make_profile(&pool, "pb", &[("full_name", txt("Ali"))]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    let card = json!({"eligible": true, "ranking_score": 70.0});
+    let set_id = MmRepository::create_rule_set(&pool, "rs-outcome", "", &matchmaking_core::default_ruleset(), None).await.unwrap();
+    let m = MatchRepo::create(&pool, "pa", "pb", None, &set_id, 1, None, None, MatchStatus::ContactExchanged, &card).await.unwrap();
+
+    // Meeting is not reachable straight from contact_exchanged: the move is refused with an explanation.
+    let refused = texts(&press(&pool, 100, &format!("outcome:met:{m}")).await);
+    assert!(!refused.is_empty(), "a refused move explains itself");
+    assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::ContactExchanged);
+
+    // Talking is legal from contact_exchanged.
+    press(&pool, 100, &format!("outcome:talking:{m}")).await;
+    assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::Conversation);
+}
+
+fn contact_from(chat: i64, phone: &str, user_id: i64) -> Update {
+    serde_json::from_value(json!({"update_id": 13, "message": {"message_id": 31, "from": {"id": chat, "is_bot": false}, "chat": {"id": chat, "type": "private"},
+        "contact": {"phone_number": phone, "user_id": user_id, "first_name": "Sara"}}})).unwrap()
+}
+
+#[tokio::test]
+async fn a_stale_wizard_button_is_refused_and_answering_removes_the_keyboard() {
+    let pool = test_pool().await;
+    registration_through_consent_in(&pool, 100, "fa").await;
+    // The first question is the name; answering it moves on to gender.
+    let r = say(&pool, 100, "سارا کریمی").await;
+    let gender = first_keyboard(&r)
+        .unwrap()
+        .iter()
+        .flatten()
+        .find(|b| b.callback_data.contains(":c:0"))
+        .unwrap()
+        .callback_data
+        .clone();
+    let r = press(&pool, 100, &gender).await;
+    assert!(
+        r.iter().any(|x| matches!(x, Reply::EditMarkup { message_id: 77, keyboard: None, .. })),
+        "the tapped keyboard is removed: {r:?}"
+    );
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(st["current"], "date_of_birth");
+    // The gender button belongs to the previous question now.
+    let r = press(&pool, 100, &gender).await;
+    assert!(texts(&r).contains("قدیمی"), "{}", texts(&r));
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(st["current"], "date_of_birth", "a stale tap does not move the wizard");
+}
+
+#[tokio::test]
+async fn a_comma_reply_splits_the_place_and_a_conflict_asks_first() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent_in(&pool, 100, "fa").await;
+    answer(&pool, 100, "full_name", txt("سارا")).await;
+    answer(&pool, 100, "gender", txt("female")).await;
+    answer(&pool, 100, "date_of_birth", txt("1370/10/12")).await;
+    answer(&pool, 100, "province", txt("فارس")).await;
+    // «فارس، شیراز» matches the province already given, so it is split and saved directly.
+    answer(&pool, 100, "city", txt("فارس، شیراز")).await;
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("province"), Some(&txt("فارس")));
+    assert_eq!(stored.profile.get("city"), Some(&txt("شیراز")));
+
+    answer(&pool, 100, "birth_province", txt("فارس")).await;
+    // A different province in the birth-city reply asks for confirmation first.
+    let r = say(&pool, 100, "تهران، تهران").await;
+    assert!(
+        first_keyboard(&r).unwrap().iter().flatten().any(|b| b.callback_data == "reg:city:y"),
+        "{}",
+        texts(&r)
+    );
+    press(&pool, 100, "reg:city:y").await;
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("birth_province"), Some(&txt("تهران")));
+    assert_eq!(stored.profile.get("birth_city"), Some(&txt("تهران")));
+}
+
+#[tokio::test]
+async fn the_birth_location_can_copy_the_residence() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent_in(&pool, 100, "fa").await;
+    answer(&pool, 100, "full_name", txt("سارا")).await;
+    answer(&pool, 100, "gender", txt("female")).await;
+    answer(&pool, 100, "date_of_birth", txt("1370/10/12")).await;
+    answer(&pool, 100, "province", txt("فارس")).await;
+    answer(&pool, 100, "city", txt("شیراز")).await;
+    press(&pool, 100, "reg:likehome").await;
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("birth_province"), Some(&txt("فارس")));
+    assert_eq!(stored.profile.get("birth_city"), Some(&txt("شیراز")));
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(st["current"], "family_origin");
+}
+
+#[tokio::test]
+async fn a_forwarded_contact_is_rejected() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    for (key, value) in required_answers() {
+        if key == "phone" {
+            break;
+        }
+        answer(&pool, 100, key, value).await;
+    }
+    let r = handle_update(&pool, contact_from(100, "09121234567", 999)).await.unwrap();
+    assert!(texts(&r).contains("phone number does not look right"), "{}", texts(&r));
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("phone"), None, "a forwarded contact is not the candidate's number");
+}
+
+#[tokio::test]
+async fn a_range_answer_fills_both_ends() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    for (key, value) in required_answers() {
+        answer(&pool, 100, key, value).await;
+    }
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(st["current"], "partner_age_min");
+    say(&pool, 100, "۲۵ تا ۳۲").await;
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.profile.get("partner_age_min"), Some(&Value::Num(25.0)));
+    assert_eq!(stored.profile.get("partner_age_max"), Some(&Value::Num(32.0)));
+    let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(st["current"], "partner_height_min");
+}
+
+#[test]
+fn the_partner_children_question_only_applies_when_the_candidate_has_children() {
+    let mut p = Profile::new("x");
+    p.set("has_children", Value::Bool(false), Provenance::User);
+    assert!(!super::registration::should_ask(&p, "partner_accepts_children"));
+    p.set("has_children", Value::Bool(true), Provenance::User);
+    assert!(super::registration::should_ask(&p, "partner_accepts_children"));
+    assert!(!super::registration::should_ask(&p, "partner_age_max"), "the combined range fills the max");
+    assert!(super::registration::should_ask(&p, "partner_age_min"));
+}
+
+#[tokio::test]
+async fn the_photo_step_cannot_be_skipped() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent_in(&pool, 100, "fa").await;
+    for (key, value) in required_answers() {
+        answer(&pool, 100, key, value).await;
+    }
+    let r = press(&pool, 100, "edit:skipsec").await;
+    assert!(texts(&r).contains("عکس"), "{}", texts(&r));
+    let has_continue = first_keyboard(&r)
+        .map_or(false, |kb| kb.iter().flatten().any(|b| b.callback_data == "reg:photo:done"));
+    assert!(!has_continue, "Continue only appears once there is a photo");
+    let r = press(&pool, 100, "reg:photo:done").await;
+    assert!(texts(&r).contains("عکس"), "{}", texts(&r));
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert_eq!(stored.status, "draft");
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+}
+
+fn collect_visible(replies: &[Reply], out: &mut String) {
+    for reply in replies {
+        match reply {
+            Reply::Send { text, keyboard, .. } => {
+                out.push_str(text);
+                out.push('\n');
+                if let Some(kb) = keyboard {
+                    for b in kb.iter().flatten() {
+                        out.push_str(&b.text);
+                        out.push('\n');
+                    }
+                }
+            }
+            Reply::RemoveKeyboard { text, .. } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            Reply::RequestContact { text, button_text, .. } => {
+                out.push_str(text);
+                out.push('\n');
+                out.push_str(button_text);
+                out.push('\n');
+            }
+            Reply::AnswerCallback { text: Some(text), .. } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_wizard_message_is_persian() {
+    let pool = test_pool().await;
+    let mut seen = String::new();
+    repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
+    let r = say(&pool, 100, "/start").await;
+    collect_visible(&r, &mut seen);
+    let nonce = challenge_nonce(&r);
+    let r = press(&pool, 100, &format!("reg:human:{nonce}")).await;
+    collect_visible(&r, &mut seen);
+    let r = press(&pool, 100, "reg:consent:y").await;
+    collect_visible(&r, &mut seen);
+
+    let answers = [
+        ("full_name", txt("سارا کریمی")),
+        ("gender", txt("female")),
+        ("date_of_birth", txt("1370/10/12")),
+        ("province", txt("فارس")),
+        ("city", txt("شیراز")),
+        ("birth_province", txt("فارس")),
+        ("birth_city", txt("شیراز")),
+        ("family_origin", txt("شیراز")),
+        ("phone", txt("09123456789")),
+        ("height_cm", Value::Num(165.0)),
+        ("weight_kg", Value::Num(60.0)),
+        ("marital_status", txt("never_married")),
+        ("has_children", Value::Bool(false)),
+        ("accepts_children", Value::Bool(true)),
+        ("siblings_count", Value::Num(2.0)),
+        ("father_occupation", txt("معلم")),
+        ("mother_occupation", txt("پرستار")),
+        ("education", txt("master")),
+        ("employment_status", txt("employed")),
+        ("occupation", txt("مهندس")),
+        ("financial_situation", txt("پایدار")),
+        ("religion", txt("اسلام")),
+        ("religiosity", txt("moderate")),
+        ("smoking", txt("never")),
+        ("health_notes", txt("هیچ")),
+        ("lifestyle_notes", txt("فعال")),
+        ("about", txt("کوهنوردی دوست دارم")),
+    ];
+    for (key, value) in answers {
+        let r = answer(&pool, 100, key, value).await;
+        collect_visible(&r, &mut seen);
+    }
+    let r = press(&pool, 100, "edit:skipsec").await;
+    collect_visible(&r, &mut seen);
+    handle_update(&pool, photo(100, "persian-photo", None)).await.unwrap();
+    let r = press(&pool, 100, "reg:photo:done").await;
+    collect_visible(&r, &mut seen);
+    let r = press(&pool, 100, "edit:finish").await;
+    collect_visible(&r, &mut seen);
+
+    // Ignore HTML tags and `/commands`, which are the only Latin the plan allows.
+    let mut cleaned = String::new();
+    let mut in_tag = false;
+    let mut in_command = false;
+    for c in seen.chars() {
+        if in_tag {
+            in_tag = c != '>';
+            continue;
+        }
+        if c == '<' {
+            in_tag = true;
+            continue;
+        }
+        if in_command {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                continue;
+            }
+            in_command = false;
+        }
+        if c == '/' {
+            in_command = true;
+            continue;
+        }
+        cleaned.push(c);
+    }
+    let latin: String = cleaned.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    assert!(latin.is_empty(), "candidate-facing text must be Persian, found Latin letters: {latin:?}\n---\n{seen}");
 }

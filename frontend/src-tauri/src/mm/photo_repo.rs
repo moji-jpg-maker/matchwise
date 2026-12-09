@@ -203,6 +203,15 @@ impl PhotoRepo {
         .await?;
         Ok(row.as_ref().map(from_row))
     }
+    /// Look a photo up by its id alone, for outbox media that belongs to another profile.
+    pub async fn get_by_id(pool: &SqlitePool, id: &str) -> Result<Option<PhotoRow>, sqlx::Error> {
+        let row = sqlx::query(&format!("SELECT {COLS} FROM mm_profile_photos WHERE id = ? AND org_id = ?"))
+            .bind(id)
+            .bind(ORG)
+            .fetch_optional(pool)
+            .await?;
+        Ok(row.as_ref().map(from_row))
+    }
     pub async fn count(pool: &SqlitePool, profile_id: &str) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar("SELECT count(*) FROM mm_profile_photos WHERE profile_id = ? AND org_id = ?")
             .bind(profile_id)

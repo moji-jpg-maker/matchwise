@@ -1,6 +1,6 @@
 'use client';
 
-import { fieldLabel } from '@/lib/field-label';
+import { fieldLabel, optionLabel, syntheticFieldLabel } from '@/lib/field-label';
 import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { invoke } from '@tauri-apps/api/core';
@@ -206,7 +206,7 @@ function ProfileEditor() {
         <select className="border rounded-md px-2 py-2 text-sm bg-white w-full" value={typeof v === 'string' ? v : ''}
           onChange={(e) => clearOnEmpty(e.target.value, (s) => s)}>
           <option value="">{t('profile.notSet')}</option>
-          {kindOptions(def.kind).map((o) => <option key={o} value={o}>{o}</option>)}
+          {kindOptions(def.kind).map((o) => <option key={o} value={o}>{optionLabel(def, o, locale)}</option>)}
         </select>
       );
     if (kind === 'multi_choice') {
@@ -220,7 +220,7 @@ function ProfileEditor() {
                   const next = e.target.checked ? [...sel, o] : sel.filter((x) => x !== o);
                   setField(def.key, next.length ? next : null);
                 }} />
-              {o}
+              {optionLabel(def, o, locale)}
             </label>
           ))}
         </div>
@@ -284,7 +284,7 @@ function ProfileEditor() {
               <ul className="list-disc ms-5">
                 {profile.completion.issues.map((issue, idx) => {
                   const def = fields.find((f) => f.key === issue.field);
-                  const label = def ? fieldLabel(def, locale) : issue.field;
+                  const label = def ? fieldLabel(def, locale) : syntheticFieldLabel(issue.field, locale) ?? issue.field;
                   return (
                     <li key={`${issue.field}-${idx}`}>
                       {label}: {t(ISSUE_KEY[issue.kind])}

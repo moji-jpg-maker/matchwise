@@ -1,6 +1,6 @@
 //! Message texts (Telegram HTML), rendered in the recipient's language. Everything user-supplied goes through [`esc`].
 
-use matchmaking_core::{display_value, localize_digits, FieldRegistry, IntroCard, Locale, MatchStatus, Profile};
+use matchmaking_core::{display_value_in, localize_digits, FieldRegistry, IntroCard, Locale, MatchStatus, Profile};
 
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -45,8 +45,8 @@ pub fn registration_language_text(locale: Locale) -> String {
 pub fn registration_challenge_text(locale: Locale) -> String {
     locale
         .pick(
-            "Tap the button below to confirm a person is setting this up.",
-            "برای اینکه مطمئن شویم یک انسان این را تنظیم می‌کند، دکمه زیر را بزنید.",
+            "To make sure you are a person and not a bot, tap the button below.",
+            "برای اینکه مطمئن شویم شما یک انسان هستید و یک ربات نیستید، دکمه زیر را بزنید.",
         )
         .to_string()
 }
@@ -58,8 +58,8 @@ pub fn registration_challenge_button(locale: Locale) -> &'static str {
 pub fn registration_welcome_text(locale: Locale) -> String {
     locale
         .pick(
-            "Thank you. Let's build your profile. Answer what you can and skip anything you prefer not to share. Send /cancel to pause.",
-            "ممنون. بیایید پروفایل شما را بسازیم. هر چه می‌توانید پاسخ دهید و هر چیزی را که ترجیح می‌دهید نگویید رد کنید. برای توقف /cancel را بفرستید.",
+            "Let's build your profile. Answer what you can and skip anything you prefer not to share.",
+            "بیایید پروفایل شما را بسازیم. هر چه می‌توانید پاسخ دهید و هر چیزی را که ترجیح می‌دهید نگویید رد کنید.",
         )
         .to_string()
 }
@@ -67,10 +67,117 @@ pub fn registration_welcome_text(locale: Locale) -> String {
 pub fn registration_complete_text(locale: Locale) -> String {
     locale
         .pick(
-            "Your profile is complete and your matchmaker can now see it. You can send a photo here at any time, or tap Skip.",
-            "پروفایل شما کامل شد و مشاورتان اکنون آن را می‌بیند. هر زمان خواستید عکسی همین‌جا بفرستید، یا «رد کردن» را بزنید.",
+            "Your profile is complete and your matchmaker can now see it.",
+            "پروفایل شما کامل شد و مشاورتان اکنون آن را می‌بیند.",
         )
         .to_string()
+}
+
+pub fn registration_photo_prompt(locale: Locale, has_photo: bool) -> String {
+    let base = locale.pick(
+        "Please send at least one photo of yourself.",
+        "حداقل یک عکس از خودتان بفرستید.",
+    );
+    if has_photo {
+        format!("{base}\n{}", locale.pick("Tap Continue when you are done.", "وقتی تمام شد «ادامه» را بزنید."))
+    } else {
+        base.to_string()
+    }
+}
+
+pub fn registration_photo_continue_button(locale: Locale) -> &'static str {
+    locale.pick("Continue", "ادامه")
+}
+
+pub fn registration_photo_needed_text(locale: Locale) -> String {
+    locale
+        .pick("A photo is needed before you can finish.", "برای پایان، دست‌کم یک عکس لازم است.")
+        .to_string()
+}
+
+/// The six guided sections, in order.
+pub fn section_title(locale: Locale, index: usize) -> &'static str {
+    const FA: [&str; 6] = ["هویت", "ظاهر", "خانواده", "تحصیلات و شغل", "دین و سبک زندگی", "ترجیحات همسر"];
+    const EN: [&str; 6] = ["Identity", "Appearance", "Family", "Education and work", "Religion and lifestyle", "Partner preferences"];
+    let list = match locale {
+        Locale::En => EN,
+        Locale::Fa => FA,
+    };
+    list.get(index).copied().unwrap_or(list[5])
+}
+
+/// «ظاهر · ۳/۷»
+pub fn section_progress(locale: Locale, section: usize, total_sections: usize, question: usize, total_questions: usize) -> String {
+    let _ = total_sections;
+    format!(
+        "{} · {}/{}",
+        section_title(locale, section),
+        number(locale, question + 1),
+        number(locale, total_questions)
+    )
+}
+
+pub fn contact_request_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Tap the button below to share your phone number with your matchmaker, or type it instead.",
+            "برای به اشتراک گذاشتن شماره تلفن با مشاورتان دکمه زیر را بزنید، یا آن را تایپ کنید.",
+        )
+        .to_string()
+}
+
+pub fn phone_invalid_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "That phone number does not look right. Please send it again, for example +989121234567.",
+            "این شماره تلفن درست به نظر نمی‌رسد. لطفاً دوباره بفرستید، مثلاً +989121234567.",
+        )
+        .to_string()
+}
+
+pub fn date_invalid_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "That date does not look right. Please send it as 1370/10/12 or 1991-12-31.",
+            "این تاریخ درست به نظر نمی‌رسد. لطفاً آن را به شکل ۱۳۷۰/۱۰/۱۲ یا ۱۹۹۱-۱۲-۳۱ بفرستید.",
+        )
+        .to_string()
+}
+
+pub fn answer_echo(locale: Locale, label: &str, value: &str) -> String {
+    match locale {
+        Locale::En => format!("✓ {}: {}", esc(label), user_text(locale, value)),
+        Locale::Fa => format!("✓ {}: {}", esc(label), user_text(locale, value)),
+    }
+}
+
+pub fn review_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "<b>Review your profile</b>\nCheck the details below. Edit any section, then confirm to finish.",
+            "<b>مرور پروفایل</b>\nاطلاعات زیر را بررسی کنید. هر بخش را ویرایش کنید، سپس برای پایان تأیید کنید.",
+        )
+        .to_string()
+}
+
+pub fn review_confirm_button(locale: Locale) -> &'static str {
+    locale.pick("Confirm", "تأیید")
+}
+
+pub fn review_edit_button(locale: Locale) -> &'static str {
+    locale.pick("Edit this section", "ویرایش این بخش")
+}
+
+pub fn back_button(locale: Locale) -> &'static str {
+    locale.pick("Back", "قبلی")
+}
+
+pub fn next_button(locale: Locale) -> &'static str {
+    locale.pick("Next", "بعدی")
+}
+
+pub fn not_important_button(locale: Locale) -> &'static str {
+    locale.pick("Not important", "مهم نیست")
 }
 
 pub fn registration_completed_notice_text(locale: Locale) -> String {
@@ -129,7 +236,7 @@ pub fn registration_stopped_text(locale: Locale) -> String {
 
 pub fn registration_button_stale_text(locale: Locale) -> String {
     locale
-        .pick("This button is no longer valid. Send /start to begin again.", "این دکمه دیگر معتبر نیست. برای شروع دوباره /start را بفرستید.")
+        .pick("This button is out of date. Send /start to begin again.", "این دکمه قدیمی است. برای شروع دوباره /start را بفرستید.")
         .to_string()
 }
 
@@ -151,7 +258,7 @@ pub fn help_text(locale: Locale) -> String {
      /language - change the language\n\n\
      Send a photo here and your matchmaker can add it to your profile.\n\
      You can also just write a message here and your matchmaker will read it.\n\
-     /cancel stops whatever we are in the middle of."
+     /cancel pauses; /stop quits."
             .to_string(),
         Locale::Fa => "<b>این ربات چطور کار می‌کند</b>\n\
      مشاور شما از این گفتگو برای کامل نگه داشتن پروفایل شما و معرفی افرادی که ممکن است با شما سازگار باشند استفاده می‌کند.\n\n\
@@ -165,7 +272,7 @@ pub fn help_text(locale: Locale) -> String {
      /language - تغییر زبان\n\n\
      عکس خود را همین‌جا بفرستید تا مشاورتان آن را به پروفایل شما اضافه کند.\n\
      می‌توانید همین‌جا پیام بنویسید و مشاورتان آن را می‌خواند.\n\
-     /cancel هر کاری را که در میانه آن هستیم متوقف می‌کند."
+     /cancel مکث می‌کند؛ /stop خارج می‌شود."
             .to_string(),
     }
 }
@@ -202,24 +309,18 @@ pub fn too_many_attempts_text(locale: Locale) -> String {
 pub fn consent_text(locale: Locale) -> String {
     match locale {
         Locale::En => "<b>Before we start</b>\n\
-     Please read how your information is handled:\n\n\
-     • Messages in this chat pass through Telegram's servers. Do not send anything here you are not comfortable with Telegram handling.\n\
-     • Your profile is kept by your matchmaker, who can see everything you send here.\n\
-     • What you type can be processed by an AI model to fill in your profile. When that model runs in the cloud, the text leaves this computer. Every stored field is sent except your full name, Telegram username, phone number and Telegram phone number.\n\
-     • Your profile is shared with a possible match only as an introduction card: the few fields your matchmaker chose. Your full name, Telegram username, phone number and Telegram phone number are never shared, and I never show other people your contact details.\n\
-     • Your matchmaker can see everything you send here. Rules and match scores are never shared with other people.\n\
-     • Photos you send here are kept with your profile, for your matchmaker, exactly as they arrive.\n\
+     • Your profile is kept in the singles database.\n\
+     • When you are introduced to someone, we do not show them your name, phone number or Telegram username.\n\
+     • Your photos are shown to the other person when you are introduced.\n\
+     • The information you send here is passed to your matchmaker and kept in the singles database.\n\
      • You can stop at any time (/stop), unlink this chat (/unlink) or ask for your data to be deleted (/forget).\n\n\
      Do you agree?"
             .to_string(),
         Locale::Fa => "<b>پیش از شروع</b>\n\
-     لطفاً بخوانید اطلاعات شما چگونه نگهداری می‌شود:\n\n\
-     • پیام‌های این گفتگو از سرورهای تلگرام عبور می‌کنند. چیزی را اینجا نفرستید که راضی نیستید تلگرام آن را پردازش کند.\n\
-     • پروفایل شما نزد مشاورتان نگهداری می‌شود و او هر چه را اینجا بفرستید می‌بیند.\n\
-     • آنچه می‌نویسید ممکن است برای تکمیل پروفایل توسط یک مدل هوش مصنوعی پردازش شود. وقتی این مدل در فضای ابری اجرا می‌شود، متن از این رایانه خارج می‌شود. همه فیلدهای ذخیره‌شده فرستاده می‌شوند به‌جز نام کامل، نام کاربری تلگرام، شماره تلفن و شماره تلگرام شما.\n\
-     • پروفایل شما فقط در قالب یک کارت معرفی با فرد احتمالی به اشتراک گذاشته می‌شود: همان چند موردی که مشاورتان انتخاب کرده است. نام کامل، نام کاربری تلگرام، شماره تلفن و شماره تلگرام شما هرگز به اشتراک گذاشته نمی‌شوند و من هرگز اطلاعات تماس شما را به دیگران نشان نمی‌دهم.\n\
-     • مشاورتان هر چه را اینجا بفرستید می‌بیند. قواعد و امتیازهای تطبیق هرگز با دیگران به اشتراک گذاشته نمی‌شوند.\n\
-     • عکس‌هایی که اینجا می‌فرستید در کنار پروفایل شما و برای مشاورتان نگهداری می‌شوند، همان‌گونه که می‌رسند.\n\
+     • پروفایل شما در بانک اطلاعات مجردین نگهداری می‌شود.\n\
+     • هنگامی که به کسی معرفی می‌شوید نام، شماره تلفن همراه و آیدی تلگرام شما را به دیگران نشان نمی‌دهیم.\n\
+     • عکس‌های شما هنگام معرفی به طرف مقابل نشان داده می‌شود.\n\
+     • اطلاعاتی که اینجا می‌فرستید برای مشاورتان فرستاده می‌شوند و در بانک اطلاعات مجردین نگهداری می‌شود.\n\
      • هر زمان بخواهید می‌توانید متوقف شوید (/stop)، اتصال این گفتگو را قطع کنید (/unlink) یا درخواست حذف اطلاعاتتان را بدهید (/forget).\n\n\
      موافقید؟"
             .to_string(),
@@ -295,7 +396,7 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
             lines.push(format!("{label}: {}", locale.pick("saved", "ذخیره شد")));
             continue;
         }
-        if let Some(t) = display_value(v) {
+        if let Some(t) = display_value_in(registry, &def.key, v, locale) {
             lines.push(format!("{label}: {}", user_text(locale, &t)));
         }
     }
@@ -371,6 +472,15 @@ pub fn both_interested_text(locale: Locale, other_name: &str) -> String {
         Locale::En => format!("Good news: you and <b>{}</b> are both interested. Your matchmaker will be in touch to arrange the next step.", esc(other_name)),
         Locale::Fa => format!("خبر خوب: شما و <b>{}</b> هر دو علاقه‌مند هستید. مشاورتان برای هماهنگی مرحله بعد با شما تماس می‌گیرد.", user_text(locale, other_name)),
     }
+}
+
+pub fn outcome_prompt_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "You are connected. When you have a moment, tell your matchmaker how it is going using the buttons below.",
+            "ارتباط برقرار شد. هر وقت خواستید با دکمه‌های زیر به مشاورتان بگویید کارها چطور پیش می‌رود.",
+        )
+        .to_string()
 }
 
 pub fn not_going_ahead_text(locale: Locale) -> String {

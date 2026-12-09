@@ -62,8 +62,10 @@ async fn after_status_change_inner(pool: &SqlitePool, match_id: &str, from: Matc
         MatchStatus::IntroductionProposed => {
             for me in [&m.profile_a, &m.profile_b] {
                 let Some(link) = reachable_link(pool, me).await? else { continue };
-                let (text, kb) = introduction_message(pool, &m, other_of(&m, me), link.locale).await?;
-                repo::enqueue(pool, me, "introduction", &text, Some(&kb), Some(&m.id)).await.map_err(err)?;
+                let other = other_of(&m, me);
+                let (text, kb) = introduction_message(pool, &m, other, link.locale).await?;
+                let photos = repo::shareable_photo_ids(pool, other).await.map_err(err)?;
+                repo::enqueue_with_media(pool, me, "introduction", &text, Some(&kb), Some(&m.id), &photos).await.map_err(err)?;
             }
         }
         MatchStatus::BothInterested => {
@@ -71,6 +73,14 @@ async fn after_status_change_inner(pool: &SqlitePool, match_id: &str, from: Matc
                 let Some(link) = reachable_link(pool, me).await? else { continue };
                 let name = anonymous_name(link.locale).to_string();
                 repo::enqueue(pool, me, "both_interested", &render::both_interested_text(link.locale, &name), None, Some(&m.id)).await.map_err(err)?;
+            }
+        }
+        MatchStatus::ContactExchanged => {
+            // The introduction has been delivered and contact is open: offer the candidate's current-state buttons.
+            for me in [&m.profile_a, &m.profile_b] {
+                let Some(link) = reachable_link(pool, me).await? else { continue };
+                let kb = super::engine::outcome_keyboard(link.locale, &m.id);
+                repo::enqueue(pool, me, "match_outcome", &render::outcome_prompt_text(link.locale), Some(&kb), Some(&m.id)).await.map_err(err)?;
             }
         }
         MatchStatus::Declined => {
@@ -290,8 +300,12 @@ pub async fn queue_reminders(pool: &SqlitePool) -> Result<usize, String> {
     // profiles that still lack required information
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
+    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
     for sp in MmRepository::list_profiles(pool, false).await.map_err(err)? {
-        let ctx = CompletionContext { big5_applies: big5.contains(&sp.profile.id) };
+        let ctx = CompletionContext {
+            big5_applies: big5.contains(&sp.profile.id),
+            photo_count: photos.get(&sp.profile.id).copied().unwrap_or(0),
+        };
         let report = sp.profile.completion_report(&reg, &ctx);
         if report.is_complete() {
             continue;
@@ -412,9 +426,11 @@ pub(crate) async fn queue_agent_introduction(
         let link = reachable_link(pool, me)
             .await?
             .ok_or("Recipient unreachable")?;
+        let other = other_of(&m, me);
         let (text, keyboard) =
-            introduction_message(pool, &m, other_of(&m, me), link.locale).await?;
-        messages.push((me.clone(), text, keyboard));
+            introduction_message(pool, &m, other, link.locale).await?;
+        let photos = repo::shareable_photo_ids(pool, other).await.map_err(err)?;
+        messages.push((me.clone(), text, keyboard, photos));
     }
     let now = chrono::Utc::now();
     let mut tx = pool.begin().await.map_err(err)?;
@@ -445,7 +461,7 @@ pub(crate) async fn queue_agent_introduction(
             return Err("Answer changed".into());
         }
     }
-    for (me, text, keyboard) in &messages {
+    for (me, text, keyboard, photos) in &messages {
         // Rolling 24 hours, including pending/failed deliveries. Cleanup cannot reset usage.
         let used: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM mm_agent_messages WHERE profile_id=? AND reserved_at>?",
@@ -483,7 +499,7 @@ pub(crate) async fn queue_agent_introduction(
         .execute(&mut *tx)
         .await
         .map_err(err)?;
-        repo::enqueue_on_as(
+        repo::enqueue_on_as_with_media(
             &mut tx,
             actor,
             me,
@@ -495,6 +511,7 @@ pub(crate) async fn queue_agent_introduction(
             text,
             Some(keyboard),
             Some(id),
+            photos,
         )
         .await
         .map_err(err)?;

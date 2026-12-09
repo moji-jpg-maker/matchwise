@@ -123,7 +123,7 @@ async fn fetch_photo(pool: &SqlitePool, api: &dyn TelegramApi, store: &PhotoStor
 
 /// Deliver due outbox messages. A person who is no longer reachable (unlinked, withdrew consent, stopped
 /// notifications) never receives anything that was queued earlier: the message is cancelled instead.
-pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<FlushStats, String> {
+pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &PhotoStore) -> Result<FlushStats, String> {
     let mut stats = FlushStats::default();
     for row in repo::due(pool, 20).await.map_err(err)? {
         if row.actor.starts_with("agent:") {
@@ -161,6 +161,36 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<Fl
             stats.cancelled += 1;
             continue;
         };
+        // Introduction cards carry the candidate's photos, delivered before the text. A retry never sends them twice.
+        if !row.media.is_empty() && row.media_sent_at.is_none() {
+            match queued_photos(pool, api, store, link.chat_id, &row.media, row.attempts).await {
+                Ok(PhotoOutcome::Sent) => repo::mark_media_sent(pool, row.id).await.map_err(err)?,
+                Ok(PhotoOutcome::Waiting) => {
+                    repo::mark_failed(pool, row.id, "waiting for photos", Some(600)).await.map_err(err)?;
+                    stats.retried += 1;
+                    continue;
+                }
+                Err(TgError::Unauthorized) => return Err(TgError::Unauthorized.to_string()),
+                Err(TgError::Forbidden) => {
+                    repo::mark_failed(pool, row.id, "the person blocked the bot", None).await.map_err(err)?;
+                    repo::set_notifications(pool, &row.profile_id, false).await.map_err(err)?;
+                    stats.failed += 1;
+                    stats.blocked += 1;
+                    continue;
+                }
+                Err(TgError::RateLimited { retry_after_secs }) => {
+                    repo::mark_failed(pool, row.id, "rate limited", Some(retry_after_secs as i64 + 1)).await.map_err(err)?;
+                    stats.retried += 1;
+                    stats.rate_limited += 1;
+                    break;
+                }
+                Err(e) => {
+                    repo::mark_failed(pool, row.id, &e.to_string(), Some(300)).await.map_err(err)?;
+                    stats.retried += 1;
+                    continue;
+                }
+            }
+        }
         match api.send_message(link.chat_id, &row.text, row.keyboard.as_ref()).await {
             Ok(_) => {
                 repo::mark_sent(pool, row.id).await.map_err(err)?;
@@ -204,11 +234,70 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<Fl
     Ok(stats)
 }
 
+enum PhotoOutcome {
+    Sent,
+    Waiting,
+}
+
+/// Send the photos queued with an outbox message. While any photo is still downloading we wait (up to six
+/// ten-minute retries) so the card and its photos stay together; after that the ready photos go out alone.
+async fn queued_photos(
+    pool: &SqlitePool,
+    api: &dyn TelegramApi,
+    store: &PhotoStore,
+    chat_id: i64,
+    ids: &[String],
+    attempts: i64,
+) -> Result<PhotoOutcome, TgError> {
+    let mut photos = Vec::new();
+    for id in ids {
+        if let Some(photo) = PhotoRepo::get_by_id(pool, id).await.map_err(|e| TgError::Other(e.to_string()))? {
+            photos.push(photo);
+        }
+    }
+    let pending = photos.iter().any(|p| p.status == "pending");
+    if pending && attempts < 6 {
+        return Ok(PhotoOutcome::Waiting);
+    }
+    let ready: Vec<_> = photos.into_iter().filter(|p| p.status == "ready").collect();
+    send_photos(api, store, chat_id, &ready).await?;
+    Ok(PhotoOutcome::Sent)
+}
+
+async fn send_photos(api: &dyn TelegramApi, store: &PhotoStore, chat_id: i64, photos: &[crate::mm::photo_repo::PhotoRow]) -> Result<(), TgError> {
+    if photos.is_empty() {
+        return Ok(());
+    }
+    if photos.len() == 1 {
+        return send_one_photo(api, store, chat_id, &photos[0]).await;
+    }
+    if photos.len() <= 10 && photos.iter().all(|p| p.telegram_file_id.is_some()) {
+        let ids: Vec<String> = photos.iter().filter_map(|p| p.telegram_file_id.clone()).collect();
+        return api.send_media_group(chat_id, &ids).await;
+    }
+    // A mixed or uploaded album goes out as separate photos; Telegram only accepts an album of known file ids.
+    for photo in photos.iter().take(10) {
+        send_one_photo(api, store, chat_id, photo).await?;
+    }
+    Ok(())
+}
+
+async fn send_one_photo(api: &dyn TelegramApi, store: &PhotoStore, chat_id: i64, photo: &crate::mm::photo_repo::PhotoRow) -> Result<(), TgError> {
+    if let Some(file_id) = &photo.telegram_file_id {
+        return api.send_photo(chat_id, file_id).await;
+    }
+    let Some(name) = &photo.stored_name else { return Ok(()) };
+    let Some(path) = store.path_for(&photo.profile_id, name) else { return Ok(()) };
+    let Ok(bytes) = tokio::fs::read(&path).await else { return Ok(()) };
+    api.send_photo_bytes(chat_id, bytes, &photo.mime).await
+}
+
 #[derive(Clone)]
 pub(super) struct Ctx {
     pub status: Arc<Mutex<RuntimeStatus>>,
     pub admin_chat_id: i64,
     pub state: SharedState,
+    pub store: PhotoStore,
 }
 
 /// Handle one update at most once. The update is claimed in `mm_telegram_updates` first and marked done as soon as
@@ -243,6 +332,12 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
 }
 
 async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
+    if let Reply::SendPhotos { chat_id, profile_id: _, photo_ids } = reply {
+        if let Err(e) = send_reply_photos(pool, api, &ctx.store, *chat_id, photo_ids).await {
+            log::warn!("could not send profile photos: {e}");
+        }
+        return;
+    }
     let mut result = perform(api, reply).await;
     if let Err(TgError::RateLimited { retry_after_secs }) = result {
         touch(&ctx.status, |s| s.rate_limited += 1);
@@ -251,14 +346,27 @@ async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, 
     }
     let Err(e) = result else { return };
     match (&e, reply) {
-        (TgError::Forbidden, Reply::Send { chat_id, .. }) => {
+        (TgError::Forbidden, Reply::Send { chat_id, .. } | Reply::RequestContact { chat_id, .. } | Reply::RemoveKeyboard { chat_id, .. }) => {
             // The person blocked the bot: no more messages to them, and one count for the operator alert.
             let _ = repo::set_notifications_by_chat(pool, *chat_id, false).await;
             touch(&ctx.status, |s| s.blocked_users += 1);
         }
-        (_, Reply::Send { .. }) => log::warn!("could not send a reply: {e}"),
+        (_, Reply::Send { .. } | Reply::RequestContact { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
         _ => {}
     }
+}
+
+/// Send a preview's photos straight away (no outbox). Missing or failed photos are skipped.
+async fn send_reply_photos(pool: &SqlitePool, api: &dyn TelegramApi, store: &PhotoStore, chat_id: i64, ids: &[String]) -> Result<(), TgError> {
+    let mut photos = Vec::new();
+    for id in ids {
+        if let Some(photo) = PhotoRepo::get_by_id(pool, id).await.map_err(|e| TgError::Other(e.to_string()))? {
+            if photo.status == "ready" {
+                photos.push(photo);
+            }
+        }
+    }
+    send_photos(api, store, chat_id, &photos).await
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -398,9 +506,9 @@ impl TelegramRuntime {
         }
         let cancel = CancellationToken::new();
         let store = PhotoStore::new(photos_dir);
-        let ctx = Ctx { status: self.status.clone(), admin_chat_id, state: self.state.clone() };
-        let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store, cancel.clone(), ctx, run));
-        let outbox = tokio::spawn(outbox_loop(pool, api, cancel.clone(), self.status.clone(), run));
+        let ctx = Ctx { status: self.status.clone(), admin_chat_id, state: self.state.clone(), store: store.clone() };
+        let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store.clone(), cancel.clone(), ctx, run));
+        let outbox = tokio::spawn(outbox_loop(pool, api, store, cancel.clone(), self.status.clone(), run));
         *guard = Some(Running { cancel, tasks: vec![poll, outbox] });
         Ok(me)
     }
@@ -506,11 +614,11 @@ async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStor
     }
 }
 
-async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, cancel: CancellationToken, status: Arc<Mutex<RuntimeStatus>>, run: u64) {
+async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStore, cancel: CancellationToken, status: Arc<Mutex<RuntimeStatus>>, run: u64) {
     let _guard = RunGuard::new(status.clone(), run, cancel.clone());
     let mut ticks: u64 = 0;
     loop {
-        match flush_outbox(&pool, api.as_ref()).await {
+        match flush_outbox(&pool, api.as_ref(), &store).await {
             Ok(st) => {
                 if st.sent + st.blocked + st.rate_limited > 0 {
                     touch(&status, |s| {
