@@ -356,6 +356,9 @@ async fn unlinked(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Optio
         Some((cmd, arg)) if cmd == "start" && arg.is_empty() => {
             if super::registration::enabled(pool).await.map_err(err)? {
                 super::registration::start(pool, chat_id, user_id, username, loc).await
+            } else if super::registration::configured_open(pool).await.map_err(err)? {
+                // Open in the config but suspended by the anomaly monitor: the "closed" text, not the daily limit.
+                Ok(vec![Reply::text(chat_id, render::registration_closed_text(loc))])
             } else {
                 Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))])
             }

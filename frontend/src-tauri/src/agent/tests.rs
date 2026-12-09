@@ -634,6 +634,50 @@ async fn runtime_stops_at_twenty_turns_and_rejects_invalid_actions() {
 }
 
 #[tokio::test]
+async fn invalid_action_is_recorded_as_invalid_action_usage() {
+    let _serial = serial().await;
+    let (pool, _) = setup(Level::L2Supervised).await;
+    let backend = ScriptedLlmBackend::new(vec![call("set_interest", json!({"interest":true}))]);
+    super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    // A reply that parses as JSON but fails the action contract is `invalid_action`, never `ok`.
+    let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM mm_model_usage ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outcomes, vec!["invalid_action".to_string()]);
+}
+
+#[tokio::test]
+async fn open_circuit_stops_the_run_without_calling_the_model() {
+    let _serial = serial().await;
+    let (pool, _) = setup(Level::L2Supervised).await;
+    // Five recent failures open the breaker before the run starts.
+    for _ in 0..5 {
+        ai_repo::record_usage(&pool, "agent", "server", 10, 10)
+            .await
+            .unwrap();
+    }
+    let backend = ScriptedLlmBackend::new(vec![finish()]);
+    let run_id = super::run(&pool, &session(&backend), "target", None)
+        .await
+        .unwrap();
+    let run = repo::runs(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .expect("run row");
+    assert_eq!(run.status, "circuit_open");
+    assert_eq!(run.stop_reason.as_deref(), Some("circuit_open"));
+    assert!(
+        backend.prompts.lock().unwrap().is_empty(),
+        "the model must not be called while the circuit is open"
+    );
+}
+
+#[tokio::test]
 async fn pause_and_config_changes_during_generation_prevent_effects() {
     let _serial = serial().await;
     for pause in [true, false] {

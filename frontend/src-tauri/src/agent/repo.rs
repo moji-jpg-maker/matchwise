@@ -1,5 +1,6 @@
 use super::protocol::Action;
 use crate::mm::repository::ORG;
+use crate::runtime::metrics;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
@@ -83,6 +84,12 @@ pub async fn finish(
     status: &str,
     stop_reason: Option<&str>,
 ) -> Result<(), String> {
+    let current: Option<String> = sqlx::query_scalar("SELECT status FROM mm_agent_runs WHERE id = ? AND org_id = ?")
+        .bind(id)
+        .bind(ORG)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?;
     sqlx::query("UPDATE mm_agent_runs SET status = ?, stop_reason = COALESCE(stop_reason, ?), finished_at = ? WHERE id = ? AND org_id = ?")
         .bind(status)
         .bind(stop_reason)
@@ -92,6 +99,10 @@ pub async fn finish(
         .execute(pool)
         .await
         .map_err(|error| error.to_string())?;
+    // Count each run once: the first transition out of `running` is the one that ends it.
+    if current.as_deref() == Some("running") {
+        metrics::inc_agent_run(status, stop_reason.unwrap_or(""));
+    }
     Ok(())
 }
 

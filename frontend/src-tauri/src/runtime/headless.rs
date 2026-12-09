@@ -6,15 +6,15 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Request, Response, StatusCode};
+use hyper::{Body, Method, Request, Response, StatusCode};
 use sqlx::SqlitePool;
 
 use super::config::{self, RuntimeConfig};
-use super::{provision, recovery};
+use super::{metrics, ops, provision, recovery};
 use crate::agent::scheduler::AgentRuntime;
 use crate::telegram::api::HttpTelegramApi;
 use crate::telegram::supervisor::{Supervisor, SupervisorConfig};
@@ -69,6 +69,10 @@ struct Health {
     agent: Arc<AgentRuntime>,
     telegram: Arc<TelegramRuntime>,
     workers: bool,
+    config: Arc<Mutex<RuntimeConfig>>,
+    config_path: Option<std::path::PathBuf>,
+    /// `None` when the token file is missing or empty: the admin API is disabled.
+    token: Option<Arc<String>>,
 }
 
 /// The named reasons the daemon is not healthy; empty means healthy.
@@ -92,44 +96,233 @@ async fn unhealthy_reasons(health: &Health) -> Vec<&'static str> {
     reasons
 }
 
-async fn handle(health: Health, request: Request<Body>) -> Result<Response<Body>, hyper::Error> {
-    let response = match request.uri().path() {
-        "/healthz" => {
-            let reasons = unhealthy_reasons(&health).await;
-            if reasons.is_empty() {
-                Response::new(Body::from("ok\n"))
-            } else {
-                let mut response = Response::new(Body::from(format!("unhealthy: {}\n", reasons.join(","))));
-                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                response
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+    let mut response = Response::new(Body::from(value.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(hyper::header::CONTENT_TYPE, "application/json".parse().unwrap());
+    response
+}
+
+fn text_response(status: StatusCode, body: String, content_type: &str) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(hyper::header::CONTENT_TYPE, content_type.parse().unwrap());
+    response
+}
+
+/// Length-checked, value-constant-time comparison. The length itself is not secret.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn token_ok(health: &Health, request: &Request<Body>) -> bool {
+    let Some(expected) = &health.token else { return false };
+    let Some(header) = request.headers().get(hyper::header::AUTHORIZATION) else { return false };
+    let Ok(header) = header.to_str() else { return false };
+    let Some(presented) = header.strip_prefix("Bearer ") else { return false };
+    constant_time_eq(presented.as_bytes(), expected.as_bytes())
+}
+
+fn metrics_text(health: &Health, mut text: String) -> String {
+    let status = health.telegram.status();
+    let state = health.telegram.sup_state();
+    let mut line = |name: &str, help: &str, value: u64| {
+        text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"));
+    };
+    line("matchwise_telegram_up", "1 when the Telegram worker is running", u64::from(state == SupState::Running && status.running));
+    line("matchwise_telegram_processed_updates", "Updates handled since start", status.processed_updates);
+    line("matchwise_telegram_sent_messages", "Outbox messages delivered since start", status.sent_messages);
+    line("matchwise_telegram_blocked_users", "Blocked-bot events since start", status.blocked_users);
+    line("matchwise_telegram_rate_limited", "Telegram 429 responses since start", status.rate_limited);
+    line("matchwise_telegram_conflicts", "Telegram 409 responses since start", status.conflicts);
+    text.push_str("# HELP matchwise_telegram_state Supervisor state (1 for the current state)\n# TYPE matchwise_telegram_state gauge\n");
+    for name in ["stopped", "starting", "running", "backoff", "fatal"] {
+        text.push_str(&format!("matchwise_telegram_state{{state=\"{name}\"}} {}\n", u8::from(state.as_str() == name)));
+    }
+    text
+}
+
+async fn admin(health: &Health, request: Request<Body>, path: &str, query: &str) -> Response<Body> {
+    if health.token.is_none() {
+        return json_response(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error": "admin_api_disabled"}));
+    }
+    if !token_ok(health, &request) {
+        return json_response(StatusCode::UNAUTHORIZED, serde_json::json!({"error": "unauthorized"}));
+    }
+    let method = request.method().clone();
+    match (method.as_str(), path) {
+        ("GET", "/v1/status") => {
+            let state = health.telegram.sup_state().as_str().to_string();
+            match ops::status(&health.pool, &state).await {
+                Ok(status) => json_response(StatusCode::OK, serde_json::to_value(status).unwrap_or_default()),
+                Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
             }
         }
-        "/metrics" => {
-            let status = health.telegram.status();
-            let state = health.telegram.sup_state();
-            let mut text = String::new();
-            let mut line = |name: &str, help: &str, value: u64| {
-                text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"));
+        ("POST", "/v1/pause") => {
+            let body = hyper::body::to_bytes(request.into_body()).await.unwrap_or_default();
+            let reason = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value.get("reason").and_then(|r| r.as_str()).map(str::to_string));
+            match ops::pause(&health.pool, ops::Source::AdminApi, reason.as_deref()).await {
+                Ok(()) => json_response(StatusCode::OK, serde_json::json!({"paused": true})),
+                Err(error) => json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"error": error})),
+            }
+        }
+        ("POST", "/v1/resume") => match ops::resume(&health.pool, ops::Source::AdminApi).await {
+            Ok(()) => json_response(StatusCode::OK, serde_json::json!({"paused": false})),
+            Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
+        },
+        ("POST", "/v1/reload") => reload(health).await,
+        ("GET", "/v1/spend") => match ops::spend_report(&health.pool).await {
+            Ok(spend) => json_response(StatusCode::OK, serde_json::to_value(spend).unwrap_or_default()),
+            Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
+        },
+        ("GET", "/v1/runs") => {
+            let limit = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("limit="))
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(50)
+                .clamp(1, 200);
+            match runs(&health.pool, limit).await {
+                Ok(runs) => json_response(StatusCode::OK, serde_json::Value::Array(runs)),
+                Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
+            }
+        }
+        ("POST", _) if path.starts_with("/v1/veto/") => {
+            let Ok(run_id) = path.trim_start_matches("/v1/veto/").parse::<i64>() else {
+                return json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"error": "run id must be a number"}));
             };
-            line("matchwise_telegram_up", "1 when the Telegram worker is running", u64::from(state == SupState::Running && status.running));
-            line("matchwise_telegram_processed_updates", "Updates handled since start", status.processed_updates);
-            line("matchwise_telegram_sent_messages", "Outbox messages delivered since start", status.sent_messages);
-            line("matchwise_telegram_blocked_users", "Blocked-bot events since start", status.blocked_users);
-            line("matchwise_telegram_rate_limited", "Telegram 429 responses since start", status.rate_limited);
-            line("matchwise_telegram_conflicts", "Telegram 409 responses since start", status.conflicts);
-            text.push_str("# HELP matchwise_telegram_state Supervisor state (1 for the current state)\n# TYPE matchwise_telegram_state gauge\n");
-            for name in ["stopped", "starting", "running", "backoff", "fatal"] {
-                text.push_str(&format!("matchwise_telegram_state{{state=\"{name}\"}} {}\n", u8::from(state.as_str() == name)));
+            match ops::veto(&health.pool, run_id, ops::Source::AdminApi).await {
+                Ok(changed) => json_response(StatusCode::OK, serde_json::json!({"vetoed": changed})),
+                Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
             }
-            let mut response = Response::new(Body::from(text));
-            response.headers_mut().insert(hyper::header::CONTENT_TYPE, "text/plain; version=0.0.4".parse().unwrap());
-            response
         }
-        _ => {
-            let mut response = Response::new(Body::from("not found\n"));
-            *response.status_mut() = StatusCode::NOT_FOUND;
-            response
+        _ => json_response(StatusCode::NOT_FOUND, serde_json::json!({"error": "not found"})),
+    }
+}
+
+async fn runs(pool: &SqlitePool, limit: i64) -> Result<Vec<serde_json::Value>, String> {
+    let rows: Vec<(i64, String, Option<String>, Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, trigger, stop_reason, created_at, finished_at FROM mm_agent_runs WHERE org_id=? ORDER BY id DESC LIMIT ?",
+    )
+    .bind(crate::mm::repository::ORG)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, status, trigger, stop_reason, created_at, finished_at)| {
+            serde_json::json!({
+                "id": id,
+                "status": status,
+                "trigger": trigger,
+                "stop_reason": stop_reason,
+                "created_at": created_at,
+                "finished_at": finished_at,
+            })
+        })
+        .collect())
+}
+
+async fn reload(health: &Health) -> Response<Body> {
+    let env = config::env_from_process();
+    let loaded = config::load(health.config_path.as_deref(), &env);
+    let mut errors: Vec<String> = loaded.errors().map(|issue| issue.message.clone()).collect();
+    for issue in loaded.config.validate(&env) {
+        if issue.is_error() && !errors.contains(&issue.message) {
+            errors.push(issue.message);
         }
+    }
+    if !errors.is_empty() {
+        return json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"issues": errors}));
+    }
+    let new = loaded.config;
+    let level = match new.level() {
+        Ok(level) => level,
+        Err(error) => {
+            return json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"issues": [error]}));
+        }
+    };
+    let old = health.config.lock().map(|c| c.clone()).unwrap_or_default();
+    if let Err(error) = provision::apply_config(&health.pool, &new, level).await {
+        return json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error}));
+    }
+    crate::mm::repository::MmRepository::audit_as(
+        &health.pool,
+        matchmaking_core::autonomy::Actor::Operator,
+        "config_reloaded",
+        "config",
+        "runtime",
+        Some("admin_api"),
+    )
+    .await;
+    let mut restart_required = Vec::new();
+    if old.server.data_dir != new.server.data_dir {
+        restart_required.push("data_dir");
+    }
+    if old.server.admin_addr != new.server.admin_addr {
+        restart_required.push("admin_addr");
+    }
+    if old.server.admin_token_file != new.server.admin_token_file {
+        restart_required.push("admin_token_file");
+    }
+    if old.telegram.admin_chat_id != new.telegram.admin_chat_id {
+        restart_required.push("admin_chat_id");
+    }
+    if old.telegram.api_base != new.telegram.api_base {
+        restart_required.push("api_base");
+    }
+    let new_token = std::fs::read_to_string(&new.server.admin_token_file)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if new_token.as_deref() != health.token.as_ref().map(|token| token.as_str()) {
+        restart_required.push("admin_token");
+    }
+    if let Ok(mut stored) = health.config.lock() {
+        *stored = new;
+    }
+    let version = crate::mm::autonomy_repo::AutonomyRepo::load_policy(&health.pool)
+        .await
+        .map(|policy| policy.version)
+        .unwrap_or(0);
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({"policy_version": version, "restart_required": restart_required}),
+    )
+}
+
+async fn handle(health: Health, request: Request<Body>) -> Result<Response<Body>, hyper::Error> {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or("").to_string();
+    let response = if path == "/healthz" && method == Method::GET {
+        let reasons = unhealthy_reasons(&health).await;
+        if reasons.is_empty() {
+            text_response(StatusCode::OK, "ok\n".into(), "text/plain")
+        } else {
+            text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("unhealthy: {}\n", reasons.join(",")),
+                "text/plain",
+            )
+        }
+    } else if path == "/metrics" && method == Method::GET {
+        let text = metrics::render(&health.pool).await;
+        text_response(StatusCode::OK, metrics_text(&health, text), "text/plain; version=0.0.4")
+    } else if path.starts_with("/v1/") {
+        admin(&health, request, &path, &query).await
+    } else {
+        text_response(StatusCode::NOT_FOUND, "not found\n".into(), "text/plain")
     };
     Ok(response)
 }
@@ -196,6 +389,7 @@ async fn daemon(options: Options) -> i32 {
             return 78;
         }
     };
+    let config_path = config::load(options.config.as_deref(), &env).path;
     let level = match config.level() {
         Ok(level) => level,
         Err(error) => {
@@ -293,14 +487,39 @@ async fn daemon(options: Options) -> i32 {
     let photos = crate::mm::photo_repo::photos_dir(&config.server.data_dir);
     let supervisor = Supervisor::spawn(
         pool.clone(),
-        api,
+        api.clone(),
         photos,
         SupervisorConfig::new(config.telegram.admin_chat_id, config.telegram.alerts),
     );
     let telegram = supervisor.runtime();
 
-    let health = Health { pool: pool.clone(), agent: agent.clone(), telegram: telegram.clone(), workers: true };
     let cancel = tokio_util::sync::CancellationToken::new();
+    let alerter = crate::telegram::alerts::Alerter::new(
+        pool.clone(),
+        api.clone(),
+        config.telegram.admin_chat_id,
+        config.telegram.alerts,
+        Duration::from_secs(3600),
+    );
+    let monitor_pool = pool.clone();
+    let monitor_cancel = cancel.clone();
+    tokio::spawn(async move {
+        super::monitor::run_loop(monitor_pool, alerter, monitor_cancel).await;
+    });
+    let admin_token = std::fs::read_to_string(&config.server.admin_token_file)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .map(Arc::new);
+    let health = Health {
+        pool: pool.clone(),
+        agent: agent.clone(),
+        telegram: telegram.clone(),
+        workers: true,
+        config: Arc::new(Mutex::new(config.clone())),
+        config_path,
+        token: admin_token,
+    };
     let listener = match config
         .server
         .admin_addr
@@ -311,6 +530,7 @@ async fn daemon(options: Options) -> i32 {
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("matchwise daemon: {error}");
+            cancel.cancel();
             supervisor.stop().await;
             agent.stop().await;
             let _ = manager.cleanup().await;
@@ -328,4 +548,186 @@ async fn daemon(options: Options) -> i32 {
     let _ = manager.cleanup().await;
     log::info!("matchwise daemon stopped");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::repository::ORG;
+
+    async fn test_health(token: Option<&str>, config_path: Option<std::path::PathBuf>) -> Health {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        Health {
+            pool,
+            agent: Arc::new(AgentRuntime::default()),
+            telegram: Arc::new(TelegramRuntime::default()),
+            workers: false,
+            config: Arc::new(Mutex::new(RuntimeConfig::default())),
+            config_path,
+            token: token.map(|token| Arc::new(token.to_string())),
+        }
+    }
+
+    fn request(method: Method, path: &str, token: Option<&str>, body: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        builder
+            .body(body.map(|text| Body::from(text.to_string())).unwrap_or_else(Body::empty))
+            .unwrap()
+    }
+
+    async fn json_body(response: Response<Body>) -> serde_json::Value {
+        let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn token_comparison_is_exact() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[tokio::test]
+    async fn health_and_metrics_need_no_token() {
+        let health = test_health(None, None).await;
+        let response = handle(health.clone(), request(Method::GET, "/healthz", None, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = handle(health, request(Method::GET, "/metrics", None, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("matchwise_queue_depth"));
+    }
+
+    #[tokio::test]
+    async fn admin_api_requires_a_token_and_is_disabled_without_one() {
+        let disabled = test_health(None, None).await;
+        let response = handle(disabled, request(Method::GET, "/v1/status", Some("x"), None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json_body(response).await["error"], "admin_api_disabled");
+
+        let health = test_health(Some("secret"), None).await;
+        let response = handle(health.clone(), request(Method::GET, "/v1/status", None, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = handle(health.clone(), request(Method::GET, "/v1/status", Some("wrong"), None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = handle(health, request(Method::GET, "/v1/status", Some("secret"), None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn pause_status_resume_round_trip_is_audited_as_operator() {
+        let health = test_health(Some("secret"), None).await;
+        let response = handle(
+            health.clone(),
+            request(Method::POST, "/v1/pause", Some("secret"), Some(r#"{"reason":"maintenance"}"#)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = handle(health.clone(), request(Method::GET, "/v1/status", Some("secret"), None)).await.unwrap();
+        let status = json_body(response).await;
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["pause"]["by"], "operator");
+        let response = handle(health.clone(), request(Method::POST, "/v1/resume", Some("secret"), None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail: Option<String> = sqlx::query_scalar("SELECT detail FROM mm_audit_log WHERE action='agent_paused' ORDER BY id DESC LIMIT 1")
+            .fetch_one(&health.pool)
+            .await
+            .unwrap();
+        assert_eq!(detail.as_deref(), Some("admin_api:maintenance"));
+        let actor: String = sqlx::query_scalar("SELECT actor FROM mm_audit_log WHERE action='agent_resumed' ORDER BY id DESC LIMIT 1")
+            .fetch_one(&health.pool)
+            .await
+            .unwrap();
+        assert_eq!(actor, "operator");
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_an_invalid_file_and_keeps_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matchwise.toml");
+        std::fs::write(&path, "[server]\ndata_dirs = \"/x\"\n").unwrap();
+        let health = test_health(Some("secret"), Some(path)).await;
+        let response = handle(health.clone(), request(Method::POST, "/v1/reload", Some("secret"), None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let version: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_agent_policy WHERE org_id=?")
+            .bind(ORG)
+            .fetch_one(&health.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 0);
+    }
+
+    #[tokio::test]
+    async fn reload_with_a_changed_budget_bumps_the_version_and_reports_restart_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matchwise.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+admin_addr = "127.0.0.1:9999"
+
+[ai]
+provider = "none"
+base_url = "http://127.0.0.1:1"
+
+[telegram]
+alerts = false
+
+[autonomy]
+model_calls_per_hour = 77
+model_calls_per_day = 100
+"#,
+        )
+        .unwrap();
+        let health = test_health(Some("secret"), Some(path)).await;
+        let response = handle(health.clone(), request(Method::POST, "/v1/reload", Some("secret"), None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["policy_version"], 1);
+        assert!(body["restart_required"].as_array().unwrap().iter().any(|field| field == "admin_addr"));
+        let policy = crate::mm::autonomy_repo::AutonomyRepo::load_policy(&health.pool).await.unwrap();
+        assert_eq!(policy.budgets.model_calls_per_hour, 77);
+    }
+
+    #[tokio::test]
+    async fn runs_carry_no_profile_id_and_veto_marks_scheduled_steps() {
+        let health = test_health(Some("secret"), None).await;
+        crate::mm::repository::MmRepository::insert_profile_with_status(&health.pool, &matchmaking_core::Profile::new("p1"), "active")
+            .await
+            .unwrap();
+        let run_id = crate::agent::repo::start(&health.pool, "p1", None, Some("scan")).await.unwrap();
+        sqlx::query("INSERT INTO mm_agent_steps (run_id, turn, action, status, observation, actor, created_at, scheduled_at, due_at) VALUES (?,0,'{\"tool\":\"finish\",\"args\":{}}','scheduled','{}','agent:1',?,?,?)")
+            .bind(run_id)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(chrono::Utc::now().timestamp())
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&health.pool)
+            .await
+            .unwrap();
+        let response = handle(health.clone(), request(Method::GET, "/v1/runs", Some("secret"), None)).await.unwrap();
+        let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains("profile_id"), "{text}");
+        let response = handle(
+            health.clone(),
+            request(Method::POST, &format!("/v1/veto/{run_id}"), Some("secret"), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: String = sqlx::query_scalar("SELECT status FROM mm_agent_steps WHERE run_id=?")
+            .bind(run_id)
+            .fetch_one(&health.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "vetoed");
+    }
 }

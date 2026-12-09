@@ -216,8 +216,115 @@ pub async fn purge_old_prompts(pool: &SqlitePool, days: i64) -> Result<(), sqlx:
     Ok(())
 }
 
+// ------------------------------------------------------------------ model usage (phase 6)
+
+/// The outcome names stored in `mm_model_usage.outcome`. Kept as a fixed list so a metric label can never carry
+/// free text.
+pub const OUTCOMES: [&str; 7] = [
+    "ok",
+    "rate_limited",
+    "unauthorized",
+    "unreachable",
+    "server",
+    "bad_response",
+    "invalid_action",
+];
+
+/// Map a backend failure to one of [`OUTCOMES`]. Timeouts arrive as `Unreachable` from the backend.
+pub fn outcome_of_error(error: &crate::ai::backend::AiError) -> &'static str {
+    use crate::ai::backend::AiError;
+    match error {
+        AiError::RateLimited => "rate_limited",
+        AiError::Unauthorized => "unauthorized",
+        AiError::Unreachable(_) => "unreachable",
+        AiError::Server(_) => "server",
+        AiError::BadResponse(_) => "bad_response",
+    }
+}
+
+/// One usage row. No profile ids and no text: only what the monitor and the spend estimate need.
+#[derive(Debug, Clone)]
+pub struct UsageRow {
+    pub at: i64,
+    pub kind: String,
+    pub outcome: String,
+    pub input_chars: i64,
+    pub output_chars: i64,
+}
+
+pub async fn record_usage(
+    pool: &SqlitePool,
+    kind: &str,
+    outcome: &str,
+    input_chars: usize,
+    output_chars: usize,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO mm_model_usage (org_id, at, kind, outcome, input_chars, output_chars) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(ORG)
+        .bind(Utc::now().timestamp())
+        .bind(kind)
+        .bind(outcome)
+        .bind(input_chars as i64)
+        .bind(output_chars as i64)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Usage rows recorded at or after `since` (unix seconds), newest first.
+pub async fn usage_since(pool: &SqlitePool, since: i64) -> Result<Vec<UsageRow>, sqlx::Error> {
+    let rows = sqlx::query("SELECT at, kind, outcome, input_chars, output_chars FROM mm_model_usage WHERE org_id = ? AND at >= ? ORDER BY at DESC, id DESC")
+        .bind(ORG)
+        .bind(since)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| UsageRow {
+            at: r.get("at"),
+            kind: r.get("kind"),
+            outcome: r.get("outcome"),
+            input_chars: r.get("input_chars"),
+            output_chars: r.get("output_chars"),
+        })
+        .collect())
+}
+
+pub async fn purge_usage(pool: &SqlitePool, before: i64) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("DELETE FROM mm_model_usage WHERE org_id = ? AND at < ?")
+        .bind(ORG)
+        .bind(before)
+        .execute(pool)
+        .await?
+        .rows_affected())
+}
+
 pub fn _org() -> &'static str {
     ORG
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_rows_carry_no_text_and_no_ids() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('mm_model_usage')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec!["id", "org_id", "at", "kind", "outcome", "input_chars", "output_chars"]
+        );
+        record_usage(&pool, "agent", "ok", 12, 34).await.unwrap();
+        let rows = usage_since(&pool, 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "ok");
+        assert_eq!(rows[0].input_chars, 12);
+    }
 }
 
 // ------------------------------------------------------------------ extraction presets

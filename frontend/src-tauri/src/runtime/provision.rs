@@ -144,6 +144,16 @@ pub async fn apply_config(pool: &SqlitePool, config: &RuntimeConfig, level: Leve
     )
     .await
     .map_err(|error| error.to_string())?;
+    // Spend prices and cap live in `mm_meta` so the chat, the API and the monitor read the same numbers.
+    crate::telegram::repo::set_meta(pool, crate::runtime::spend::PRICE_INPUT_KEY, &config.ai.input_usd_per_million.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::telegram::repo::set_meta(pool, crate::runtime::spend::PRICE_OUTPUT_KEY, &config.ai.output_usd_per_million.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::telegram::repo::set_meta(pool, crate::runtime::spend::CAP_KEY, &config.autonomy.daily_spend_cap_usd.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -266,10 +276,21 @@ mod tests {
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let mut cfg = RuntimeConfig::default();
         cfg.autonomy.model_calls_per_hour = 77;
+        cfg.ai.input_usd_per_million = 0.15;
+        cfg.ai.output_usd_per_million = 0.6;
+        cfg.autonomy.daily_spend_cap_usd = 5.0;
         apply_config(&pool, &cfg, Level::L4Autonomous).await.unwrap();
         let first = AutonomyRepo::load_policy(&pool).await.unwrap();
         assert_eq!(first.level, Level::L4Autonomous);
         assert_eq!(first.budgets.model_calls_per_hour, 77);
+        assert_eq!(
+            crate::telegram::repo::get_meta(&pool, crate::runtime::spend::PRICE_INPUT_KEY).await.unwrap().as_deref(),
+            Some("0.15")
+        );
+        assert_eq!(
+            crate::telegram::repo::get_meta(&pool, crate::runtime::spend::CAP_KEY).await.unwrap().as_deref(),
+            Some("5")
+        );
         apply_config(&pool, &cfg, Level::L4Autonomous).await.unwrap();
         assert_eq!(AutonomyRepo::load_policy(&pool).await.unwrap().version, first.version);
     }

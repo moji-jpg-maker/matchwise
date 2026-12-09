@@ -8,6 +8,9 @@ provider = "openai_compatible"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4.1-mini"
 api_key_env = "MATCHWISE_AI_API_KEY"
+# Estimated spend, USD per million tokens (tokens are estimated as characters / 4). 0 reports spend as 0.
+input_usd_per_million = 0.0
+output_usd_per_million = 0.0
 
 [telegram]
 token_env = "MATCHWISE_TELEGRAM_TOKEN"
@@ -19,3 +22,5 @@ open_registration = true
 level = "l4"
 model_calls_per_hour = 120
 steps_per_run = 20
+# Rolling 24h spend cap in USD. 0 turns the spend auto-pause off; the metric is still reported.
+daily_spend_cap_usd = 0.0

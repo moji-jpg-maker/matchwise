@@ -141,10 +141,25 @@ async fn ask_with<T>(
         };
         let full = format!("{system}\n\n{prompt}");
         let _ = repo::log_call(pool, kind, &s.provider, &s.model, s.mode, ids.0, ids.1, full.chars().count(), out_len, ok, error.as_deref(), Some(&full)).await;
-        let raw = result.map_err(err)?;
+        let input_chars = full.chars().count();
+        let raw = match result {
+            Ok(raw) => raw,
+            Err(error) => {
+                let outcome = repo::outcome_of_error(&error);
+                let _ = repo::record_usage(pool, kind, outcome, input_chars, 0).await;
+                crate::runtime::metrics::inc_model_call(outcome);
+                return Err(err(error));
+            }
+        };
         match parse(&raw) {
-            Ok(v) => return Ok(v),
+            Ok(v) => {
+                let _ = repo::record_usage(pool, kind, "ok", input_chars, raw.chars().count()).await;
+                crate::runtime::metrics::inc_model_call("ok");
+                return Ok(v);
+            }
             Err(e) => {
+                let _ = repo::record_usage(pool, kind, "invalid_action", input_chars, raw.chars().count()).await;
+                crate::runtime::metrics::inc_model_call("invalid_action");
                 last_err = e;
                 if attempt == 0 {
                     prompt = format!("{user}\n\nYour previous answer could not be used ({last_err}). Reply with ONLY the JSON object described above.");

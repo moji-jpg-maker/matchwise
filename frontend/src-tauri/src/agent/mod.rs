@@ -675,6 +675,9 @@ async fn run_loop(
             if !policy.budgets.step_allowed(turn as u64) {
                 return Some(Err("step_limit".into()));
             }
+            if crate::runtime::circuit::is_open(pool, chrono::Utc::now().timestamp()).await {
+                return Some(Err("circuit_open".into()));
+            }
             if let Err(error) = budgets::reserve_model_call(pool, run_id, "agent").await {
                 return Some(Err(error));
             }
@@ -707,6 +710,7 @@ async fn run_loop(
                 Some(Ok(reply)) => reply,
                 Some(Err(error)) if budgets::is_model_call_limit(&error) => return Ok(budgets::MODEL_CALL_LIMIT),
                 Some(Err(error)) if error == "step_limit" => return Ok("step_limit"),
+                Some(Err(error)) if error == "circuit_open" => return Ok("circuit_open"),
                 Some(Err(error)) => return Err(error),
                 None => return Ok("stopped"),
             }
@@ -734,12 +738,25 @@ async fn run_loop(
             Some(&full),
         )
         .await;
-        let action = match reply {
+        let parsed = match &reply {
             Ok(Ok(raw)) => serde_json::from_str::<protocol::Action>(&raw)
                 .ok()
                 .filter(|action| action.validate().is_ok()),
             _ => None,
         };
+        let outcome = match &reply {
+            Ok(Ok(_)) if parsed.is_some() => "ok",
+            Ok(Ok(_)) => "invalid_action",
+            Ok(Err(error)) => crate::ai::repo::outcome_of_error(error),
+            Err(_) => "unreachable",
+        };
+        let output_chars = match &reply {
+            Ok(Ok(raw)) => raw.chars().count(),
+            _ => 0,
+        };
+        let _ = crate::ai::repo::record_usage(pool, "agent", outcome, full.chars().count(), output_chars).await;
+        crate::runtime::metrics::inc_model_call(outcome);
+        let action = parsed;
         let Some(action) = action else {
             repo::record(
                 pool,

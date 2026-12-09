@@ -4,8 +4,14 @@
 //! can be verified without changing how the current app starts: the configuration the daemon will read, and
 //! `matchwise doctor`, which answers "could this host run unattended right now, and if not, why not?".
 
+pub mod circuit;
 pub mod config;
+pub mod ctl;
 pub mod doctor;
 pub mod headless;
+pub mod metrics;
+pub mod monitor;
+pub mod ops;
 pub mod provision;
 pub mod recovery;
+pub mod spend;

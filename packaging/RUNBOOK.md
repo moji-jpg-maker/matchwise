@@ -10,6 +10,51 @@
 
 Flags: `daemon --once` does one tick and exits 0; `daemon --dry-run` validates and opens the DB only. Exit 75: another instance holds the lock. Exit 78: configuration refused (systemd will not restart it). Stop with `systemctl stop` (SIGTERM; Telegram, then agent, then DB close).
 
+## Admin API and `matchwise ctl`
+
+`/healthz` and `/metrics` need no token (loopback only, no PII). `/v1/*` needs `Authorization: Bearer <token>`; the
+token is read from `[server].admin_token_file` at boot. A missing or empty token file makes `/v1/*` answer 503
+`admin_api_disabled`; a wrong or missing token is 401.
+
+```
+matchwise ctl [--config PATH] [--json] status
+matchwise ctl [--config PATH] pause --reason maintenance   # reason: ^[a-z0-9_]{1,40}$
+matchwise ctl resume
+matchwise ctl reload          # re-read file + env; 422 lists validation errors
+matchwise ctl spend
+matchwise ctl runs --limit 50
+matchwise ctl veto RUN_ID
+```
+
+Exit codes: 0 ok, 1 connection or HTTP error, 2 usage error, 3 unauthorized. `reload` reports the fields that need a
+restart: `data_dir`, `admin_addr`, `admin_token_file`, `admin_chat_id`, `api_base` and the token itself.
+
+## Spend
+
+Spend is estimated from `mm_model_usage`: `ceil(chars / 4)` tokens per call, priced by
+`[ai].input_usd_per_million` and `[ai].output_usd_per_million` (USD per million tokens). `[autonomy].daily_spend_cap_usd`
+is the rolling 24h cap; 0 turns the spend auto-pause off while `matchwise_spend_usd_estimate` is still reported. All
+three values are written to `mm_meta` on boot and reload, so the chat, the API and the monitor agree.
+
+## Alerts and automatic pauses
+
+Alerts go to `admin_chat_id`, deduplicated per key to one an hour. Alert text carries counts and fixed words only.
+
+- `invalid_token`, `blocked_bot`, `telegram_rate_limited`, `polling_conflict`: Telegram-side checks; they alert but
+  never pause the agent.
+- `gate_closed`, `paused`: the AI gate is closed, or the agent was paused.
+- `circuit_open`: the last five model calls all failed and the newest is under five minutes old. Calls are refused
+  until five minutes pass (one probe is allowed); a successful probe closes it.
+- `auto_pause:<reason>`: the monitor paused the agent. Reasons: `usage_failures`, `run_failures`,
+  `rate_limit_burst`, `duplicate_outbound`, `spend_cap`. It resumes automatically after 30 minutes if the same signal
+  has cleared; otherwise it extends by another 30 minutes. `auto_resumed` confirms the resume.
+- `auto_pause_sticky`: the same reason paused the agent three times in six hours. The pause is now operator-only;
+  run `matchwise ctl resume` (or `/ops resume`) to clear it.
+- `registration_surge`: self-registration is suspended for 30 minutes (invitations and existing chats keep working).
+- `digest:<date>`: the 09:00 UTC daily digest.
+
+An operator `pause`/`resume` clears any automatic pause, so an operator pause stays until an operator resumes it.
+
 ## Telegram control plane
 
 The daemon supervises the bot: a crashed or failed worker restarts with backoff (1s to 60s). A 409 (another poller) pauses polling for 30s; an invalid token (401) is fatal and `/healthz` reports `telegram_fatal`. `/metrics` exposes `matchwise_telegram_up`, `matchwise_telegram_state{state=...}` and the counters. Only the chat in `admin_chat_id` may use `/status /pause /resume /spend /digest /veto <run_id>`; message the bot with `/start` from that account first so it can deliver alerts. Each alert fires at most once per hour.

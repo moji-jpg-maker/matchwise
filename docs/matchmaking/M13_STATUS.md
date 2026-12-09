@@ -331,3 +331,61 @@ changed, as the per-day dedupe intends.
 
 **Not yet verified live:** the follow-up/close checkpoints at the 3-day/21-day marks (scheduled and left
 `scheduled`; they will run as due steps and no-op once the match is terminal).
+
+## Phase 6 — operability, safety and alerting (built, unit/DB tested)
+
+**Built:**
+- `migrations/20261210000000_add_model_usage.sql`: `mm_model_usage(id, org_id, at, kind, outcome, input_chars,
+  output_chars)` indexed on `(org_id, at)`. No profile ids and no text. `ai::repo::record_usage` is written from
+  `agent/mod.rs` (after parsing, so an unparseable action is `invalid_action`) and `ai/service.rs`.
+- Config: `[ai].input_usd_per_million`, `[ai].output_usd_per_million`, `[autonomy].daily_spend_cap_usd` (0 turns the
+  trigger off; the metric is still reported). `apply_config` writes `spend_price_input`, `spend_price_output` and
+  `spend_cap_usd` to `mm_meta`. Spend is `ceil(chars/4)/1e6 × price` per row over the rolling 24h.
+- `runtime/circuit.rs`: DB-derived breaker. Open when the last five usage rows are non-`ok` and the newest is under
+  five minutes old; half-open after five minutes (one probe). Checked in `scheduler::tick_once` before `prepare_for`
+  and in `run_loop` before `reserve_model_call`; the latter returns stop reason `circuit_open`.
+- `runtime/metrics.rs`: process counters (`agent_runs_total{status,reason}`, `model_calls_total{outcome}`,
+  `registrations_total{event}`, `invariant_violations_total{kind}`, `auto_pauses_total{reason}`,
+  `alerts_total{key}` with date suffixes dropped) plus DB-backed gauges (`queue_depth`, `spend_usd_estimate`,
+  `agent_paused`, `circuit_open`, `registration_suspended`). The Telegram series are kept.
+- `runtime/ops.rs`: one set of operator actions for the admin chat and the HTTP API (status, pause, resume, spend,
+  veto, digest). Pause reasons must match `^[a-z0-9_]{1,40}$`. Audit rows use `Operator`/`System` and fixed action
+  names; an operator pause or resume deletes the `auto_pause` meta.
+- Admin HTTP API on the existing loopback listener: `/healthz` and `/metrics` are token-free; `/v1/*` needs
+  `Authorization: Bearer` compared in constant time (missing/empty token file → 503 `admin_api_disabled`; wrong token
+  → 401). Endpoints: `status`, `pause`, `resume`, `reload` (422 issue list; reports restart-required fields),
+  `spend`, `runs?limit=` (default 50, max 200, no profile ids), `veto/{run_id}`.
+- `matchwise ctl` (blocking reqwest): `status | pause --reason | resume | reload | spend | runs --limit | veto`,
+  `--json`, exit codes 0/1/2/3.
+- `runtime/monitor.rs` (daemon task every 30s) plus `telegram/alerts.rs` (the shared `Alerter`). Triggers:
+  >50% non-`ok` in the last 20 rows (needs 20 rows in the last hour), five failed runs, >10 `rate_limited` in 60s,
+  duplicate sent outbound rows for the Phase 5 deduped kinds (also increments `invariant_violations_total`), and 24h
+  spend above 80% of a positive cap. Auto-pause sets `policy.paused`, writes `auto_pause = {reason, at, until}`,
+  audits `agent_auto_paused` and alerts `auto_pause:<reason>`. At expiry it re-checks only data after `at` (spend
+  uses the absolute 24h); clear → resume + `auto_resumed`, otherwise extend 30 minutes. Three same-reason pauses in
+  six hours remove the meta and alert `auto_pause_sticky`. A resume from elsewhere deletes leftover meta.
+- Registration surge: started in the last hour > `max(5, 3 × p95)` over the 168 previous hourly buckets; suspends
+  self-registration for 30 minutes and re-checks at expiry. Invitations and existing chats are unaffected; a
+  suspended `/start` gets the existing "registration is closed" text.
+- Richer 09:00 UTC digest in `ops.rs`: runs by status/stop reason, messages sent/failed, introductions, outcomes,
+  spend and model calls, operator/automatic pauses, open failures and circuit state. Counts and enum values only.
+- Docs: runbook updated with `ctl`, alert meanings, auto-resume/sticky behaviour and the spend keys.
+
+**Verified (this pass):** the full `matchwise` library suite passes (665 tests, 13 ignored) and `matchmaking-core`
+passes, including `phase_zero_scripted` and `phase_three_registration_scripted` run outside the sandbox.
+`runtime::` tests pass including circuit states, spend maths, pause-reason validation, metrics exposition, config
+parse/validation and `apply_config` spend meta; monitor DB tests pass for auto-pause → cooldown → auto-resume, spend
+extension, the third-pause sticky rule, an operator pause surviving expiry, duplicate-outbound pause + one alert,
+registration surge suspend/lift, a `rate_limited` burst pausing once then resuming, and five `server` errors opening
+the circuit with exactly one alert; the usage schema test confirms no text/ids; token comparison test passes. The
+agent harness confirms an unparseable action is recorded as `invalid_action` and an open circuit stops the run with
+stop reason `circuit_open` without calling the model. The HTTP endpoint tests run in-process (no socket) and cover
+token/503/401, pause→status→resume audit, reload 422/version/restart fields, runs without `profile_id`, and veto.
+
+**Verified live:** deployed with `packaging/deploy.sh` to the local systemd unit (`/healthz` healthy, data backed up
+to `/var/backups/matchwise`). `matchwise ctl status / pause --reason test / resume` round-trips over the admin API,
+with the policy version bumping 1→2→3, and `/metrics` exposes every Phase 6 series (`matchwise_spend_usd_estimate`
+reads a clean `0` with no usage rows).
+
+**Claimed only / not verified here:** the broader chaos sweep asserting each failure mode produces exactly one alert
+key and a bounded end state. Prometheus counters reset on restart by design; gauges and anomaly decisions read the DB.

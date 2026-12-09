@@ -37,7 +37,7 @@ impl Default for Server {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Ai {
     pub provider: String,
@@ -46,6 +46,10 @@ pub struct Ai {
     pub api_key_env: String,
     /// The consent text version the operator accepted during provisioning.
     pub consent_version: i64,
+    /// Estimated price of one million input characters (roughly tokens × 4) in USD. 0 reports spend as 0.
+    pub input_usd_per_million: f64,
+    /// Estimated price of one million output characters in USD.
+    pub output_usd_per_million: f64,
 }
 
 impl Default for Ai {
@@ -56,6 +60,8 @@ impl Default for Ai {
             model: "gpt-4.1-mini".into(),
             api_key_env: "MATCHWISE_AI_API_KEY".into(),
             consent_version: crate::ai::settings::CLOUD_CONSENT_VERSION,
+            input_usd_per_million: 0.0,
+            output_usd_per_million: 0.0,
         }
     }
 }
@@ -88,7 +94,7 @@ impl Default for Telegram {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Autonomy {
     pub level: String,
@@ -101,6 +107,8 @@ pub struct Autonomy {
     pub messages_per_candidate_per_day: u32,
     pub follow_up_after_days: u32,
     pub close_after_days: u32,
+    /// Rolling 24h spend cap in USD. 0 turns the spend trigger off; the metric is still reported.
+    pub daily_spend_cap_usd: f64,
 }
 
 impl Default for Autonomy {
@@ -116,11 +124,12 @@ impl Default for Autonomy {
             messages_per_candidate_per_day: 3,
             follow_up_after_days: 3,
             close_after_days: 21,
+            daily_spend_cap_usd: 0.0,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub server: Server,
@@ -293,6 +302,12 @@ impl RuntimeConfig {
         if let Some(value) = env_parse::<i64>(env, "MATCHWISE_AI_CONSENT_VERSION", issues) {
             self.ai.consent_version = value;
         }
+        if let Some(value) = env_parse::<f64>(env, "MATCHWISE_AI_INPUT_USD_PER_MILLION", issues) {
+            self.ai.input_usd_per_million = value;
+        }
+        if let Some(value) = env_parse::<f64>(env, "MATCHWISE_AI_OUTPUT_USD_PER_MILLION", issues) {
+            self.ai.output_usd_per_million = value;
+        }
 
         if let Some(value) = env_str(env, "MATCHWISE_TELEGRAM_TOKEN_ENV") {
             self.telegram.token_env = value.to_string();
@@ -352,6 +367,9 @@ impl RuntimeConfig {
         }
         if let Some(value) = env_parse::<u32>(env, "MATCHWISE_CLOSE_AFTER_DAYS", issues) {
             self.autonomy.close_after_days = value;
+        }
+        if let Some(value) = env_parse::<f64>(env, "MATCHWISE_DAILY_SPEND_CAP_USD", issues) {
+            self.autonomy.daily_spend_cap_usd = value;
         }
     }
 
@@ -484,6 +502,17 @@ impl RuntimeConfig {
                 "[ai].api_key_env must name an environment variable",
             ));
         }
+        for (name, value) in [
+            ("input_usd_per_million", self.ai.input_usd_per_million),
+            ("output_usd_per_million", self.ai.output_usd_per_million),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                issues.push(ConfigIssue::error(
+                    "ai_price_invalid",
+                    format!("[ai].{name} must be a finite number of USD, 0 or more"),
+                ));
+            }
+        }
 
         let cloud = self.ai.provider != "none"
             && self.ai.provider != "builtin"
@@ -609,6 +638,12 @@ impl RuntimeConfig {
                 "[autonomy].follow_up_after_days must be smaller than close_after_days",
             ));
         }
+        if !a.daily_spend_cap_usd.is_finite() || a.daily_spend_cap_usd < 0.0 {
+            issues.push(ConfigIssue::error(
+                "spend_cap_invalid",
+                "[autonomy].daily_spend_cap_usd must be a finite number of USD, 0 or more",
+            ));
+        }
 
         issues
     }
@@ -694,6 +729,8 @@ mod tests {
         assert_eq!(config.ai.consent_version, crate::ai::settings::CLOUD_CONSENT_VERSION);
         assert_eq!(config.ai.model, "gpt-4.1-mini");
         assert_eq!(config.ai.api_key_env, "MATCHWISE_AI_API_KEY");
+        assert_eq!(config.ai.input_usd_per_million, 0.0);
+        assert_eq!(config.ai.output_usd_per_million, 0.0);
         assert_eq!(config.telegram.token_env, "MATCHWISE_TELEGRAM_TOKEN");
         assert_eq!(config.telegram.max_registrations_per_day, 50);
         assert_eq!(config.autonomy.level, "l4");
@@ -706,7 +743,45 @@ mod tests {
         assert_eq!(config.autonomy.messages_per_candidate_per_day, 3);
         assert_eq!(config.autonomy.follow_up_after_days, 3);
         assert_eq!(config.autonomy.close_after_days, 21);
+        assert_eq!(config.autonomy.daily_spend_cap_usd, 0.0);
         assert_eq!(config.level(), Ok(Level::L4Autonomous));
+    }
+
+    #[test]
+    fn spend_keys_parse_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("matchwise.toml");
+        std::fs::write(
+            &path,
+            r#"
+[ai]
+input_usd_per_million = 0.15
+output_usd_per_million = 0.6
+
+[autonomy]
+daily_spend_cap_usd = 5.0
+"#,
+        )
+        .unwrap();
+        let loaded = load(Some(&path), &env(&[]));
+        assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+        assert_eq!(loaded.config.ai.input_usd_per_million, 0.15);
+        assert_eq!(loaded.config.ai.output_usd_per_million, 0.6);
+        assert_eq!(loaded.config.autonomy.daily_spend_cap_usd, 5.0);
+        let valid_codes = codes(&loaded.config.validate(&env(&[])));
+        assert!(!valid_codes.contains(&"ai_price_invalid"));
+        assert!(!valid_codes.contains(&"spend_cap_invalid"));
+
+        let loaded = load(
+            Some(&path),
+            &env(&[
+                ("MATCHWISE_AI_INPUT_USD_PER_MILLION", "-1"),
+                ("MATCHWISE_DAILY_SPEND_CAP_USD", "nan"),
+            ]),
+        );
+        let codes = codes(&loaded.config.validate(&env(&[])));
+        assert!(codes.contains(&"ai_price_invalid"), "{codes:?}");
+        assert!(codes.contains(&"spend_cap_invalid"), "{codes:?}");
     }
 
     #[test]

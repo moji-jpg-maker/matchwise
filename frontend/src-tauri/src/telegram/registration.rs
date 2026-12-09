@@ -38,9 +38,25 @@ const ACTIVE_STATES: [&str; 4] = ["awaiting_language", "awaiting_challenge", "aw
 
 // ------------------------------------------------------------------ settings
 
-/// Open registration is off unless the operator turned it on (the config file, written by `provision`/boot).
-pub async fn enabled(pool: &SqlitePool) -> Result<bool, String> {
+/// Whether the operator has opened registration in the config. Does not account for an anomaly suspension.
+pub async fn configured_open(pool: &SqlitePool) -> Result<bool, String> {
     Ok(repo::get_meta(pool, "telegram_open_registration").await.map_err(err)?.map_or(false, |v| v == "1"))
+}
+
+/// Whether the anomaly monitor has suspended self-registration (invitations and existing chats are unaffected).
+pub async fn suspended(pool: &SqlitePool) -> Result<bool, String> {
+    let now = Utc::now().timestamp();
+    Ok(repo::get_meta(pool, crate::runtime::ops::REGISTRATION_SUSPENDED_KEY)
+        .await
+        .map_err(err)?
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|until| until > now))
+}
+
+/// Open registration is off unless the operator turned it on (the config file, written by `provision`/boot) and the
+/// anomaly monitor has not suspended it.
+pub async fn enabled(pool: &SqlitePool) -> Result<bool, String> {
+    Ok(configured_open(pool).await? && !suspended(pool).await?)
 }
 
 async fn per_day(pool: &SqlitePool) -> Result<i64, String> {
@@ -234,6 +250,7 @@ pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Opti
     let challenge = nonce();
     put(pool, chat_id, user_id, username, &profile_id, "awaiting_challenge", locale, &challenge).await?;
     MmRepository::audit_as(pool, Actor::Candidate, "registration_started", "profile", &profile_id, None).await;
+    crate::runtime::metrics::inc_registration("started");
     Ok(vec![challenge_prompt(chat_id, locale, &challenge)])
 }
 
@@ -1185,6 +1202,7 @@ pub(super) async fn finish_stored(pool: &SqlitePool, link: &Link) -> Result<bool
     if stamped.rows_affected() == 0 {
         return Ok(false);
     }
+    crate::runtime::metrics::inc_registration("completed");
     repo::clear_state(pool, chat_id).await.map_err(err)?;
     MmRepository::audit_as(pool, Actor::Candidate, "register_profile", "profile", &link.profile_id, None).await;
     Ok(true)
@@ -1250,6 +1268,7 @@ async fn archive(pool: &SqlitePool, profile_id: &str, action: &str) -> Result<()
         .bind(&now).bind(&now).bind(profile_id).execute(pool).await.map_err(err)?;
     MmRepository::set_status(pool, profile_id, "deactivated").await.map_err(err)?;
     MmRepository::audit_as(pool, Actor::Candidate, action, "profile", profile_id, None).await;
+    crate::runtime::metrics::inc_registration("abandoned");
     Ok(())
 }
 

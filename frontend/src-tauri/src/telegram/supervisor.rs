@@ -9,10 +9,8 @@
 //! restart does not repeat them). Alert text carries counts and fixed words only.
 
 use super::api::{TelegramApi, TgError};
-use super::repo;
+use super::alerts::Alerter;
 use super::worker::{SupState, TelegramRuntime};
-use crate::mm::autonomy_repo::AutonomyRepo;
-use chrono::{DateTime, Timelike, Utc};
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,42 +86,8 @@ async fn sleep_or_cancel(cancel: &CancellationToken, d: Duration) -> bool {
     tokio::select! { _ = cancel.cancelled() => true, _ = tokio::time::sleep(d) => false }
 }
 
-struct Alerter {
-    pool: SqlitePool,
-    api: Arc<dyn TelegramApi>,
-    chat: i64,
-    enabled: bool,
-    dedup: Duration,
-}
-
-impl Alerter {
-    /// Send `text` unless the same key was sent within the dedup window. The key is recorded before sending, so a
-    /// crash between the two loses one alert rather than repeating it.
-    async fn alert(&self, key: &str, text: &str) -> bool {
-        if !self.enabled || self.chat == 0 {
-            return false;
-        }
-        let meta = format!("alert_at:{key}");
-        if let Ok(Some(at)) = repo::get_meta(&self.pool, &meta).await {
-            if let Ok(at) = DateTime::parse_from_rfc3339(&at) {
-                if (Utc::now() - at.with_timezone(&Utc)).to_std().map(|age| age < self.dedup).unwrap_or(true) {
-                    return false;
-                }
-            }
-        }
-        let _ = repo::set_meta(&self.pool, &meta, &repo::now_str()).await;
-        match self.api.send_message(self.chat, &format!("Matchwise alert: {text}"), None).await {
-            Ok(_) => true,
-            Err(error) => {
-                log::warn!("could not deliver an operator alert: {error}");
-                false
-            }
-        }
-    }
-}
-
 async fn supervise(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf, config: SupervisorConfig, runtime: Arc<TelegramRuntime>, cancel: CancellationToken) {
-    let alerter = Alerter { pool: pool.clone(), api: api.clone(), chat: config.admin_chat_id, enabled: config.alerts, dedup: config.alert_dedup };
+    let alerter = Alerter::new(pool.clone(), api.clone(), config.admin_chat_id, config.alerts, config.alert_dedup);
     let mut backoff = config.backoff_initial;
     let mut seen = Seen::default();
     loop {
@@ -179,7 +143,6 @@ struct Seen {
     blocked: u64,
     rate_limited: u64,
     conflicts: u64,
-    paused: Option<bool>,
 }
 
 async fn watch(pool: &SqlitePool, runtime: &TelegramRuntime, alerter: &Alerter, config: &SupervisorConfig, cancel: &CancellationToken, seen: &mut Seen) -> Watch {
@@ -198,7 +161,7 @@ async fn watch(pool: &SqlitePool, runtime: &TelegramRuntime, alerter: &Alerter, 
     }
 }
 
-async fn checks(pool: &SqlitePool, runtime: &TelegramRuntime, alerter: &Alerter, seen: &mut Seen) {
+async fn checks(_pool: &SqlitePool, runtime: &TelegramRuntime, alerter: &Alerter, seen: &mut Seen) {
     let status = runtime.status();
     if status.blocked_users > seen.blocked {
         let n = status.blocked_users - seen.blocked;
@@ -212,28 +175,5 @@ async fn checks(pool: &SqlitePool, runtime: &TelegramRuntime, alerter: &Alerter,
     if status.conflicts > seen.conflicts {
         seen.conflicts = status.conflicts;
         alerter.alert("polling_conflict", "Another process is polling this bot token. Polling is paused for 30 seconds at a time.").await;
-    }
-    if let Ok(policy) = AutonomyRepo::load_policy(pool).await {
-        if seen.paused == Some(false) && policy.paused {
-            alerter.alert("paused", "The agent is paused; no model calls will start.").await;
-        }
-        seen.paused = Some(policy.paused);
-    }
-    if let Ok(gate) = crate::mm::autonomy::ai_gate(pool).await {
-        if gate != matchmaking_core::autonomy::AiGate::Open {
-            alerter.alert("gate_closed", "The AI gate is closed (consent or key missing); the agent cannot run.").await;
-        }
-    }
-    let recent: Vec<String> = sqlx::query_scalar("SELECT status FROM mm_agent_runs WHERE status != 'running' ORDER BY id DESC LIMIT 5").fetch_all(pool).await.unwrap_or_default();
-    if recent.len() == 5 && recent.iter().all(|s| s == "failed") {
-        alerter.alert("model_failure_streak", "The last 5 agent runs all failed.").await;
-    }
-    let now = Utc::now();
-    let today = now.format("%Y-%m-%d").to_string();
-    if now.hour() >= 9 && repo::get_meta(pool, "digest_day").await.ok().flatten().as_deref() != Some(today.as_str()) {
-        let _ = repo::set_meta(pool, "digest_day", &today).await;
-        if let Ok(text) = super::admin::digest_text(pool).await {
-            alerter.alert(&format!("digest:{today}"), &text).await;
-        }
     }
 }

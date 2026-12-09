@@ -6,8 +6,8 @@
 use env_logger;
 use log;
 
-/// Headless commands. `ctl` arrives with the admin API.
-const COMMANDS: [&str; 3] = ["doctor", "daemon", "provision"];
+/// Headless commands, including the admin-API client.
+const COMMANDS: [&str; 4] = ["doctor", "daemon", "provision", "ctl"];
 
 fn main() {
     std::env::set_var("RUST_LOG", "info");
@@ -74,6 +74,40 @@ fn run_command() -> i32 {
             #[arg(long)]
             level: Option<String>,
         },
+        /// Talk to the loopback admin API of a running daemon.
+        Ctl {
+            #[arg(long)]
+            config: Option<std::path::PathBuf>,
+            /// Print the raw JSON response.
+            #[arg(long)]
+            json: bool,
+            #[command(subcommand)]
+            command: CtlCommand,
+        },
+    }
+
+    #[derive(clap::Subcommand)]
+    enum CtlCommand {
+        /// Runtime, gate, circuit and queue summary.
+        Status,
+        /// Stop starting new model calls.
+        Pause {
+            #[arg(long)]
+            reason: String,
+        },
+        /// Allow model calls again.
+        Resume,
+        /// Re-read the configuration file and environment.
+        Reload,
+        /// Model-call budgets and estimated spend.
+        Spend,
+        /// Recent agent runs.
+        Runs {
+            #[arg(long, default_value_t = 50)]
+            limit: u32,
+        },
+        /// Cancel a run's scheduled steps.
+        Veto { run_id: i64 },
     }
 
     let args = std::env::args().skip(1);
@@ -105,6 +139,21 @@ fn run_command() -> i32 {
             accept_cloud_processing,
             level.as_deref(),
         ),
+        Ok(Cli {
+            command: Command::Ctl { config, json, command },
+        }) => {
+            use app_lib::runtime::ctl::{self, Command as Ctl};
+            let command = match command {
+                CtlCommand::Status => Ctl::Status,
+                CtlCommand::Pause { reason } => Ctl::Pause { reason },
+                CtlCommand::Resume => Ctl::Resume,
+                CtlCommand::Reload => Ctl::Reload,
+                CtlCommand::Spend => Ctl::Spend,
+                CtlCommand::Runs { limit } => Ctl::Runs { limit },
+                CtlCommand::Veto { run_id } => Ctl::Veto { run_id },
+            };
+            ctl::run(ctl::Options { config, json, command })
+        }
         Err(error) => {
             let code = error.exit_code();
             let _ = error.print();

@@ -371,6 +371,9 @@ pub(crate) async fn tick_once(pool: &SqlitePool, cancel: &CancellationToken) -> 
     if !has_work && !has_due {
         return Ok(());
     }
+    if crate::runtime::circuit::is_open(pool, chrono::Utc::now().timestamp()).await {
+        return Ok(());
+    }
     // Gate validation precedes construction and any model call. Closed gates
     // leave work pending for a later tick after the matchmaker enables AI.
     let locale = Locale::parse_or_default("");
