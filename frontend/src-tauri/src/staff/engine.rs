@@ -58,10 +58,28 @@ async fn handle_message(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, msg:
         return Ok(vec![]);
     };
     let loc = state::locale(pool, chat_id).await.map_err(err)?;
-    let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
-        return show_home(pool, chat_id, role, loc).await;
-    };
-    route_command(pool, staff, ctx, chat_id, role, loc, text).await
+    let text = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let is_command = text.map(|t| t.starts_with('/')).unwrap_or(false);
+    let has_image = msg.photo.is_some()
+        || msg
+            .document
+            .as_ref()
+            .and_then(|d| d.mime_type.as_deref())
+            .map(|mime| mime.starts_with("image/"))
+            .unwrap_or(false);
+    if !is_command && (text.is_some() || has_image) {
+        // An open editor flow takes the message; otherwise a forwarded message is intake when it is switched on.
+        let active = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.state);
+        match active {
+            Some(st) => return Ok(super::editor::handle_input(pool, ctx, chat_id, loc, &st, msg).await),
+            None if staff.intake_enabled() => return crate::intake::live::collect_staff_message(pool, chat_id, msg).await,
+            None => return show_home(pool, chat_id, role, loc).await,
+        }
+    }
+    match text {
+        Some(text) => route_command(pool, staff, ctx, chat_id, role, loc, text).await,
+        None => show_home(pool, chat_id, role, loc).await,
+    }
 }
 
 async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i64, role: Role, loc: Locale, text: &str) -> R {
@@ -76,8 +94,20 @@ async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_
         }
         "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt(loc), language_keyboard())]),
         "ops" => show_ops(pool, staff, ctx, chat_id, role, loc, &arg).await,
+        "intake" => show_intake(pool, chat_id, loc).await,
+        "find" => show_find(pool, chat_id, loc, &arg).await,
         _ => show_home(pool, chat_id, role, loc).await,
     }
+}
+
+async fn show_intake(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
+    let text = super::oversight::intake_summary(pool, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, super::oversight::intake_keyboard(loc))])
+}
+
+async fn show_find(pool: &SqlitePool, chat_id: i64, loc: Locale, query: &str) -> R {
+    let (text, keyboard) = super::oversight::find_screen(pool, query, 0, chat_id, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
 }
 
 async fn show_home(pool: &SqlitePool, chat_id: i64, role: Role, loc: Locale) -> R {
@@ -197,6 +227,14 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
                     Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::ops_title(loc), menu::ops_keyboard(loc)),
                 ]);
             }
+            if area == Area::Intake {
+                let text = super::oversight::intake_summary(pool, loc).await;
+                return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, super::oversight::intake_keyboard(loc))]);
+            }
+            if area == Area::Profiles {
+                let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc).await;
+                return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
+            }
             if !area.built() {
                 return Ok(vec![toast(&cb.id, Some(render::coming_soon(loc, area)))]);
             }
@@ -228,7 +266,110 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             let text = run_ops(pool, staff, ctx, chat_id, loc, action, "").await;
             Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
         }
-        _ => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+        ["intake", "retry"] => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let text = super::oversight::retry_failed(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, super::oversight::intake_keyboard(loc))])
+        }
+        ["intake", "dups"] => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::oversight::duplicates(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["intake", "leftover"] => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::oversight::leftover(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["intake", "dup", id, action] => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let action = match *action {
+                "a" => super::oversight::DupAction::ArchiveOther,
+                "t" => super::oversight::DupAction::ArchiveThis,
+                _ => super::oversight::DupAction::Resolve,
+            };
+            let text = super::oversight::resolve_duplicate(pool, id, action, chat_id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+        }
+        ["sug", id, action] => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let text = super::oversight::decide_leftover(pool, id, *action == "a", chat_id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+        }
+        ["pr", "open", id] => {
+            if !can(role, Area::Profiles) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            match super::oversight::card(pool, id, chat_id, loc).await {
+                Ok((text, keyboard)) => Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]),
+                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            }
+        }
+        ["pr", "rev", token] => {
+            if !can(role, Area::Profiles) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            match super::oversight::reveal(pool, token, chat_id, loc).await {
+                Ok((text, _field)) => Ok(vec![
+                    toast(&cb.id, None),
+                    Reply::Ephemeral { chat_id, text, delete_after_secs: 600 },
+                ]),
+                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            }
+        }
+        ["pr", "find", token, page] => {
+            if !can(role, Area::Profiles) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let page = page.parse::<usize>().unwrap_or(0);
+            let query = super::oversight::find_query(pool, token).await.unwrap_or_default();
+            let (text, keyboard) = super::oversight::find(pool, &query, page, Some(token), loc).await;
+            let reply = match cb.message.as_ref().map(|m| m.message_id) {
+                Some(id) => Reply::Edit { chat_id, message_id: id, text, keyboard: Some(keyboard) },
+                None => Reply::with_keyboard(chat_id, text, keyboard),
+            };
+            Ok(vec![toast(&cb.id, None), reply])
+        }
+        ["pr", "find", page] => {
+            if !can(role, Area::Profiles) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let page = page.parse::<usize>().unwrap_or(0);
+            let (text, keyboard) = super::oversight::find(pool, "", page, None, loc).await;
+            let reply = match cb.message.as_ref().map(|m| m.message_id) {
+                Some(id) => Reply::Edit { chat_id, message_id: id, text, keyboard: Some(keyboard) },
+                None => Reply::with_keyboard(chat_id, text, keyboard),
+            };
+            Ok(vec![toast(&cb.id, None), reply])
+        }
+        _ => {
+            let area = match parts.as_slice() {
+                ["pr", "sugv", ..] | ["pr", "suge", ..] => Area::Intake,
+                ["pr", ..] | ["pf", ..] => Area::Profiles,
+                _ => return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            };
+            if !can(role, area) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            if let Some(replies) = super::editor::callback(pool, ctx, chat_id, loc, &parts).await {
+                let mut out = vec![toast(&cb.id, None)];
+                out.extend(replies);
+                return Ok(out);
+            }
+            Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))])
+        }
     }
 }
 
@@ -243,11 +384,15 @@ pub async fn push_scoped_commands(staff: &StaffRuntime) {
             Role::Owner => &[
                 ("start", "Home menu"),
                 ("ops", "Operation"),
+                ("intake", "Intake"),
+                ("find", "Find a profile"),
                 ("language", "Language"),
                 ("cancel", "Clear"),
             ],
             Role::Matchmaker => &[
                 ("start", "Home menu"),
+                ("intake", "Intake"),
+                ("find", "Find a profile"),
                 ("language", "Language"),
                 ("cancel", "Clear"),
             ],

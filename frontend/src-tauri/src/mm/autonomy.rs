@@ -41,6 +41,101 @@ pub async fn settle_extraction(pool: &SqlitePool, profile_id: &str, run_id: i64,
     settle_with(pool, profile_id, run_id, ambiguous, &policy, gate, Actor::agent_deterministic()).await
 }
 
+/// Apply every pending suggestion an intake run produced, regardless of confidence or ambiguity.
+///
+/// This is the autonomous path: a profile that arrived with no human step should not sit half-filled. It still goes
+/// through the policy engine for every value — pause, the AI gate and the level apply — and only
+/// `acceptance_check`'s threshold and ambiguity rules are skipped. A field with several suggestions takes the
+/// highest confidence (AI over rules on a tie). Anything that fails validation or collides with a person's value
+/// stays pending, and every applied field is recorded as an undoable agent action.
+pub async fn settle_intake(pool: &SqlitePool, profile_id: &str, run_id: i64) -> Result<usize, String> {
+    let policy = AutonomyRepo::load_policy(pool).await.map_err(err)?;
+    let gate = ai_gate(pool).await?;
+    settle_intake_with(pool, profile_id, run_id, &policy, gate, Actor::System).await
+}
+
+/// [`settle_intake`] with the policy, gate and actor given, so a test can drive every combination.
+pub async fn settle_intake_with(
+    pool: &SqlitePool,
+    profile_id: &str,
+    run_id: i64,
+    policy: &AutonomyPolicy,
+    gate: AiGate,
+    actor: Actor,
+) -> Result<usize, String> {
+    if policy.paused || policy.mode_of(Step::AcceptExtraction) == matchmaking_core::autonomy::StepMode::Off {
+        return Ok(0);
+    }
+    let context = DecisionContext { gate, now: chrono::Utc::now().timestamp() };
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let suggestions = ai_repo::suggestions_for_run(pool, run_id).await.map_err(err)?;
+
+    // One field can have several suggestions (rules and AI). Keep the best per field: highest confidence, AI over
+    // rules on a tie. Preferences are each their own value, so they are not grouped.
+    let mut best_field: std::collections::BTreeMap<String, &crate::ai::repo::SuggestionRow> = std::collections::BTreeMap::new();
+    let mut preferences = Vec::new();
+    for suggestion in &suggestions {
+        if suggestion.status != "pending" || suggestion.profile_id != profile_id {
+            continue;
+        }
+        match suggestion.kind.as_str() {
+            "field" => {
+                let better = best_field.get(&suggestion.field).map_or(true, |current| {
+                    suggestion.confidence > current.confidence
+                        || (suggestion.confidence == current.confidence && suggestion.source == "ai" && current.source != "ai")
+                });
+                if better {
+                    best_field.insert(suggestion.field.clone(), suggestion);
+                }
+            }
+            "preference" => preferences.push(suggestion),
+            _ => {}
+        }
+    }
+
+    let mut accepted = 0;
+    for suggestion in best_field.values() {
+        let Ok(value) = serde_json::from_value::<Value>(suggestion.payload.clone()) else { continue };
+        // Validation may have changed since the suggestion was made; an invalid one stays pending.
+        if reg.validate_value(&suggestion.field, &value).is_err() {
+            continue;
+        }
+        let Some(stored) = MmRepository::get_profile(pool, profile_id).await.map_err(err)? else { return Ok(accepted) };
+        let existing = stored.profile.fields.get(&suggestion.field);
+        // A person's value outranks intake. Leave the suggestion pending rather than overwrite it.
+        if existing.map_or(false, |entry| entry.source.rank() > 0) {
+            continue;
+        }
+        let provenance = if suggestion.source == "rule" { Provenance::RuleExtracted } else { Provenance::AiInferred };
+        let action = Action::ApplyField { step: Step::AcceptExtraction, field: suggestion.field.clone(), provenance };
+        if decide(&action, &context, policy) != Decision::Execute {
+            continue;
+        }
+        let prior = existing.cloned();
+        if decide_suggestion_as(pool, actor, suggestion.id, SuggestionDecision::Accept, Locale::En).await.is_err() {
+            continue;
+        }
+        let Some(applied) = MmRepository::get_profile(pool, profile_id).await.map_err(err)?.and_then(|after| after.profile.fields.get(&suggestion.field).cloned()) else { continue };
+        let prior_json = prior.as_ref().map(serde_json::to_value).transpose().map_err(err)?;
+        let applied_json = serde_json::to_value(&applied).map_err(err)?;
+        AutonomyRepo::insert_action(pool, profile_id, &suggestion.field, &suggestion.kind, prior_json.as_ref(), &applied_json, Some(suggestion.id), &actor.as_text(), None)
+            .await
+            .map_err(err)?;
+        accepted += 1;
+    }
+
+    for suggestion in preferences {
+        let action = Action::ApplyField { step: Step::AcceptExtraction, field: suggestion.field.clone(), provenance: Provenance::AiInferred };
+        if decide(&action, &context, policy) != Decision::Execute {
+            continue;
+        }
+        if decide_suggestion_as(pool, actor, suggestion.id, SuggestionDecision::Accept, Locale::En).await.is_ok() {
+            accepted += 1;
+        }
+    }
+    Ok(accepted)
+}
+
 /// [`settle_extraction`] with the policy, gate and actor given, so a test can drive every combination.
 pub async fn settle_with(
     pool: &SqlitePool,

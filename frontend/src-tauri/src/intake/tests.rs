@@ -1,0 +1,718 @@
+//! Intake tests: the export importer is idempotent, the queue dedups across sources and by phone, the live
+//! collectors accumulate one bundle per person, and `settle_intake` fills a profile from every suggestion without a
+//! human step. No model is involved: suggestions are inserted directly so confidence and ambiguity are exact.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use matchmaking_core::autonomy::{Actor, AiGate, AutonomyPolicy, Level};
+use matchmaking_core::{Profile, Provenance, Value};
+use serde_json::json;
+use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::SqlitePool;
+
+use super::import::import_channel;
+use super::live;
+use super::repo;
+use super::segment::{segment, ForwardOrigin, OriginKind, SegmentConfig, SourceKind, Unit};
+use super::worker::{self, Blocked, IntakeWorkerConfig, WorkerDeps};
+use crate::ai::backend::{AiError, LlmBackend};
+use crate::ai::repo as ai_repo;
+use crate::ai::settings::{AiConfig, Mode};
+use crate::mm::autonomy::settle_intake_with;
+use crate::mm::autonomy_repo::AutonomyRepo;
+use crate::mm::intake_repo::IntakeRepo;
+use crate::mm::photo_repo::{PhotoRepo, PhotoStore};
+use crate::mm::repository::MmRepository;
+use crate::staff::{ReloadContext, StaffRuntime};
+use crate::telegram::alerts::Alerter;
+use crate::telegram::api::{BotInfo, FileInfo, TelegramApi, TgError};
+use crate::telegram::types::{Message, Reply};
+use crate::telegram::worker::Ctx;
+
+async fn test_pool() -> SqlitePool {
+    let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    pool
+}
+
+fn txt(text: &str) -> Value {
+    Value::Text(text.into())
+}
+
+async fn profile_with(pool: &SqlitePool, id: &str, fields: &[(&str, Value, Provenance)]) {
+    let mut profile = Profile::new(id);
+    for (key, value, source) in fields {
+        profile.set(key, value.clone(), *source);
+    }
+    MmRepository::insert_profile(pool, &profile).await.unwrap();
+}
+
+// ------------------------------------------------------------------ import idempotency
+
+fn write_export(dir: &std::path::Path, json: &str) {
+    fs::create_dir_all(dir.join("photos")).unwrap();
+    fs::write(dir.join("photos/a.jpg"), b"jpeg").unwrap();
+    fs::write(dir.join("result.json"), json).unwrap();
+}
+
+const EXPORT_JSON: &str = r#"{
+    "id": 1234567890,
+    "messages": [
+        {"id": 1, "type": "message", "date_unixtime": "1000", "text": "Sara, 30, Tehran", "photo": "photos/a.jpg"},
+        {"id": 2, "type": "message", "date_unixtime": "2000", "text": "Reza, 40, Shiraz"}
+    ]
+}"#;
+
+async fn queued_total(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM mm_intake_queue")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn re_running_the_import_adds_no_rows() {
+    let pool = test_pool().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_export(dir.path(), EXPORT_JSON);
+
+    let first = import_channel(&pool, dir.path(), false).await.unwrap();
+    assert_eq!(first.inserted, 2);
+    assert_eq!(first.duplicates, 0);
+    assert_eq!(queued_total(&pool).await, 2);
+
+    let again = import_channel(&pool, dir.path(), false).await.unwrap();
+    assert_eq!(again.inserted, 0, "a second import must not add rows");
+    assert_eq!(again.duplicates, 2, "both bundles are already queued");
+    assert_eq!(queued_total(&pool).await, 2);
+}
+
+#[tokio::test]
+async fn a_dry_run_writes_nothing() {
+    let pool = test_pool().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_export(dir.path(), EXPORT_JSON);
+
+    let report = import_channel(&pool, dir.path(), true).await.unwrap();
+    assert!(report.dry_run);
+    assert_eq!(report.bundles, 2);
+    assert_eq!(report.inserted, 2, "the dry run reports what it would add");
+    assert_eq!(queued_total(&pool).await, 0, "the dry run writes nothing");
+}
+
+// ------------------------------------------------------------------ dedup
+
+#[tokio::test]
+async fn a_forward_of_an_exported_channel_post_is_skipped() {
+    let pool = test_pool().await;
+
+    let export_unit = Unit {
+        message_id: 7,
+        date: 1000,
+        media_group_id: None,
+        text: Some("Sara, 30, Tehran".into()),
+        photos: vec![],
+        origin: None,
+    };
+    let export_bundle = segment(&[export_unit], &SegmentConfig::new(SourceKind::Export, 0).with_channel(1234567890))
+        .pop()
+        .unwrap();
+    assert_eq!(export_bundle.source_key, "ch:-1001234567890:7");
+    assert!(repo::insert_bundle(&pool, &export_bundle, None).await.unwrap().inserted);
+
+    let forward_unit = Unit {
+        message_id: 50,
+        date: 1000,
+        media_group_id: None,
+        text: Some("Sara, 30, Tehran".into()),
+        photos: vec![],
+        origin: Some(ForwardOrigin {
+            kind: OriginKind::Channel,
+            chat_id: Some(1234567890),
+            message_id: Some(7),
+            date: Some(1000),
+        }),
+    };
+    let forward_bundle = segment(&[forward_unit], &SegmentConfig::new(SourceKind::Forward, -200)).pop().unwrap();
+    assert_eq!(forward_bundle.source_key, export_bundle.source_key, "the forward shares the export's key");
+
+    let outcome = repo::insert_bundle(&pool, &forward_bundle, Some(-200)).await.unwrap();
+    assert!(outcome.duplicate && !outcome.inserted, "the forwarded post must not create a second row");
+    assert_eq!(queued_total(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn the_same_normalized_text_is_skipped() {
+    let pool = test_pool().await;
+
+    let first = segment(
+        &[Unit { message_id: 1, date: 1000, media_group_id: None, text: Some("Mina, 28, Yazd".into()), photos: vec![], origin: None }],
+        &SegmentConfig::new(SourceKind::Forward, -1),
+    )
+    .pop()
+    .unwrap();
+    let second = segment(
+        &[Unit { message_id: 2, date: 2000, media_group_id: None, text: Some("  mina,   28,   yazd ".into()), photos: vec![], origin: None }],
+        &SegmentConfig::new(SourceKind::Forward, -1),
+    )
+    .pop()
+    .unwrap();
+    assert_ne!(first.source_key, second.source_key, "different posts, different keys");
+
+    assert!(repo::insert_bundle(&pool, &first, Some(-1)).await.unwrap().inserted);
+    let outcome = repo::insert_bundle(&pool, &second, Some(-1)).await.unwrap();
+    assert!(outcome.duplicate && !outcome.inserted, "the same person pasted twice is one row");
+    assert_eq!(queued_total(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn a_phone_match_flags_the_pair_and_keeps_both_active() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[("phone", txt("+98 912 345 6789"), Provenance::User)]).await;
+    profile_with(&pool, "p2", &[("phone", txt("09123456789"), Provenance::User)]).await;
+
+    let other = repo::phone_match(&pool, "p2", "09123456789").await.unwrap();
+    assert_eq!(other.as_deref(), Some("p1"), "the same number normalizes equal");
+    repo::insert_flag(&pool, "p2", other.as_deref().unwrap(), "phone").await.unwrap();
+
+    let flags = repo::open_flags(&pool).await.unwrap();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags[0].reason, "phone");
+
+    // Both profiles stay active; the flag is only for the operator.
+    for id in ["p1", "p2"] {
+        let stored = MmRepository::get_profile(&pool, id).await.unwrap().unwrap();
+        assert_eq!(stored.status, "active");
+    }
+}
+
+// ------------------------------------------------------------------ live accumulation
+
+fn message(id: i64, chat: i64, date: i64, text: Option<&str>, photo: Option<&str>) -> Message {
+    let mut value = json!({
+        "message_id": id,
+        "date": date,
+        "from": {"id": chat, "is_bot": false},
+        "chat": {"id": chat, "type": "private"},
+    });
+    if let Some(text) = text {
+        value["text"] = json!(text);
+    }
+    if let Some(file_id) = photo {
+        value["photo"] = json!([{"file_id": file_id, "width": 800, "height": 800, "file_size": 90_000}]);
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+fn receipts(replies: &[Reply]) -> Vec<(i64, Option<i64>, String)> {
+    replies
+        .iter()
+        .filter_map(|r| match r {
+            Reply::Receipt { queue_id, message_id, text, .. } => Some((*queue_id, *message_id, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_text_and_photos_accumulate_into_one_queued_bundle() {
+    let pool = test_pool().await;
+    let chat = -200;
+
+    let first = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, Some("Sara, 30"), None)).await.unwrap();
+    let (queue_id, message_id, text) = receipts(&first).pop().unwrap();
+    assert_eq!(message_id, None, "the first receipt has no message yet");
+    assert!(text.contains("Collecting"));
+
+    // The worker remembers the receipt message id; later edits reuse it.
+    repo::set_receipt(&pool, queue_id, 500).await.unwrap();
+    let second = live::collect_staff_message(&pool, chat, &message(2, chat, 1005, None, Some("file-1"))).await.unwrap();
+    let (same_id, message_id, _) = receipts(&second).pop().unwrap();
+    assert_eq!(same_id, queue_id, "the photo joins the open bundle");
+    assert_eq!(message_id, Some(500), "the receipt is edited in place");
+
+    let closed = repo::close_quiet(&pool, 20, 1030).await.unwrap();
+    assert_eq!(closed, vec![queue_id]);
+    let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(row.status, "queued");
+    assert_eq!(row.text, "Sara, 30");
+    assert_eq!(row.photos, vec!["file-1".to_string()]);
+}
+
+#[tokio::test]
+async fn a_photo_bundle_with_no_text_closes_as_orphan() {
+    let pool = test_pool().await;
+    let chat = -201;
+    let replies = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, None, Some("file-1"))).await.unwrap();
+    let (queue_id, _, _) = receipts(&replies).pop().unwrap();
+
+    repo::close_quiet(&pool, 20, 1030).await.unwrap();
+    let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(row.status, "orphan", "photos with no text never become a profile");
+}
+
+#[tokio::test]
+async fn a_second_text_starts_a_new_person_and_queues_the_first() {
+    let pool = test_pool().await;
+    let chat = -202;
+    let first = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, Some("Sara, 30"), None)).await.unwrap();
+    let (first_id, _, _) = receipts(&first).pop().unwrap();
+
+    let second = live::collect_staff_message(&pool, chat, &message(2, chat, 1001, Some("Reza, 40"), None)).await.unwrap();
+    let got = receipts(&second);
+    assert!(got.iter().any(|(id, _, text)| *id == first_id && text.contains("Queued")), "the first person is queued");
+    let (second_id, _, _) = got.last().unwrap();
+    assert_ne!(*second_id, first_id);
+
+    assert_eq!(repo::get(&pool, first_id).await.unwrap().unwrap().status, "queued");
+    assert_eq!(repo::get(&pool, *second_id).await.unwrap().unwrap().status, "collecting");
+}
+
+struct NoApi;
+
+#[async_trait]
+impl TelegramApi for NoApi {
+    async fn get_me(&self) -> Result<BotInfo, TgError> {
+        Ok(BotInfo { id: 7, username: "staff_bot".into() })
+    }
+    async fn get_updates(&self, _offset: i64, _timeout_secs: u32) -> Result<Vec<crate::telegram::types::Update>, TgError> {
+        Ok(vec![])
+    }
+    async fn send_message(&self, _chat_id: i64, _html: &str, _keyboard: Option<&crate::telegram::types::Keyboard>) -> Result<i64, TgError> {
+        Ok(1)
+    }
+    async fn answer_callback(&self, _id: &str, _text: Option<&str>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn edit_markup(&self, _chat_id: i64, _message_id: i64, _keyboard: Option<&crate::telegram::types::Keyboard>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn set_commands(&self) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn get_file(&self, _file_id: &str) -> Result<FileInfo, TgError> {
+        Err(TgError::BadRequest("none".into()))
+    }
+    async fn download_file(&self, _file: &FileInfo) -> Result<Vec<u8>, TgError> {
+        Err(TgError::BadRequest("none".into()))
+    }
+}
+
+fn ctx_with_channels(channels: Vec<i64>) -> Ctx {
+    let mut config = crate::runtime::config::RuntimeConfig::default();
+    config.intake.enabled = true;
+    config.intake.channels = channels;
+    let reload = ReloadContext {
+        config: Arc::new(Mutex::new(config)),
+        config_path: None,
+        token: None,
+        env: BTreeMap::new(),
+    };
+    let staff = Arc::new(StaffRuntime::new(Arc::new(NoApi), vec![], Some(reload)));
+    Ctx {
+        status: Default::default(),
+        admin_chat_id: 0,
+        state: Default::default(),
+        store: crate::mm::photo_repo::PhotoStore::new(std::env::temp_dir().join("mm_intake_live_test_photos")),
+        bot: crate::telegram::repo::Bot::Staff,
+        staff: Some(staff),
+    }
+}
+
+#[tokio::test]
+async fn posts_from_a_non_allowlisted_channel_are_ignored() {
+    let pool = test_pool().await;
+    let ctx = ctx_with_channels(vec![-100777]);
+    let post = message(1, -100999, 1000, Some("Sara, 30"), None);
+
+    let replies = live::handle_channel_post(&pool, &ctx, &post).await.unwrap();
+    assert!(replies.is_empty(), "a channel that is not on the list is ignored");
+    assert_eq!(queued_total(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn channel_posts_are_ignored_when_intake_is_off() {
+    let pool = test_pool().await;
+    let ctx = ctx_with_channels(vec![-100777]);
+    // Switch intake off through the same handle a reload would change.
+    if let Some(staff) = &ctx.staff {
+        if let Some(reload) = staff.reload() {
+            reload.config.lock().unwrap().intake.enabled = false;
+        }
+    }
+    let post = message(1, -100777, 1000, Some("Sara, 30"), None);
+
+    let replies = live::handle_channel_post(&pool, &ctx, &post).await.unwrap();
+    assert!(replies.is_empty(), "intake is off, so even an allowlisted channel is ignored");
+    assert_eq!(queued_total(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn an_allowlisted_channel_post_is_queued() {
+    let pool = test_pool().await;
+    let channel = -100777;
+    let ctx = ctx_with_channels(vec![channel]);
+    let post = message(1, channel, 1000, Some("Sara, 30"), Some("file-1"));
+
+    let replies = live::handle_channel_post(&pool, &ctx, &post).await.unwrap();
+    let (queue_id, _, _) = receipts(&replies).pop().unwrap();
+
+    repo::close_quiet(&pool, 20, 1200).await.unwrap();
+    let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(row.status, "queued");
+    assert_eq!(row.source_kind, "channel");
+    assert_eq!(row.source_key, format!("ch:{channel}:1"));
+}
+
+// ------------------------------------------------------------------ settle_intake auto-fill
+
+async fn run_with(pool: &SqlitePool, suggestions: &[(&str, Value, f64, bool, &str)]) -> i64 {
+    let run = ai_repo::insert_run(pool, Some("p1"), None, "extract", "rules", "rules", false, "h", None, &json!({})).await.unwrap();
+    for (field, value, confidence, conflict, source) in suggestions {
+        ai_repo::insert_suggestion(pool, "p1", run, "field", field, &json!(value), "evidence", *confidence, *conflict, "model", source)
+            .await
+            .unwrap();
+    }
+    run
+}
+
+async fn suggestion_status(pool: &SqlitePool, run: i64, field: &str, source: &str) -> String {
+    ai_repo::suggestions_for_run(pool, run)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.field == field && row.source == source)
+        .unwrap()
+        .status
+}
+
+async fn field_of(pool: &SqlitePool, field: &str) -> Option<matchmaking_core::profile::Entry> {
+    MmRepository::get_profile(pool, "p1").await.unwrap().unwrap().profile.fields.get(field).cloned()
+}
+
+async fn settle(pool: &SqlitePool, run: i64, policy: &AutonomyPolicy, gate: AiGate) -> usize {
+    settle_intake_with(pool, "p1", run, policy, gate, Actor::System).await.unwrap()
+}
+
+#[tokio::test]
+async fn every_low_confidence_and_ambiguous_suggestion_is_applied_and_undoable() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[("about", txt("existing"), Provenance::AiInferred)]).await;
+    let run = run_with(
+        &pool,
+        &[("city", txt("Tehran"), 0.20, true, "ai"), ("occupation", txt("Nurse"), 0.30, true, "rule")],
+    )
+    .await;
+
+    let accepted = settle(&pool, run, &AutonomyPolicy::preset(Level::L2Supervised), AiGate::Open).await;
+    assert_eq!(accepted, 2, "intake skips the confidence threshold and ambiguity");
+    assert_eq!(field_of(&pool, "city").await.unwrap().value, txt("Tehran"));
+    assert_eq!(field_of(&pool, "occupation").await.unwrap().source, Provenance::RuleExtracted);
+
+    let actions = AutonomyRepo::active_actions(&pool, "p1").await.unwrap();
+    assert_eq!(actions.len(), 2, "each applied field is an undoable action");
+    assert!(actions.iter().any(|a| a.field == "city"));
+}
+
+#[tokio::test]
+async fn a_human_value_is_never_overwritten() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[("city", txt("Shiraz"), Provenance::User)]).await;
+    let run = run_with(&pool, &[("city", txt("Tehran"), 0.99, false, "ai")]).await;
+
+    let accepted = settle(&pool, run, &AutonomyPolicy::preset(Level::L2Supervised), AiGate::Open).await;
+    assert_eq!(accepted, 0);
+    assert_eq!(field_of(&pool, "city").await.unwrap().value, txt("Shiraz"), "the person's value wins");
+    assert_eq!(suggestion_status(&pool, run, "city", "ai").await, "pending", "the suggestion stays for review");
+}
+
+#[tokio::test]
+async fn the_highest_confidence_wins_and_ai_wins_a_tie() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[]).await;
+    let run = run_with(
+        &pool,
+        &[
+            ("city", txt("Low"), 0.40, false, "ai"),
+            ("city", txt("High"), 0.90, false, "rule"),
+            ("occupation", txt("Rule"), 0.50, false, "rule"),
+            ("occupation", txt("Ai"), 0.50, false, "ai"),
+        ],
+    )
+    .await;
+
+    let accepted = settle(&pool, run, &AutonomyPolicy::preset(Level::L2Supervised), AiGate::Open).await;
+    assert_eq!(accepted, 2, "one value per field");
+    assert_eq!(field_of(&pool, "city").await.unwrap().value, txt("High"), "highest confidence wins");
+    assert_eq!(field_of(&pool, "occupation").await.unwrap().value, txt("Ai"), "AI wins a tie");
+    assert_eq!(field_of(&pool, "occupation").await.unwrap().source, Provenance::AiInferred);
+    assert_eq!(suggestion_status(&pool, run, "city", "ai").await, "pending", "the losing suggestion stays pending");
+}
+
+#[tokio::test]
+async fn a_paused_policy_holds_every_suggestion() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[]).await;
+    let run = run_with(&pool, &[("city", txt("Tehran"), 0.99, false, "ai")]).await;
+
+    let mut policy = AutonomyPolicy::preset(Level::L2Supervised);
+    policy.paused = true;
+    let accepted = settle(&pool, run, &policy, AiGate::Open).await;
+    assert_eq!(accepted, 0);
+    assert!(field_of(&pool, "city").await.is_none());
+    assert_eq!(suggestion_status(&pool, run, "city", "ai").await, "pending");
+}
+
+#[tokio::test]
+async fn a_closed_ai_gate_holds_every_suggestion() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[]).await;
+    let run = run_with(&pool, &[("city", txt("Tehran"), 0.99, false, "ai")]).await;
+
+    let accepted = settle(&pool, run, &AutonomyPolicy::preset(Level::L2Supervised), AiGate::Closed).await;
+    assert_eq!(accepted, 0);
+    assert!(field_of(&pool, "city").await.is_none());
+}
+
+#[tokio::test]
+async fn a_preference_suggestion_is_applied_too() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[]).await;
+    let run = ai_repo::insert_run(&pool, Some("p1"), None, "extract", "rules", "rules", false, "h", None, &json!({})).await.unwrap();
+    let preference = json!({
+        "condition": {"field": "city", "op": "eq", "value": "Tehran"},
+        "strength": "preferred",
+        "importance": 3
+    });
+    ai_repo::insert_suggestion(&pool, "p1", run, "preference", "city", &preference, "evidence", 0.5, false, "model", "ai")
+        .await
+        .unwrap();
+
+    let accepted = settle(&pool, run, &AutonomyPolicy::preset(Level::L2Supervised), AiGate::Open).await;
+    assert_eq!(accepted, 1);
+    let prefs = MmRepository::get_preferences(&pool, "p1").await.unwrap();
+    assert_eq!(prefs.len(), 1, "the preference was saved");
+    assert_eq!(prefs[0].condition.field, "city");
+}
+
+// ------------------------------------------------------------------ worker end-to-end
+
+/// A 1×1 PNG, enough for `infer` to recognise an image.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+    0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+    0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// A staff API that hands back one PNG and records the receipt edits.
+struct PhotoApi {
+    edits: Mutex<Vec<(i64, i64, String)>>,
+}
+
+#[async_trait]
+impl TelegramApi for PhotoApi {
+    async fn get_me(&self) -> Result<BotInfo, TgError> {
+        Ok(BotInfo { id: 7, username: "staff_bot".into() })
+    }
+    async fn get_updates(&self, _o: i64, _t: u32) -> Result<Vec<crate::telegram::types::Update>, TgError> {
+        Ok(vec![])
+    }
+    async fn send_message(&self, _c: i64, _h: &str, _k: Option<&crate::telegram::types::Keyboard>) -> Result<i64, TgError> {
+        Ok(1)
+    }
+    async fn answer_callback(&self, _id: &str, _t: Option<&str>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn edit_markup(&self, _c: i64, _m: i64, _k: Option<&crate::telegram::types::Keyboard>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn set_commands(&self) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, _k: Option<&crate::telegram::types::Keyboard>) -> Result<(), TgError> {
+        self.edits.lock().unwrap().push((chat_id, message_id, html.to_string()));
+        Ok(())
+    }
+    async fn get_file(&self, file_id: &str) -> Result<FileInfo, TgError> {
+        Ok(FileInfo { file_id: file_id.into(), file_path: "photos/p.png".into(), file_size: Some(PNG.len() as i64) })
+    }
+    async fn download_file(&self, _file: &FileInfo) -> Result<Vec<u8>, TgError> {
+        Ok(PNG.to_vec())
+    }
+}
+
+/// A model that fills every field it is asked about with one low-confidence value quoted from the text.
+struct ScriptedModel;
+
+#[async_trait]
+impl LlmBackend for ScriptedModel {
+    async fn complete(&self, _system: &str, user: &str, _json: bool) -> Result<String, AiError> {
+        let mut fields = serde_json::Map::new();
+        for line in user.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("- ") else { continue };
+            let Some(key) = rest.split_whitespace().next() else { continue };
+            if key.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                fields.insert(key.to_string(), json!({"value": "nurse", "evidence": "nurse", "confidence": 0.05}));
+            }
+        }
+        Ok(json!({ "fields": fields }).to_string())
+    }
+}
+
+fn local_ai() -> AiConfig {
+    AiConfig { provider: "ollama".into(), model: "m".into(), base_url: "http://localhost:11434".into(), local_include_sensitive: true }
+}
+
+fn local_mode() -> Mode {
+    Mode { is_cloud: false, include_sensitive: true }
+}
+
+/// A pool with the AI gate open and the autonomy level at L2, so intake may apply what it extracts.
+async fn worker_pool() -> SqlitePool {
+    let pool = test_pool().await;
+    crate::ai::settings::save_config(&pool, &local_ai()).await.unwrap();
+    AutonomyRepo::save_policy(&pool, &AutonomyPolicy::preset(Level::L2Supervised)).await.unwrap();
+    pool
+}
+
+fn worker_deps(pool: &SqlitePool, api: Arc<PhotoApi>, model_calls_per_day: u32) -> WorkerDeps {
+    WorkerDeps {
+        pool: pool.clone(),
+        store: PhotoStore::new(std::env::temp_dir().join(format!("mm_intake_worker_{}", uuid::Uuid::new_v4()))),
+        staff_api: Some(api),
+        alerter: Arc::new(Alerter::new(pool.clone(), Arc::new(NoApi), vec![1], true, std::time::Duration::from_secs(3600))),
+        config: IntakeWorkerConfig { concurrency: 1, model_calls_per_day, max_attempts: 3, ..Default::default() },
+    }
+}
+
+async fn enqueue_forward(pool: &SqlitePool, photos: Vec<String>) -> i64 {
+    let bundle = super::segment::Bundle {
+        source_kind: SourceKind::Forward,
+        source_key: format!("fw:-1:{}", uuid::Uuid::new_v4().simple()),
+        first_message_id: 1,
+        first_at: 1_000,
+        last_at: 1_000,
+        text: "Sara is 30, lives in Tehran and works as a nurse.".into(),
+        photos,
+        dropped_photos: 0,
+        text_truncated: false,
+        orphan: false,
+    };
+    repo::insert_bundle(pool, &bundle, Some(-1)).await.unwrap().id.unwrap()
+}
+
+#[tokio::test]
+async fn a_forward_becomes_an_active_profile_with_photos_and_matching_queued() {
+    let pool = worker_pool().await;
+    let api = Arc::new(PhotoApi { edits: Mutex::new(Vec::new()) });
+    let deps = worker_deps(&pool, api.clone(), 5000);
+    let queue_id = enqueue_forward(&pool, vec!["file-1".into()]).await;
+    // A live bundle already has a receipt message the worker edits in place.
+    repo::set_receipt(&pool, queue_id, 500).await.unwrap();
+
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    worker::process_row_with(&deps, &row, &local_ai(), local_mode(), &ScriptedModel).await.unwrap();
+
+    let done = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+    let profile_id = done.profile_id.clone().expect("a profile was created");
+    let stored = MmRepository::get_profile(&pool, &profile_id).await.unwrap().unwrap();
+    assert_eq!(stored.status, "active");
+    assert!(!stored.profile.fields.is_empty(), "the low-confidence model suggestions were applied");
+    assert_eq!(PhotoRepo::count(&pool, &profile_id).await.unwrap(), 1, "the forwarded photo was attached");
+
+    let work: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_work WHERE profile_id=? AND reason='intake_batch'")
+        .bind(&profile_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(work, 1, "the profile was handed to the matching scheduler");
+
+    assert!(!AutonomyRepo::active_actions(&pool, &profile_id).await.unwrap().is_empty(), "every applied field is undoable");
+    let ai_accepted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_ai_suggestions WHERE profile_id=? AND source='ai' AND status='accepted'")
+        .bind(&profile_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(ai_accepted > 0, "a low-confidence AI suggestion was applied by intake");
+    assert!(!api.edits.lock().unwrap().is_empty(), "the receipt was edited to Created");
+}
+
+#[tokio::test]
+async fn a_failure_retries_then_ends_failed() {
+    let pool = worker_pool().await;
+    let api = Arc::new(PhotoApi { edits: Mutex::new(Vec::new()) });
+    let deps = worker_deps(&pool, api, 5000);
+    let queue_id = enqueue_forward(&pool, vec![]).await;
+
+    // A first failure goes back to the queue.
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    worker::handle_failure(&deps, &row, "boom").await;
+    assert_eq!(repo::get(&pool, queue_id).await.unwrap().unwrap().status, "queued");
+
+    // At the attempt limit it ends failed with the error.
+    sqlx::query("UPDATE mm_intake_queue SET status='processing', attempts=3 WHERE id=?")
+        .bind(queue_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    worker::handle_failure(&deps, &row, "boom").await;
+    let failed = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.error.as_deref(), Some("boom"));
+}
+
+#[tokio::test]
+async fn an_exhausted_budget_holds_the_queue() {
+    let pool = worker_pool().await;
+    let api = Arc::new(PhotoApi { edits: Mutex::new(Vec::new()) });
+    let deps = worker_deps(&pool, api, 1);
+    // One intake extraction run already happened today.
+    profile_with(&pool, "p1", &[]).await;
+    sqlx::query("INSERT INTO mm_intake_notes (profile_id, org_id, batch_id, note_text, label, created_at) VALUES ('p1','default','intake:1','x','Intake',?)")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    ai_repo::insert_run(&pool, Some("p1"), None, "extract", "m", "m", false, "h", None, &json!({})).await.unwrap();
+
+    assert_eq!(worker::block_reason(&deps).await, Blocked::Budget);
+
+    // While blocked the loop does not claim, so the row stays queued.
+    let queue_id = enqueue_forward(&pool, vec![]).await;
+    if worker::block_reason(&deps).await == Blocked::Ready {
+        let _ = repo::claim_next(&pool).await;
+    }
+    assert_eq!(repo::get(&pool, queue_id).await.unwrap().unwrap().status, "queued");
+}
+
+#[tokio::test]
+async fn a_restart_mid_processing_resumes_without_a_second_profile() {
+    let pool = worker_pool().await;
+    let api = Arc::new(PhotoApi { edits: Mutex::new(Vec::new()) });
+    let deps = worker_deps(&pool, api, 5000);
+    let queue_id = enqueue_forward(&pool, vec![]).await;
+
+    // A crash left the row processing after the profile and its note were already written.
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    let profile = Profile::new("existing");
+    IntakeRepo::insert_profile_with_note(&pool, &profile, "intake:1", "Sara is 30, lives in Tehran and works as a nurse.", "Intake")
+        .await
+        .unwrap();
+    repo::set_profile(&pool, row.id, "existing").await.unwrap();
+
+    assert_eq!(repo::reset_processing(&pool).await.unwrap(), 1);
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    worker::process_row_with(&deps, &row, &local_ai(), local_mode(), &ScriptedModel).await.unwrap();
+
+    let profiles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_profiles").fetch_one(&pool).await.unwrap();
+    assert_eq!(profiles, 1, "resume reused the profile it had already created");
+    let done = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(done.profile_id.as_deref(), Some("existing"));
+}

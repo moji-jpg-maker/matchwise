@@ -1,0 +1,620 @@
+//! The durable intake queue and duplicate flags.
+//!
+//! One row is one bundle. `source_key` is unique, so the same post never enters twice (live, forwarded or
+//! exported). `text_hash` is the normalized text, so the same person pasted twice is marked `duplicate`. The live
+//! collectors keep a single `collecting` row per chat and the 5-second ticker closes quiet ones; the export importer
+//! writes `queued` rows directly.
+
+use chrono::Utc;
+use serde::Serialize;
+use sqlx::{Row, SqlitePool};
+
+use super::segment::{normalize_text, sha256_hex, Bundle, SourceKind};
+use crate::mm::repository::ORG;
+
+fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn bad(msg: impl Into<String>) -> sqlx::Error {
+    sqlx::Error::Protocol(msg.into())
+}
+
+/// One queue row.
+#[derive(Debug, Clone)]
+pub struct QueueRow {
+    pub id: i64,
+    pub source_kind: String,
+    pub source_key: String,
+    pub chat_id: Option<i64>,
+    pub text: String,
+    pub text_hash: Option<String>,
+    pub photos: Vec<String>,
+    pub status: String,
+    pub profile_id: Option<String>,
+    pub attempts: i64,
+    pub error: Option<String>,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub receipt_message_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+const COLS: &str = "id, source_kind, source_key, chat_id, text, text_hash, photos, status, profile_id, attempts, error, first_at, last_at, receipt_message_id, created_at, updated_at";
+
+fn row_to_queue(row: &sqlx::sqlite::SqliteRow) -> Result<QueueRow, sqlx::Error> {
+    let photos: String = row.get("photos");
+    Ok(QueueRow {
+        id: row.get("id"),
+        source_kind: row.get("source_kind"),
+        source_key: row.get("source_key"),
+        chat_id: row.get("chat_id"),
+        text: row.get("text"),
+        text_hash: row.get("text_hash"),
+        photos: serde_json::from_str(&photos).unwrap_or_default(),
+        status: row.get("status"),
+        profile_id: row.get("profile_id"),
+        attempts: row.get("attempts"),
+        error: row.get("error"),
+        first_at: row.get("first_at"),
+        last_at: row.get("last_at"),
+        receipt_message_id: row.get("receipt_message_id"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+/// The result of trying to enqueue one bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertOutcome {
+    pub inserted: bool,
+    pub duplicate: bool,
+    pub orphan: bool,
+    pub id: Option<i64>,
+}
+
+/// Counts by status, for `/intake`, the digest and the admin API.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct IntakeCounts {
+    pub collecting: i64,
+    pub queued: i64,
+    pub processing: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub orphan: i64,
+    pub duplicate: i64,
+}
+
+impl IntakeCounts {
+    pub fn total_open(&self) -> i64 {
+        self.collecting + self.queued + self.processing
+    }
+}
+
+/// Whether a normalized text hash is already queued or done.
+pub async fn text_hash_seen(pool: &SqlitePool, hash: &str) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_intake_queue WHERE org_id=? AND text_hash=? AND status IN ('collecting','queued','processing','done')",
+    )
+    .bind(ORG)
+    .bind(hash)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(count > 0)
+}
+
+async fn source_key_seen(pool: &SqlitePool, key: &str) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_intake_queue WHERE org_id=? AND source_key=?")
+        .bind(ORG)
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(count > 0)
+}
+
+/// Insert a finished bundle as `queued` (or `orphan`). A repeated source key or normalized text is a duplicate and
+/// is not inserted.
+pub async fn insert_bundle(pool: &SqlitePool, bundle: &Bundle, chat_id: Option<i64>) -> Result<InsertOutcome, String> {
+    if source_key_seen(pool, &bundle.source_key).await? {
+        return Ok(InsertOutcome { inserted: false, duplicate: true, orphan: bundle.orphan, id: None });
+    }
+    let hash = bundle.text_hash();
+    if let Some(hash) = &hash {
+        if text_hash_seen(pool, hash).await? {
+            return Ok(InsertOutcome { inserted: false, duplicate: true, orphan: bundle.orphan, id: None });
+        }
+    }
+    let status = if bundle.orphan { "orphan" } else { "queued" };
+    let photos = serde_json::to_string(&bundle.photos).map_err(|e| e.to_string())?;
+    let result = sqlx::query(
+        "INSERT INTO mm_intake_queue
+            (org_id, source_kind, source_key, chat_id, text, text_hash, photos, status, first_at, last_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ORG)
+    .bind(bundle.source_kind.as_str())
+    .bind(&bundle.source_key)
+    .bind(chat_id)
+    .bind(&bundle.text)
+    .bind(&hash)
+    .bind(&photos)
+    .bind(status)
+    .bind(bundle.first_at)
+    .bind(bundle.last_at)
+    .bind(now())
+    .bind(now())
+    .execute(pool)
+    .await;
+    match result {
+        Ok(done) => Ok(InsertOutcome { inserted: true, duplicate: false, orphan: bundle.orphan, id: Some(done.last_insert_rowid()) }),
+        Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => {
+            Ok(InsertOutcome { inserted: false, duplicate: true, orphan: bundle.orphan, id: None })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The open collecting row for a chat, if any.
+pub async fn open_collecting(pool: &SqlitePool, source_kind: SourceKind, chat_id: i64) -> Result<Option<QueueRow>, String> {
+    let row = sqlx::query(&format!(
+        "SELECT {COLS} FROM mm_intake_queue WHERE org_id=? AND source_kind=? AND chat_id=? AND status='collecting' ORDER BY id DESC LIMIT 1"
+    ))
+    .bind(ORG)
+    .bind(source_kind.as_str())
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_queue).transpose().map_err(|e| e.to_string())
+}
+
+/// Start a new collecting row. Returns its id.
+pub async fn insert_collecting(
+    pool: &SqlitePool,
+    source_kind: SourceKind,
+    source_key: &str,
+    chat_id: i64,
+    text: &str,
+    photos: &[String],
+    first_at: i64,
+) -> Result<i64, String> {
+    let photos = serde_json::to_string(photos).map_err(|e| e.to_string())?;
+    let result = sqlx::query(
+        "INSERT INTO mm_intake_queue
+            (org_id, source_kind, source_key, chat_id, text, photos, status, first_at, last_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'collecting', ?, ?, ?, ?)",
+    )
+    .bind(ORG)
+    .bind(source_kind.as_str())
+    .bind(source_key)
+    .bind(chat_id)
+    .bind(text)
+    .bind(&photos)
+    .bind(first_at)
+    .bind(first_at)
+    .bind(now())
+    .bind(now())
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(result.last_insert_rowid())
+}
+
+/// Append a text and/or photos to an open collecting row.
+pub async fn append_collecting(pool: &SqlitePool, id: i64, text: Option<&str>, photos: &[String], last_at: i64) -> Result<(), String> {
+    if let Some(text) = text {
+        sqlx::query("UPDATE mm_intake_queue SET text = ?, last_at = ?, updated_at = ? WHERE id = ?")
+            .bind(text)
+            .bind(last_at)
+            .bind(now())
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if !photos.is_empty() {
+        let row = get(pool, id).await?.ok_or_else(|| "the collecting row vanished".to_string())?;
+        let mut all = row.photos;
+        all.extend(photos.iter().cloned());
+        let json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE mm_intake_queue SET photos = ?, last_at = ?, updated_at = ? WHERE id = ?")
+            .bind(json)
+            .bind(last_at)
+            .bind(now())
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Close a collecting row: `queued` when it has text, otherwise `orphan`. Computes the text hash.
+pub async fn close_collecting(pool: &SqlitePool, id: i64) -> Result<(), String> {
+    let Some(row) = get(pool, id).await? else { return Ok(()) };
+    let normalized = normalize_text(&row.text);
+    if normalized.is_empty() {
+        sqlx::query("UPDATE mm_intake_queue SET status='orphan', updated_at=? WHERE id=?")
+            .bind(now())
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let hash = sha256_hex(normalized.as_bytes());
+    // A text already queued or done is a duplicate; keep the row but mark it so it is visible and skipped.
+    let duplicate = text_hash_seen_excluding(pool, &hash, id).await?;
+    let status = if duplicate { "duplicate" } else { "queued" };
+    sqlx::query("UPDATE mm_intake_queue SET status=?, text_hash=?, updated_at=? WHERE id=?")
+        .bind(status)
+        .bind(&hash)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn text_hash_seen_excluding(pool: &SqlitePool, hash: &str, id: i64) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_intake_queue WHERE org_id=? AND text_hash=? AND id<>? AND status IN ('collecting','queued','processing','done')",
+    )
+    .bind(ORG)
+    .bind(hash)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(count > 0)
+}
+
+/// Close every collecting row whose last unit is older than `quiet_secs`. Returns the ids closed.
+pub async fn close_quiet(pool: &SqlitePool, quiet_secs: i64, now_ts: i64) -> Result<Vec<i64>, String> {
+    let cutoff = now_ts - quiet_secs;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM mm_intake_queue WHERE org_id=? AND status='collecting' AND last_at<=? ORDER BY id",
+    )
+    .bind(ORG)
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for id in &ids {
+        close_collecting(pool, *id).await?;
+    }
+    Ok(ids)
+}
+
+pub async fn get(pool: &SqlitePool, id: i64) -> Result<Option<QueueRow>, String> {
+    let row = sqlx::query(&format!("SELECT {COLS} FROM mm_intake_queue WHERE id=? AND org_id=?"))
+        .bind(id)
+        .bind(ORG)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_queue).transpose().map_err(|e| e.to_string())
+}
+
+/// Claim the oldest queued row for processing, bumping its attempt count.
+pub async fn claim_next(pool: &SqlitePool) -> Result<Option<QueueRow>, String> {
+    let row = sqlx::query(&format!(
+        "UPDATE mm_intake_queue SET status='processing', attempts=attempts+1, updated_at=?
+         WHERE id = (SELECT id FROM mm_intake_queue WHERE org_id=? AND status='queued' AND next_attempt_at<=? ORDER BY first_at, id LIMIT 1)
+         RETURNING {COLS}"
+    ))
+    .bind(now())
+    .bind(ORG)
+    .bind(Utc::now().timestamp())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_queue).transpose().map_err(|e| e.to_string())
+}
+
+pub async fn mark_done(pool: &SqlitePool, id: i64, profile_id: &str) -> Result<(), String> {
+    sqlx::query("UPDATE mm_intake_queue SET status='done', profile_id=?, error=NULL, updated_at=? WHERE id=?")
+        .bind(profile_id)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Remember the profile a row created, so a restart mid-processing resumes instead of creating a second one.
+pub async fn set_profile(pool: &SqlitePool, id: i64, profile_id: &str) -> Result<(), String> {
+    sqlx::query("UPDATE mm_intake_queue SET profile_id=?, updated_at=? WHERE id=?")
+        .bind(profile_id)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn mark_failed(pool: &SqlitePool, id: i64, error: &str) -> Result<(), String> {
+    sqlx::query("UPDATE mm_intake_queue SET status='failed', error=?, updated_at=? WHERE id=?")
+        .bind(error)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Put a row back in the queue after a transient failure, keeping its attempt count.
+pub async fn requeue(pool: &SqlitePool, id: i64, error: &str) -> Result<(), String> {
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM mm_intake_queue WHERE id=?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let backoff = backoff_secs(attempts);
+    let next = Utc::now().timestamp() + backoff;
+    sqlx::query("UPDATE mm_intake_queue SET status='queued', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
+        .bind(error)
+        .bind(next)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Exponential backoff between attempts: 30s, 60s, 120s, capped at ten minutes.
+pub fn backoff_secs(attempts: i64) -> i64 {
+    let shift = attempts.clamp(1, 6) as u32 - 1;
+    (30i64 << shift).min(600)
+}
+
+/// Reset rows left `processing` by a crash so they resume.
+pub async fn reset_processing(pool: &SqlitePool) -> Result<u64, String> {
+    let done = sqlx::query("UPDATE mm_intake_queue SET status='queued', updated_at=? WHERE org_id=? AND status='processing'")
+        .bind(now())
+        .bind(ORG)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(done.rows_affected())
+}
+
+/// Put every failed row back in the queue (the `/intake` Retry button).
+pub async fn retry_failed(pool: &SqlitePool) -> Result<u64, String> {
+    let done = sqlx::query("UPDATE mm_intake_queue SET status='queued', error=NULL, attempts=0, next_attempt_at=0, updated_at=? WHERE org_id=? AND status='failed'")
+        .bind(now())
+        .bind(ORG)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(done.rows_affected())
+}
+
+pub async fn set_receipt(pool: &SqlitePool, id: i64, message_id: i64) -> Result<(), String> {
+    sqlx::query("UPDATE mm_intake_queue SET receipt_message_id=?, updated_at=? WHERE id=?")
+        .bind(message_id)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Counts by status.
+pub async fn counts(pool: &SqlitePool) -> Result<IntakeCounts, String> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, COUNT(*) FROM mm_intake_queue WHERE org_id=? GROUP BY status")
+        .bind(ORG)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut counts = IntakeCounts::default();
+    for (status, n) in rows {
+        match status.as_str() {
+            "collecting" => counts.collecting = n,
+            "queued" => counts.queued = n,
+            "processing" => counts.processing = n,
+            "done" => counts.done = n,
+            "failed" => counts.failed = n,
+            "orphan" => counts.orphan = n,
+            "duplicate" => counts.duplicate = n,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+/// The number of intake extraction runs today, for the separate `[intake]` model-call budget.
+pub async fn calls_today(pool: &SqlitePool) -> Result<i64, String> {
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_ai_runs r
+         JOIN mm_intake_notes n ON n.profile_id = r.profile_id
+         WHERE n.org_id=? AND n.batch_id LIKE 'intake:%' AND substr(r.created_at,1,10)=?",
+    )
+    .bind(ORG)
+    .bind(today)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+// ------------------------------------------------------------------ duplicate flags
+
+/// One open duplicate flag, with the other profile's id.
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateFlag {
+    pub id: i64,
+    pub profile_id: String,
+    pub other_profile_id: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
+pub async fn insert_flag(pool: &SqlitePool, profile_id: &str, other_profile_id: &str, reason: &str) -> Result<(), String> {
+    if profile_id == other_profile_id {
+        return Ok(());
+    }
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_duplicate_flags WHERE org_id=? AND resolved_at IS NULL AND reason=? AND ((profile_id=? AND other_profile_id=?) OR (profile_id=? AND other_profile_id=?))",
+    )
+    .bind(ORG)
+    .bind(reason)
+    .bind(profile_id)
+    .bind(other_profile_id)
+    .bind(other_profile_id)
+    .bind(profile_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if exists > 0 {
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO mm_duplicate_flags (org_id, profile_id, other_profile_id, reason, created_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(ORG)
+        .bind(profile_id)
+        .bind(other_profile_id)
+        .bind(reason)
+        .bind(now())
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Open duplicate flags, newest first.
+pub async fn open_flags(pool: &SqlitePool) -> Result<Vec<DuplicateFlag>, String> {
+    let rows = sqlx::query("SELECT id, profile_id, other_profile_id, reason, created_at FROM mm_duplicate_flags WHERE org_id=? AND resolved_at IS NULL ORDER BY id DESC")
+        .bind(ORG)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    rows.iter()
+        .map(|row| {
+            Ok(DuplicateFlag {
+                id: row.get("id"),
+                profile_id: row.get("profile_id"),
+                other_profile_id: row.get("other_profile_id"),
+                reason: row.get("reason"),
+                created_at: row.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+pub async fn flags_for_profile(pool: &SqlitePool, profile_id: &str) -> Result<Vec<DuplicateFlag>, String> {
+    let rows = sqlx::query("SELECT id, profile_id, other_profile_id, reason, created_at FROM mm_duplicate_flags WHERE org_id=? AND resolved_at IS NULL AND (profile_id=? OR other_profile_id=?) ORDER BY id DESC")
+        .bind(ORG)
+        .bind(profile_id)
+        .bind(profile_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    rows.iter()
+        .map(|row| {
+            Ok(DuplicateFlag {
+                id: row.get("id"),
+                profile_id: row.get("profile_id"),
+                other_profile_id: row.get("other_profile_id"),
+                reason: row.get("reason"),
+                created_at: row.get("created_at"),
+            })
+        })
+        .collect()
+}
+
+pub async fn resolve_flag(pool: &SqlitePool, id: i64) -> Result<(), String> {
+    sqlx::query("UPDATE mm_duplicate_flags SET resolved_at=? WHERE id=? AND org_id=?")
+        .bind(now())
+        .bind(id)
+        .bind(ORG)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn get_flag(pool: &SqlitePool, id: i64) -> Result<Option<DuplicateFlag>, String> {
+    let row = sqlx::query("SELECT id, profile_id, other_profile_id, reason, created_at FROM mm_duplicate_flags WHERE id=? AND org_id=?")
+        .bind(id)
+        .bind(ORG)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    row.as_ref()
+        .map(|row| {
+            Ok(DuplicateFlag {
+                id: row.get("id"),
+                profile_id: row.get("profile_id"),
+                other_profile_id: row.get("other_profile_id"),
+                reason: row.get("reason"),
+                created_at: row.get("created_at"),
+            })
+        })
+        .transpose()
+}
+
+/// The source a profile arrived from (forward, channel or export), for the card's source line.
+pub async fn source_kind_for_profile(pool: &SqlitePool, profile_id: &str) -> Result<Option<String>, String> {
+    sqlx::query_scalar("SELECT source_kind FROM mm_intake_queue WHERE profile_id=? AND org_id=? ORDER BY id LIMIT 1")
+        .bind(profile_id)
+        .bind(ORG)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Normalize a phone number to its last ten digits, so `+98 912 345 6789` and `09123456789` compare equal.
+pub fn normalize_phone(raw: &str) -> Option<String> {
+    let mut digits = String::new();
+    for ch in raw.chars() {
+        let d = match ch {
+            '0'..='9' => ch,
+            '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (ch as u32 - 0x06F0) as u8),
+            '\u{0660}'..='\u{0669}' => char::from(b'0' + (ch as u32 - 0x0660) as u8),
+            _ => continue,
+        };
+        digits.push(d);
+    }
+    if digits.len() < 10 {
+        return None;
+    }
+    Some(digits[digits.len() - 10..].to_string())
+}
+
+/// Find another active profile whose phone normalizes to the same ten digits.
+pub async fn phone_match(pool: &SqlitePool, profile_id: &str, phone: &str) -> Result<Option<String>, String> {
+    let Some(target) = normalize_phone(phone) else { return Ok(None) };
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, data FROM mm_profiles WHERE org_id=? AND status='active' AND id<>?")
+        .bind(ORG)
+        .bind(profile_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    for (id, data) in rows {
+        let Ok(fields) = serde_json::from_str::<serde_json::Value>(&data) else { continue };
+        if let Some(value) = fields.get("phone").and_then(|e| e.get("value")) {
+            if let Some(text) = value.as_str() {
+                if normalize_phone(text).as_deref() == Some(target.as_str()) {
+                    return Ok(Some(id));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The `bad` helper is kept for callers that want a typed error.
+#[allow(dead_code)]
+pub(crate) fn protocol_error(msg: impl Into<String>) -> sqlx::Error {
+    bad(msg)
+}

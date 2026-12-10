@@ -350,6 +350,8 @@ pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     let circuit = circuit::state(pool, now.timestamp()).await.as_str();
+    let intake = crate::intake::repo::counts(pool).await.unwrap_or_default();
+    let intake_calls = crate::intake::repo::calls_today(pool).await.unwrap_or(0);
 
     Ok(format!(
         "Last 24 hours\n\
@@ -360,7 +362,9 @@ pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
          Model calls: {calls}, spend: ${spend_usd:.4}\n\
          Pauses: {pauses_text}\n\
          Open failures: runs {failed_runs}, outbox {failed}, set-aside updates {set_aside}\n\
+         Intake: {} queued, {} done, {} failed, {} orphan, {} duplicate; model calls today {intake_calls}\n\
          Circuit: {circuit}"
+        , intake.queued, intake.done, intake.failed, intake.orphan, intake.duplicate
     ))
 }
 

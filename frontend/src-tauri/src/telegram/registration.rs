@@ -413,7 +413,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
 
 const SECTION_COUNT: usize = 6;
 
-fn section_of(key: &str) -> usize {
+pub(crate) fn section_of(key: &str) -> usize {
     match key {
         "full_name" | "gender" | "date_of_birth" | "province" | "city" | "birth_province" | "birth_city"
         | "family_origin" | "telegram_username" | "phone" => 0,

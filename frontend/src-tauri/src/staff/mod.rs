@@ -3,9 +3,12 @@
 //! stored profile values, names, scores or identifiers.
 
 pub mod access;
+pub(crate) mod editor;
+pub mod ephemeral;
 pub mod engine;
 pub mod menu;
 pub mod ops;
+pub mod oversight;
 pub mod render;
 pub mod state;
 
@@ -82,6 +85,23 @@ impl StaffRuntime {
 
     pub fn reload(&self) -> Option<&ReloadContext> {
         self.reload.as_ref()
+    }
+
+    /// The channels intake may read. Read live from the shared configuration so a reload takes effect.
+    pub fn intake_channels(&self) -> Vec<i64> {
+        self.reload
+            .as_ref()
+            .and_then(|ctx| ctx.config.lock().ok().map(|config| config.intake.channels.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Whether autonomous intake is switched on. Read live so a reload takes effect; a staff bot without a reload
+    /// handle (the tests) is treated as off.
+    pub fn intake_enabled(&self) -> bool {
+        self.reload
+            .as_ref()
+            .and_then(|ctx| ctx.config.lock().ok().map(|config| config.intake.enabled))
+            .unwrap_or(false)
     }
 
     /// Whether a not-allowlisted private chat should receive the one refusal. Records the time when it answers yes.

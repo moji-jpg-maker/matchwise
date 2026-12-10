@@ -7,7 +7,7 @@ use env_logger;
 use log;
 
 /// Headless commands, including the admin-API client.
-const COMMANDS: [&str; 4] = ["doctor", "daemon", "provision", "ctl"];
+const COMMANDS: [&str; 5] = ["doctor", "daemon", "provision", "ctl", "import-channel"];
 
 fn main() {
     std::env::set_var("RUST_LOG", "info");
@@ -84,6 +84,16 @@ fn run_command() -> i32 {
             #[command(subcommand)]
             command: CtlCommand,
         },
+        /// Import a Telegram Desktop export into the intake queue.
+        ImportChannel {
+            /// The export directory (it must contain `result.json`).
+            export_dir: std::path::PathBuf,
+            #[arg(long)]
+            config: Option<std::path::PathBuf>,
+            /// Parse and report the counts without writing anything.
+            #[arg(long)]
+            dry_run: bool,
+        },
     }
 
     #[derive(clap::Subcommand)]
@@ -101,6 +111,8 @@ fn run_command() -> i32 {
         Reload,
         /// Model-call budgets and estimated spend.
         Spend,
+        /// Intake queue counts and today's model-call usage.
+        Intake,
         /// Recent agent runs.
         Runs {
             #[arg(long, default_value_t = 50)]
@@ -149,11 +161,15 @@ fn run_command() -> i32 {
                 CtlCommand::Resume => Ctl::Resume,
                 CtlCommand::Reload => Ctl::Reload,
                 CtlCommand::Spend => Ctl::Spend,
+                CtlCommand::Intake => Ctl::Intake,
                 CtlCommand::Runs { limit } => Ctl::Runs { limit },
                 CtlCommand::Veto { run_id } => Ctl::Veto { run_id },
             };
             ctl::run(ctl::Options { config, json, command })
         }
+        Ok(Cli {
+            command: Command::ImportChannel { export_dir, config, dry_run },
+        }) => app_lib::intake::import::run_cli(config.as_deref(), export_dir, dry_run),
         Err(error) => {
             let code = error.exit_code();
             let _ = error.print();

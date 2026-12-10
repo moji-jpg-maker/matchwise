@@ -10,6 +10,7 @@ pub mod api;
 pub(crate) mod agent_message;
 pub mod commands;
 pub mod engine;
+pub(crate) mod fields;
 pub(crate) mod follow_up;
 pub mod notify;
 pub mod render;

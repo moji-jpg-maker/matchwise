@@ -16,6 +16,7 @@ pub enum Command {
     Resume,
     Reload,
     Spend,
+    Intake,
     Runs { limit: u32 },
     Veto { run_id: i64 },
 }
@@ -70,6 +71,7 @@ pub fn run(options: Options) -> i32 {
         Command::Resume => (reqwest::Method::POST, "/v1/resume".to_string(), None),
         Command::Reload => (reqwest::Method::POST, "/v1/reload".to_string(), None),
         Command::Spend => (reqwest::Method::GET, "/v1/spend".to_string(), None),
+        Command::Intake => (reqwest::Method::GET, "/v1/intake".to_string(), None),
         Command::Runs { limit } => {
             if *limit == 0 || *limit > 200 {
                 eprintln!("matchwise ctl: --limit must be between 1 and 200");

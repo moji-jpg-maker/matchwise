@@ -132,6 +132,10 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
         },
         // Photos are resolved by the worker, which has the local store; nothing to do here.
         Reply::SendPhotos { .. } => Ok(()),
+        // Receipts are delivered by the worker so it can remember the message id; nothing to do here.
+        Reply::Receipt { .. } => Ok(()),
+        // Ephemeral messages are delivered by the worker so it can record them for the sweeper.
+        Reply::Ephemeral { chat_id, text, .. } => api.send_message(*chat_id, text, None).await.map(|_| ()),
     }
 }
 

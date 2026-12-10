@@ -1,0 +1,319 @@
+//! The daemon task that turns queued bundles into active, matchable profiles.
+//!
+//! For each row it creates the profile and its intake note, runs Rules+AI extraction, applies everything the run
+//! suggested through [`crate::mm::autonomy::settle_intake`], attaches the photos, flags a phone duplicate, sets the
+//! profile active and hands it to the matching scheduler. Pause, a closed AI gate and the separate intake budget
+//! all hold the queue rather than processing it rules-only.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use matchmaking_core::autonomy::Actor;
+use matchmaking_core::{Locale, Profile, Value};
+use sqlx::SqlitePool;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::receipt;
+use super::repo::{self, QueueRow};
+use super::segment::SourceKind;
+use crate::agent::scheduler::{self, Trigger};
+use crate::ai::commands::prepare_for;
+use crate::ai::service::{self, ExtractionMode, Session};
+use crate::mm::autonomy::{ai_gate, settle_intake};
+use crate::mm::intake_repo::IntakeRepo;
+use crate::mm::photo_repo::{self, PhotoStore};
+use crate::mm::repository::MmRepository;
+use crate::telegram::alerts::Alerter;
+use crate::telegram::api::TelegramApi;
+
+/// How the worker behaves. The concurrency and budget come from `[intake]`; the rest are safe defaults.
+#[derive(Debug, Clone)]
+pub struct IntakeWorkerConfig {
+    pub concurrency: usize,
+    pub model_calls_per_day: u32,
+    pub max_attempts: i64,
+    pub tick: Duration,
+    pub quiet_secs: i64,
+}
+
+impl Default for IntakeWorkerConfig {
+    fn default() -> Self {
+        Self { concurrency: 2, model_calls_per_day: 5000, max_attempts: 3, tick: Duration::from_secs(5), quiet_secs: 20 }
+    }
+}
+
+/// Everything the worker needs. Shared with the live collectors (which use the same staff API and store).
+pub struct WorkerDeps {
+    pub pool: SqlitePool,
+    pub store: PhotoStore,
+    /// The staff bot's API, used to download forwarded photos and edit receipts. `None` when the staff bot is off.
+    pub staff_api: Option<Arc<dyn TelegramApi>>,
+    pub alerter: Arc<Alerter>,
+    pub config: IntakeWorkerConfig,
+}
+
+/// The running worker tasks.
+#[derive(Default)]
+pub struct IntakeRuntime {
+    inner: tokio::sync::Mutex<Option<(CancellationToken, Vec<JoinHandle<()>>)>>,
+}
+
+impl IntakeRuntime {
+    pub async fn start(&self, deps: Arc<WorkerDeps>) {
+        let mut inner = self.inner.lock().await;
+        if inner.as_ref().is_some_and(|(_, tasks)| tasks.iter().any(|t| !t.is_finished())) {
+            return;
+        }
+        if let Some((_, tasks)) = inner.take() {
+            for task in tasks {
+                let _ = task.await;
+            }
+        }
+        // A crash may have left rows mid-processing; put them back so they resume.
+        let _ = repo::reset_processing(&deps.pool).await;
+        let cancel = CancellationToken::new();
+        let mut tasks = Vec::new();
+        let concurrency = deps.config.concurrency.max(1);
+        for index in 0..concurrency {
+            let deps = deps.clone();
+            let token = cancel.clone();
+            tasks.push(tokio::spawn(worker_loop(deps, token, index == 0)));
+        }
+        *inner = Some((cancel, tasks));
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.inner.lock().await.as_ref().is_some_and(|(_, tasks)| tasks.iter().any(|t| !t.is_finished()))
+    }
+
+    pub async fn stop(&self) {
+        let mut inner = self.inner.lock().await;
+        if let Some((cancel, tasks)) = inner.take() {
+            cancel.cancel();
+            for task in tasks {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bool) {
+    let mut tick = tokio::time::interval(deps.config.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            _ = tick.tick() => {}
+        }
+        if leader {
+            let now = chrono::Utc::now().timestamp();
+            if let Ok(closed) = repo::close_quiet(&deps.pool, deps.config.quiet_secs, now).await {
+                for id in closed {
+                    if let Ok(Some(row)) = repo::get(&deps.pool, id).await {
+                        edit_receipt(&deps, &row, &receipt::queued_text(Locale::En), None).await;
+                    }
+                }
+            }
+        }
+        match block_reason(&deps).await {
+            Blocked::Ready => {}
+            Blocked::Paused => {
+                deps.alerter.alert("intake_paused", "intake is holding the queue: operations are paused").await;
+                continue;
+            }
+            Blocked::StepOff => continue,
+            Blocked::GateClosed => {
+                deps.alerter.alert("intake_gate", "intake is holding the queue: the AI gate is closed").await;
+                continue;
+            }
+            Blocked::Budget => {
+                // One alert per UTC day, then sleep until the budget resets rather than polling.
+                let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                deps.alerter
+                    .alert(&format!("intake_budget:{today}"), "intake reached its daily model-call budget and is waiting for the next UTC day")
+                    .await;
+                sleep_until_next_utc_day(&token).await;
+                continue;
+            }
+        }
+        let claimed = match repo::claim_next(&deps.pool).await {
+            Ok(row) => row,
+            Err(error) => {
+                log::warn!("intake claim failed: {error}");
+                continue;
+            }
+        };
+        let Some(row) = claimed else { continue };
+        match process_row(&deps, &row).await {
+            Ok(()) => {}
+            Err(error) => handle_failure(&deps, &row, &error).await,
+        }
+    }
+}
+
+/// Why the worker may not process a row right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Blocked {
+    Ready,
+    Paused,
+    /// The autonomy level leaves `AcceptExtraction` off, so intake could never fill a profile.
+    StepOff,
+    GateClosed,
+    Budget,
+}
+
+/// Decide whether the worker may process a row. Pause, the AI gate and the daily budget all hold the queue rather
+/// than processing it rules-only.
+pub(crate) async fn block_reason(deps: &WorkerDeps) -> Blocked {
+    let policy = match crate::mm::autonomy_repo::AutonomyRepo::load_policy(&deps.pool).await {
+        Ok(policy) => policy,
+        Err(_) => return Blocked::GateClosed,
+    };
+    if policy.paused {
+        return Blocked::Paused;
+    }
+    if policy.mode_of(matchmaking_core::autonomy::Step::AcceptExtraction) == matchmaking_core::autonomy::StepMode::Off {
+        return Blocked::StepOff;
+    }
+    if !matches!(ai_gate(&deps.pool).await, Ok(matchmaking_core::autonomy::AiGate::Open)) {
+        return Blocked::GateClosed;
+    }
+    let limit = deps.config.model_calls_per_day;
+    if limit > 0 {
+        if let Ok(used) = repo::calls_today(&deps.pool).await {
+            if used >= i64::from(limit) {
+                return Blocked::Budget;
+            }
+        }
+    }
+    Blocked::Ready
+}
+
+/// Sleep until the next UTC midnight (or until the worker is cancelled), so an exhausted budget does not poll.
+async fn sleep_until_next_utc_day(token: &CancellationToken) {
+    let now = chrono::Utc::now();
+    let next = (now.date_naive() + chrono::Days::new(1)).and_hms_opt(0, 0, 0).map(|d| d.and_utc()).unwrap_or(now);
+    let secs = (next - now).num_seconds().max(1) as u64;
+    tokio::select! {
+        _ = token.cancelled() => {}
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+    }
+}
+
+async fn process_row(deps: &WorkerDeps, row: &QueueRow) -> Result<(), String> {
+    let (config, mode, backend) = prepare_for(&deps.pool, Locale::En).await?;
+    process_row_with(deps, row, &config, mode, backend.as_ref()).await
+}
+
+/// [`process_row`] with the model given, so a test can drive the whole path with a scripted backend.
+pub(crate) async fn process_row_with(
+    deps: &WorkerDeps,
+    row: &QueueRow,
+    config: &crate::ai::settings::AiConfig,
+    mode: crate::ai::settings::Mode,
+    backend: &dyn crate::ai::backend::LlmBackend,
+) -> Result<(), String> {
+    let pool = &deps.pool;
+    let batch_id = format!("intake:{}", row.id);
+    let profile_id = match &row.profile_id {
+        Some(id) => id.clone(),
+        None => {
+            let reg = MmRepository::registry(pool).await.map_err(|e| e.to_string())?;
+            let profile = Profile::new(uuid::Uuid::new_v4().to_string());
+            let issues = profile.validate(&reg);
+            if !issues.is_empty() {
+                return Err(format!("the new profile is invalid ({} issues)", issues.len()));
+            }
+            IntakeRepo::insert_profile_with_note(pool, &profile, &batch_id, &row.text, "Intake")
+                .await
+                .map_err(|e| e.to_string())?;
+            repo::set_profile(pool, row.id, &profile.id).await?;
+            profile.id
+        }
+    };
+
+    // Rules + AI over every eligible field, preferences on, as the system actor.
+    let session = Session { backend, provider: config.provider.clone(), model: config.model.clone(), mode, locale: Locale::En, agent_config: None };
+    let view = service::extract_profile_in_mode(pool, Some(&session), ExtractionMode::RulesAi, &profile_id, None, None, true, Actor::System, &|_| {}).await?;
+    settle_intake(pool, &profile_id, view.run_id).await?;
+
+    attach_photos(deps, row, &profile_id).await?;
+    let duplicate = flag_duplicates(pool, &profile_id).await?;
+
+    // The profile is created active; hand it to the matching scheduler.
+    scheduler::enqueue(pool, &profile_id, Trigger::IntakeBatch).await?;
+    repo::mark_done(pool, row.id, &profile_id).await?;
+
+    if let Some(stored) = MmRepository::get_profile(pool, &profile_id).await.map_err(|e| e.to_string())? {
+        let name = match stored.profile.get("full_name") {
+            Some(Value::Text(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let photos = photo_repo::PhotoRepo::count(pool, &profile_id).await.map_err(|e| e.to_string())? as usize;
+        let (text, keyboard) = receipt::created_text(Locale::En, &profile_id, &name, stored.profile.fields.len(), photos, duplicate);
+        edit_receipt(deps, row, &text, Some(&keyboard)).await;
+    }
+    Ok(())
+}
+
+async fn attach_photos(deps: &WorkerDeps, row: &QueueRow, profile_id: &str) -> Result<(), String> {
+    match SourceKind::parse(&row.source_kind) {
+        Some(SourceKind::Export) => {
+            let paths: Vec<PathBuf> = row.photos.iter().map(PathBuf::from).collect();
+            photo_repo::add_paths(&deps.pool, &deps.store, profile_id, &paths).await?;
+        }
+        _ => {
+            let Some(api) = &deps.staff_api else {
+                return if row.photos.is_empty() { Ok(()) } else { Err("no staff bot is available to download the photos".into()) };
+            };
+            let mut items: Vec<(String, Vec<u8>)> = Vec::new();
+            for (index, file_id) in row.photos.iter().enumerate() {
+                match download_photo(api.as_ref(), file_id).await {
+                    Ok(bytes) => items.push((format!("intake-{index}.jpg"), bytes)),
+                    Err(error) => log::warn!("an intake photo could not be downloaded: {error}"),
+                }
+            }
+            photo_repo::add_bytes(&deps.pool, &deps.store, profile_id, &items).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn download_photo(api: &dyn TelegramApi, file_id: &str) -> Result<Vec<u8>, String> {
+    let info = api.get_file(file_id).await.map_err(|e| e.to_string())?;
+    api.download_file(&info).await.map_err(|e| e.to_string())
+}
+
+/// Flag a phone number that already belongs to another active profile. Both stay active.
+async fn flag_duplicates(pool: &SqlitePool, profile_id: &str) -> Result<bool, String> {
+    let Some(stored) = MmRepository::get_profile(pool, profile_id).await.map_err(|e| e.to_string())? else { return Ok(false) };
+    let Some(Value::Text(phone)) = stored.profile.get("phone") else { return Ok(false) };
+    match repo::phone_match(pool, profile_id, phone).await? {
+        Some(other) => {
+            repo::insert_flag(pool, profile_id, &other, "phone").await?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+pub(crate) async fn handle_failure(deps: &WorkerDeps, row: &QueueRow, error: &str) {
+    let text = receipt::failed_text(Locale::En, error);
+    if row.attempts >= deps.config.max_attempts {
+        let _ = repo::mark_failed(&deps.pool, row.id, error).await;
+        edit_receipt(deps, row, &text, None).await;
+    } else {
+        let _ = repo::requeue(&deps.pool, row.id, error).await;
+        edit_receipt(deps, row, &text, None).await;
+    }
+}
+
+async fn edit_receipt(deps: &WorkerDeps, row: &QueueRow, text: &str, keyboard: Option<&crate::telegram::types::Keyboard>) {
+    let (Some(api), Some(chat_id), Some(message_id)) = (deps.staff_api.as_ref(), row.chat_id, row.receipt_message_id) else {
+        return;
+    };
+    receipt::edit(api.as_ref(), chat_id, message_id, text, keyboard).await;
+}

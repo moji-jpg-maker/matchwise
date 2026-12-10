@@ -365,7 +365,14 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         repo::Claim::Fresh | repo::Claim::Retry => {}
     }
     let chat = update.message.as_ref().map(|m| m.chat.id).or_else(|| update.callback_query.as_ref().map(|c| c.from.id));
-    let handled = if ctx.bot == repo::Bot::Staff {
+    let handled = if let Some(post) = &update.channel_post {
+        // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
+        if ctx.bot == repo::Bot::Staff {
+            crate::intake::live::handle_channel_post(pool, ctx, post).await
+        } else {
+            Ok(vec![])
+        }
+    } else if ctx.bot == repo::Bot::Staff {
         crate::staff::engine::handle_update(pool, &update, ctx).await
     } else {
         match super::admin::intercept(pool, &update, ctx).await {
@@ -400,6 +407,31 @@ async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, 
                 }
                 Err(e) => log::warn!("could not send the staff menu: {e}"),
             }
+        }
+        return;
+    }
+    if let Reply::Receipt { chat_id, queue_id, message_id, text, keyboard } = reply {
+        match message_id {
+            Some(id) => {
+                if let Err(e) = api.edit_message_text(*chat_id, *id, text, keyboard.as_ref()).await {
+                    log::debug!("could not edit an intake receipt: {e}");
+                }
+            }
+            None => match api.send_message(*chat_id, text, keyboard.as_ref()).await {
+                Ok(id) => {
+                    let _ = crate::intake::repo::set_receipt(pool, *queue_id, id).await;
+                }
+                Err(e) => log::warn!("could not send an intake receipt: {e}"),
+            },
+        }
+        return;
+    }
+    if let Reply::Ephemeral { chat_id, text, delete_after_secs } = reply {
+        match api.send_message(*chat_id, text, None).await {
+            Ok(id) => {
+                let _ = crate::staff::ephemeral::record(pool, *chat_id, id, *delete_after_secs).await;
+            }
+            Err(e) => log::warn!("could not send an ephemeral staff message: {e}"),
         }
         return;
     }

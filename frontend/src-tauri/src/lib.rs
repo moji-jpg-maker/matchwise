@@ -43,6 +43,7 @@ pub mod database;
 pub mod notifications;
 pub mod ai;
 pub mod agent;
+pub mod intake;
 pub mod mm;
 pub mod questionnaires;
 pub mod runtime;

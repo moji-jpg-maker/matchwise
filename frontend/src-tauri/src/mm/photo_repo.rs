@@ -464,3 +464,79 @@ pub async fn add_paths(
     }
     Ok(AddOutcome { photos: added, rejected })
 }
+
+/// Store photos already held in memory (a Telegram download for an intake bundle). Same limits, same duplicate rule
+/// and same order as [`add_paths`]; the caller supplies a display name for each.
+pub async fn add_bytes(
+    pool: &SqlitePool,
+    store: &PhotoStore,
+    profile_id: &str,
+    items: &[(String, Vec<u8>)],
+) -> Result<AddOutcome, String> {
+    let mut existing: Vec<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM mm_profile_photos WHERE profile_id = ? AND org_id = ? AND sha256 IS NOT NULL",
+    )
+    .bind(profile_id)
+    .bind(ORG)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut rejected = Vec::new();
+    let mut added = Vec::new();
+    let mut count = PhotoRepo::count(pool, profile_id).await.map_err(|e| e.to_string())?;
+    for (name, bytes) in items {
+        if count >= MAX_PHOTOS_PER_PROFILE {
+            rejected.push((name.clone(), PhotoRejection::Limit));
+            continue;
+        }
+        if bytes.len() as u64 > MAX_PHOTO_BYTES {
+            rejected.push((name.clone(), PhotoRejection::TooLarge));
+            continue;
+        }
+        let Some((mime, _)) = image_kind(bytes) else {
+            rejected.push((name.clone(), PhotoRejection::NotImage));
+            continue;
+        };
+        let digest = sha256_hex(bytes);
+        if existing.contains(&digest) {
+            rejected.push((name.clone(), PhotoRejection::Duplicate));
+            continue;
+        }
+        let file = store.save(profile_id, bytes, mime).map_err(|e| e.to_string())?;
+        let photo = PhotoRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            profile_id: profile_id.to_string(),
+            stored_name: Some(file.stored_name.clone()),
+            original_name: Some(name.clone()),
+            mime: mime.to_string(),
+            size_bytes: file.size_bytes,
+            sha256: Some(file.sha256.clone()),
+            position: 0,
+            source: "telegram".to_string(),
+            status: "ready".to_string(),
+            telegram_file_id: None,
+            download_attempts: 0,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        match PhotoRepo::append(pool, &photo).await {
+            Ok(Some(stored)) => {
+                existing.push(file.sha256);
+                count += 1;
+                added.push(stored);
+            }
+            Ok(None) => {
+                let _ = store.remove(profile_id, &file.stored_name);
+                rejected.push((name.clone(), PhotoRejection::Limit));
+            }
+            Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => {
+                let _ = store.remove(profile_id, &file.stored_name);
+                rejected.push((name.clone(), PhotoRejection::Duplicate));
+            }
+            Err(e) => {
+                let _ = store.remove(profile_id, &file.stored_name);
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok(AddOutcome { photos: added, rejected })
+}

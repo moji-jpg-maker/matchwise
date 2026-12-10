@@ -7,6 +7,9 @@ pub struct Update {
     pub update_id: i64,
     #[serde(default)]
     pub message: Option<Message>,
+    /// A post in a channel the bot is an admin of. Intake reads these from an allowlisted channel.
+    #[serde(default)]
+    pub channel_post: Option<Message>,
     #[serde(default)]
     pub callback_query: Option<CallbackQuery>,
 }
@@ -14,6 +17,9 @@ pub struct Update {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Message {
     pub message_id: i64,
+    /// When the message was posted, in unix seconds. The intake windows are measured by it.
+    #[serde(default)]
+    pub date: i64,
     #[serde(default)]
     pub from: Option<User>,
     pub chat: Chat,
@@ -33,6 +39,23 @@ pub struct Message {
     /// A phone number the person shared with the bot through a contact button.
     #[serde(default)]
     pub contact: Option<Contact>,
+    /// Where a forwarded message came from, when Telegram tells us.
+    #[serde(default)]
+    pub forward_origin: Option<ForwardOrigin>,
+}
+
+/// The origin of a forwarded message, as Telegram's `forward_origin` object.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForwardOrigin {
+    /// `channel`, `user` or `hidden_user`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub chat: Option<Chat>,
+    #[serde(default)]
+    pub message_id: Option<i64>,
+    #[serde(default)]
+    pub date: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,6 +169,10 @@ pub enum Reply {
     /// Send a profile's photos before an introduction card or preview. The worker resolves the ids against the
     /// photo table and the local store.
     SendPhotos { chat_id: i64, profile_id: String, photo_ids: Vec<String> },
+    /// An intake receipt: sent once and remembered (`queue_id`), then edited in place as the bundle advances.
+    Receipt { chat_id: i64, queue_id: i64, message_id: Option<i64>, text: String, keyboard: Option<Keyboard> },
+    /// A short-lived message (a revealed value) the worker records and a sweeper deletes after the delay.
+    Ephemeral { chat_id: i64, text: String, delete_after_secs: i64 },
 }
 
 impl Reply {

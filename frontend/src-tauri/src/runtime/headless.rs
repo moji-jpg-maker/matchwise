@@ -207,6 +207,13 @@ async fn admin(health: &Health, request: Request<Body>, path: &str, query: &str)
             Ok(spend) => json_response(StatusCode::OK, serde_json::to_value(spend).unwrap_or_default()),
             Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
         },
+        ("GET", "/v1/intake") => match crate::intake::repo::counts(&health.pool).await {
+            Ok(counts) => {
+                let calls_today = crate::intake::repo::calls_today(&health.pool).await.unwrap_or(0);
+                json_response(StatusCode::OK, serde_json::json!({"counts": counts, "calls_today": calls_today}))
+            }
+            Err(error) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
+        },
         ("GET", "/v1/runs") => {
             let limit = query
                 .split('&')
@@ -637,6 +644,42 @@ async fn daemon(options: Options) -> i32 {
             alerter.clone(),
         );
         staff_supervisor = Some(sup);
+
+        // Delete expired reveal messages now (a restart must not leave one on screen) and every minute after.
+        let sweep_pool = pool.clone();
+        let sweep_api = staff_api.clone();
+        let sweep_cancel = cancel.clone();
+        let _ = crate::staff::ephemeral::sweep(&sweep_pool, sweep_api.as_ref()).await;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = sweep_cancel.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let _ = crate::staff::ephemeral::sweep(&sweep_pool, sweep_api.as_ref()).await;
+            }
+        });
+    }
+
+    // Autonomous intake runs next to the agent when enabled. It shares the staff bot's API for forwarded photos
+    // and receipts; the export backlog needs no bot at all.
+    let intake_runtime = Arc::new(crate::intake::worker::IntakeRuntime::default());
+    if config.intake.enabled {
+        let staff_api: Option<Arc<dyn TelegramApi>> = staff.as_ref().map(|(api, _)| api.clone());
+        let deps = Arc::new(crate::intake::worker::WorkerDeps {
+            pool: pool.clone(),
+            store: crate::mm::photo_repo::PhotoStore::new(photos.clone()),
+            staff_api,
+            alerter: alerter.clone(),
+            config: crate::intake::worker::IntakeWorkerConfig {
+                concurrency: config.intake.concurrency,
+                model_calls_per_day: config.intake.model_calls_per_day,
+                max_attempts: config.intake.max_attempts,
+                ..Default::default()
+            },
+        });
+        intake_runtime.start(deps).await;
     }
 
     let monitor_pool = pool.clone();
@@ -682,6 +725,7 @@ async fn daemon(options: Options) -> i32 {
     if let Some(staff) = &staff_supervisor {
         staff.stop().await;
     }
+    intake_runtime.stop().await;
     agent.stop().await;
     let _ = manager.cleanup().await;
     log::info!("matchwise daemon stopped");

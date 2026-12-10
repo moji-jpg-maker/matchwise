@@ -163,6 +163,25 @@ impl Default for Autonomy {
     }
 }
 
+/// Autonomous intake: the live sources and the worker's own budget. Disabled unless `enabled` is set.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Intake {
+    pub enabled: bool,
+    /// Channels whose posts are read. The staff bot must be an admin of each.
+    pub channels: Vec<i64>,
+    pub concurrency: usize,
+    /// A separate daily model-call budget for intake extraction runs. 0 disables the cap.
+    pub model_calls_per_day: u32,
+    pub max_attempts: i64,
+}
+
+impl Default for Intake {
+    fn default() -> Self {
+        Self { enabled: false, channels: Vec::new(), concurrency: 2, model_calls_per_day: 5000, max_attempts: 3 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -171,6 +190,7 @@ pub struct RuntimeConfig {
     pub telegram: Telegram,
     pub autonomy: Autonomy,
     pub staff: Staff,
+    pub intake: Intake,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -749,6 +769,33 @@ impl RuntimeConfig {
                 "staff_members_ignored",
                 "[staff.members] is configured but no staff token is set; the staff bot stays off",
             ));
+        }
+
+        if self.intake.enabled {
+            if self.intake.concurrency == 0 {
+                issues.push(ConfigIssue::error("intake_concurrency_zero", "[intake].concurrency must be at least 1"));
+            }
+            if self.intake.max_attempts < 1 {
+                issues.push(ConfigIssue::error("intake_attempts_zero", "[intake].max_attempts must be at least 1"));
+            }
+            if self.intake.channels.iter().any(|id| *id == 0) {
+                issues.push(ConfigIssue::error("intake_channel_invalid", "[intake].channels must not contain a zero chat id"));
+            }
+            if !self.intake.channels.is_empty() && !staff_enabled {
+                issues.push(ConfigIssue::warning(
+                    "intake_channel_needs_staff",
+                    "[intake].channels is set but no staff bot token resolves; live channel posts cannot be read",
+                ));
+            }
+            // At L1 the AcceptExtraction step only suggests, so intake could never fill a profile on its own.
+            if let Ok(level) = self.level() {
+                if level < Level::L2Supervised {
+                    issues.push(ConfigIssue::warning(
+                        "intake_level_low",
+                        "[intake] is enabled but the autonomy level is below L2; intake would only suggest, not apply",
+                    ));
+                }
+            }
         }
 
         if let Err(error) = self.level() {
