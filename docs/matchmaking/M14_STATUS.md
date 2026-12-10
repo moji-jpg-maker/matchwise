@@ -116,3 +116,53 @@ after the extraction to `telegram/fields.rs`.
    each, and keep the autonomy level at L2 or higher with AI configured and consented.
 2. Stage with `packaging/deploy.sh`, then run `matchwise import-channel <export_dir> --dry-run` and a 200-post real
    import before the full backfill. The export directory must stay in place until the backlog is processed.
+
+## Phase 3 — Document intake
+
+**Built:**
+
+- **Source.** `SourceKind::Document` (`"document"`) joins forward, channel and export in the queue. The column is
+  free-form TEXT, so no migration was needed. `telegram::types::Document` gained `file_unique_id` (with a fallback to
+  `file_id` when Telegram omits it).
+- **Parsing (`intake/document.rs`).** A `.txt` or `.json` file sent to the staff bot is checked against a 2 MB limit
+  and UTF-8, a leading BOM is stripped, and the existing core parsers split it (`split_corpus` for `.txt`,
+  `parse_json_corpus` then `parse_entries` for `.json`). `classify` goes by extension first (case-insensitive), then
+  MIME type; anything else is refused. Malformed JSON is an error and writes nothing.
+- **Queueing.** Each entry becomes a `document` row with source key `doc:<file_unique_id>:<index>` (1-based, counted
+  before empty entries are dropped, stable across re-uploads). A real `# heading` is prepended to the text so the name
+  reaches extraction. Rows go through `insert_bundle`, so the same file again adds nothing and the same person in a
+  different file is skipped by text hash. `repo::batch_counts` and `repo::set_receipt_for_prefix` match rows with
+  `substr(source_key, 1, len(prefix))` rather than `LIKE`, because a file id may contain `_`.
+- **Staff bot.** `/batch` (Area::Intake, added to both roles' menus as "Upload a file") asks for a file and opens the
+  `batch_upload` flow. A non-image document sent with no flow open also goes to the batch handler; an image document
+  still goes to the Phase 2 photo path. The handler checks kind and declared size before downloading, re-checks the
+  real size, parses, enqueues, and audits `staff_batch_upload` (file id only, never contents).
+- **One summary.** `Reply::BatchReceipt` is sent once by the worker, which then points every row in the batch at it.
+  The summary shows queued, skipped (already seen), dropped (empty), truncated, done and failed, and notes that
+  processing waits while ops is paused or the AI gate is closed. For `document` rows the worker ignores the per-row
+  Created/Failed text and recomputes `batch_counts` in the chat's locale; a row that finishes before the message id is
+  saved edits nothing, and a later row corrects the counts.
+
+**Verified (unit/integration):** `.txt` with `---` separators and with blank-line blocks (one row per person, a
+`# Name` heading kept in the text); a `.json` array of strings; malformed and non-array JSON refused with no rows;
+over-2 MB and non-UTF-8 bytes refused with no rows and a BOM accepted; re-uploading the same file adds nothing and the
+same text under another file is skipped; empty entries dropped with source-key indexes unchanged; `batch_counts`
+matches only its own prefix when the uid contains `_`; a worker end-to-end run turns a document row into an active
+profile with no photo download attempted and the shared summary edited. Staff: `/batch` then a file gives one summary
+whose receipt id every row carries; a bare file is batched; a `.pdf` is refused; an over-2 MB declared size is refused
+without downloading; `/batch` is refused when intake is off; a matchmaker can use it; the audit row holds no text; and
+an image document with no flow open still goes to photo intake.
+
+**Rollout:**
+
+1. Deploy with `packaging/deploy.sh`.
+2. On staging, send a 3-entry `.txt` and a `.json` file to the staff bot, then upload the same file again to confirm
+   it adds nothing.
+
+**Live verification (2026-12-10, clean database):** `[intake] enabled = true` was missing from the deployed config, so
+`/batch` first answered "Intake is disabled." Adding the section and reloading fixed the bot, but the intake worker is
+only started at boot; a service restart is required after switching intake on. With the worker running: a real
+3-profile `.txt` queued 3 and finished 3 active profiles (names extracted from the template headings); a real
+3-profile `.json` from the matchmaker account queued 3 and finished 3; re-sending the same `.txt` queued 0 and
+reported 3 already seen, leaving the queue at 6 rows. Each batch shared one receipt message (ids 29 and 35), and every
+`staff_batch_upload` audit row carried only the file id (`detail = NULL`).

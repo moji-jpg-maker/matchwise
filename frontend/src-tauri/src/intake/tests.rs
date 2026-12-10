@@ -14,6 +14,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
 
 use super::import::import_channel;
+use super::document::{self, DocError, DocKind, MAX_DOCUMENT_BYTES};
 use super::live;
 use super::repo;
 use super::segment::{segment, ForwardOrigin, OriginKind, SegmentConfig, SourceKind, Unit};
@@ -715,4 +716,177 @@ async fn a_restart_mid_processing_resumes_without_a_second_profile() {
     let done = repo::get(&pool, queue_id).await.unwrap().unwrap();
     assert_eq!(done.status, "done");
     assert_eq!(done.profile_id.as_deref(), Some("existing"));
+}
+
+// ------------------------------------------------------------------ document intake
+
+async fn source_keys(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT source_key FROM mm_intake_queue ORDER BY source_key").fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_txt_file_queues_one_row_per_person_and_keeps_a_heading() {
+    let pool = test_pool().await;
+    let bytes = b"Sara, 30, Tehran\n---\n# Reza\nReza, 40, Shiraz\n---\nMina, 28, Yazd";
+    let parsed = document::parse_document(DocKind::Txt, bytes).unwrap();
+    let report = document::enqueue_document(&pool, -5, "uniq-txt", 1_000, parsed).await.unwrap();
+    assert_eq!(report.queued, 3);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(queued_total(&pool).await, 3);
+    let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM mm_intake_queue ORDER BY source_key").fetch_all(&pool).await.unwrap();
+    assert!(texts.iter().any(|t| t == "Reza\nReza, 40, Shiraz"), "the heading reaches the text: {texts:?}");
+    assert_eq!(source_keys(&pool).await, vec!["doc:uniq-txt:1", "doc:uniq-txt:2", "doc:uniq-txt:3"]);
+}
+
+#[tokio::test]
+async fn a_txt_file_with_blank_line_blocks_queues_one_row_per_person() {
+    let pool = test_pool().await;
+    let parsed = document::parse_document(DocKind::Txt, b"Sara, 30\n\nReza, 40\n\nMina, 28").unwrap();
+    let report = document::enqueue_document(&pool, -5, "uniq-blocks", 1_000, parsed).await.unwrap();
+    assert_eq!(report.queued, 3);
+    assert_eq!(queued_total(&pool).await, 3);
+}
+
+#[tokio::test]
+async fn a_json_array_of_strings_queues_one_row_per_item() {
+    let pool = test_pool().await;
+    let parsed = document::parse_document(DocKind::Json, br#"["Sara, 30", "Reza, 40"]"#).unwrap();
+    let report = document::enqueue_document(&pool, -5, "uniq-json", 1_000, parsed).await.unwrap();
+    assert_eq!(report.queued, 2);
+    assert_eq!(queued_total(&pool).await, 2);
+}
+
+#[tokio::test]
+async fn malformed_or_non_array_json_is_refused_and_writes_nothing() {
+    let pool = test_pool().await;
+    assert!(matches!(document::parse_document(DocKind::Json, b"[{\"oops\": true}"), Err(DocError::Invalid(_))));
+    assert!(matches!(document::parse_document(DocKind::Json, b"{\"not\": \"an array\"}"), Err(DocError::Invalid(_))));
+    assert_eq!(queued_total(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn an_oversized_or_non_utf8_file_is_refused_and_a_bom_is_accepted() {
+    let pool = test_pool().await;
+    let big = vec![b'a'; MAX_DOCUMENT_BYTES + 1];
+    assert_eq!(document::parse_document(DocKind::Txt, &big), Err(DocError::TooLarge));
+    assert_eq!(document::parse_document(DocKind::Txt, &[0xff, 0xfe, 0x00]), Err(DocError::NotUtf8));
+    assert_eq!(queued_total(&pool).await, 0);
+
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(b"Sara, 30");
+    let parsed = document::parse_document(DocKind::Txt, &with_bom).unwrap();
+    assert_eq!(parsed.entries[0].text, "Sara, 30", "the BOM is stripped");
+}
+
+#[tokio::test]
+async fn re_uploading_the_same_file_adds_nothing_and_a_different_file_with_same_text_is_skipped() {
+    let pool = test_pool().await;
+    let first = document::parse_document(DocKind::Txt, b"Sara, 30\n---\nReza, 40").unwrap();
+    let report = document::enqueue_document(&pool, -5, "same-uid", 1_000, first).await.unwrap();
+    assert_eq!(report.queued, 2);
+
+    let again = document::parse_document(DocKind::Txt, b"Sara, 30\n---\nReza, 40").unwrap();
+    let report = document::enqueue_document(&pool, -5, "same-uid", 1_000, again).await.unwrap();
+    assert_eq!(report.queued, 0);
+    assert_eq!(report.skipped, 2, "the same source keys are already queued");
+    assert_eq!(queued_total(&pool).await, 2);
+
+    let other = document::parse_document(DocKind::Txt, b"Sara, 30\n---\nReza, 40").unwrap();
+    let report = document::enqueue_document(&pool, -5, "other-uid", 1_000, other).await.unwrap();
+    assert_eq!(report.queued, 0);
+    assert_eq!(report.skipped, 2, "the same text under a different file is skipped by hash");
+    assert_eq!(queued_total(&pool).await, 2);
+}
+
+#[tokio::test]
+async fn empty_entries_are_dropped_and_source_indexes_stay_the_same() {
+    let pool = test_pool().await;
+    let parsed = document::parse_document(DocKind::Json, br#"["Sara, 30", "   ", "Reza, 40"]"#).unwrap();
+    assert_eq!(parsed.dropped.len(), 1);
+    let report = document::enqueue_document(&pool, -5, "drop-uid", 1_000, parsed).await.unwrap();
+    assert_eq!(report.queued, 2);
+    assert_eq!(report.dropped, 1);
+    assert_eq!(source_keys(&pool).await, vec!["doc:drop-uid:1", "doc:drop-uid:3"], "the drop does not renumber the rest");
+}
+
+#[tokio::test]
+async fn batch_counts_matches_only_its_own_prefix_even_when_the_uid_has_an_underscore() {
+    let pool = test_pool().await;
+    let a = document::parse_document(DocKind::Txt, b"Sara, 30").unwrap();
+    document::enqueue_document(&pool, -5, "a_b", 1_000, a).await.unwrap();
+    let b = document::parse_document(DocKind::Txt, b"Reza, 40").unwrap();
+    document::enqueue_document(&pool, -5, "aXb", 1_000, b).await.unwrap();
+
+    let counts = repo::batch_counts(&pool, "doc:a_b:").await.unwrap();
+    assert_eq!(counts.queued, 1, "the underscore is literal, not a LIKE wildcard");
+}
+
+struct NoDownloadApi {
+    downloads: Mutex<usize>,
+    edits: Mutex<Vec<(i64, i64, String)>>,
+}
+
+#[async_trait]
+impl TelegramApi for NoDownloadApi {
+    async fn get_me(&self) -> Result<BotInfo, TgError> {
+        Ok(BotInfo { id: 7, username: "staff_bot".into() })
+    }
+    async fn get_updates(&self, _o: i64, _t: u32) -> Result<Vec<crate::telegram::types::Update>, TgError> {
+        Ok(vec![])
+    }
+    async fn send_message(&self, _c: i64, _h: &str, _k: Option<&crate::telegram::types::Keyboard>) -> Result<i64, TgError> {
+        Ok(1)
+    }
+    async fn answer_callback(&self, _id: &str, _t: Option<&str>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn edit_markup(&self, _c: i64, _m: i64, _k: Option<&crate::telegram::types::Keyboard>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn set_commands(&self) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, _k: Option<&crate::telegram::types::Keyboard>) -> Result<(), TgError> {
+        self.edits.lock().unwrap().push((chat_id, message_id, html.to_string()));
+        Ok(())
+    }
+    async fn get_file(&self, _file_id: &str) -> Result<FileInfo, TgError> {
+        *self.downloads.lock().unwrap() += 1;
+        Err(TgError::BadRequest("a document row has no photos".into()))
+    }
+    async fn download_file(&self, _file: &FileInfo) -> Result<Vec<u8>, TgError> {
+        *self.downloads.lock().unwrap() += 1;
+        Err(TgError::BadRequest("a document row has no photos".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_document_row_becomes_an_active_profile_without_downloading_a_photo() {
+    let pool = worker_pool().await;
+    let api = Arc::new(NoDownloadApi { downloads: Mutex::new(0), edits: Mutex::new(Vec::new()) });
+    let deps = WorkerDeps {
+        pool: pool.clone(),
+        store: PhotoStore::new(std::env::temp_dir().join(format!("mm_intake_doc_{}", uuid::Uuid::new_v4()))),
+        staff_api: Some(api.clone()),
+        alerter: Arc::new(Alerter::new(pool.clone(), Arc::new(NoApi), vec![1], true, std::time::Duration::from_secs(3600))),
+        config: IntakeWorkerConfig { concurrency: 1, model_calls_per_day: 5000, max_attempts: 3, ..Default::default() },
+    };
+    crate::staff::state::set_locale(&pool, -5, matchmaking_core::Locale::En).await.unwrap();
+
+    let parsed = document::parse_document(DocKind::Txt, b"Sara is 30, lives in Tehran and works as a nurse.").unwrap();
+    let report = document::enqueue_document(&pool, -5, "doc-uid", 1_000, parsed).await.unwrap();
+    assert_eq!(report.queued, 1);
+    repo::set_receipt_for_prefix(&pool, &report.prefix, 700).await.unwrap();
+
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    worker::process_row_with(&deps, &row, &local_ai(), local_mode(), &ScriptedModel).await.unwrap();
+
+    let done = repo::get(&pool, row.id).await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+    let profile_id = done.profile_id.clone().expect("a profile was created");
+    let stored = MmRepository::get_profile(&pool, &profile_id).await.unwrap().unwrap();
+    assert_eq!(stored.status, "active");
+    assert_eq!(*api.downloads.lock().unwrap(), 0, "a document row has no photos to download");
+    let edits = api.edits.lock().unwrap();
+    assert!(edits.iter().any(|(_, id, text)| *id == 700 && text.contains("Done: 1")), "the shared summary is edited: {edits:?}");
 }

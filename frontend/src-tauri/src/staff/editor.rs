@@ -478,6 +478,16 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
             None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],
         },
         "profile_photo_add" => add_photo(pool, ctx, chat_id, loc, st, msg).await,
+        "batch_upload" => match msg.document {
+            Some(_) => {
+                let _ = super::state::clear_state(pool, chat_id).await;
+                super::batch::handle(pool, ctx, chat_id, loc, msg).await
+            }
+            None => vec![Reply::text(
+                chat_id,
+                loc.pick("Send a .txt or .json file, or /cancel.", "یک فایل .txt یا .json بفرستید یا /cancel را بزنید.").to_string(),
+            )],
+        },
         "leftover_edit" => match msg.text.as_deref() {
             Some(text) => leftover_edit_text(pool, chat_id, loc, st, text).await,
             None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],

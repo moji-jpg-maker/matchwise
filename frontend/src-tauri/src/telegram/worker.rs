@@ -394,7 +394,7 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     Ok(())
 }
 
-async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
+pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
     if let Reply::Menu { chat_id, message_id, text, keyboard } = reply {
         if let Some(id) = message_id {
             if let Err(e) = api.edit_message_text(*chat_id, *id, text, Some(keyboard)).await {
@@ -423,6 +423,15 @@ async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, 
                 }
                 Err(e) => log::warn!("could not send an intake receipt: {e}"),
             },
+        }
+        return;
+    }
+    if let Reply::BatchReceipt { chat_id, key_prefix, text } = reply {
+        match api.send_message(*chat_id, text, None).await {
+            Ok(id) => {
+                let _ = crate::intake::repo::set_receipt_for_prefix(pool, key_prefix, id).await;
+            }
+            Err(e) => log::warn!("could not send a batch summary: {e}"),
         }
         return;
     }

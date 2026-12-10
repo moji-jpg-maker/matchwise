@@ -82,6 +82,10 @@ pub struct PhotoSize {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Document {
     pub file_id: String,
+    /// A stable id for the file's contents, shared by every upload of the same file. Telegram may omit it; callers
+    /// fall back to `file_id`.
+    #[serde(default)]
+    pub file_unique_id: Option<String>,
     #[serde(default)]
     pub file_name: Option<String>,
     #[serde(default)]
@@ -171,6 +175,9 @@ pub enum Reply {
     SendPhotos { chat_id: i64, profile_id: String, photo_ids: Vec<String> },
     /// An intake receipt: sent once and remembered (`queue_id`), then edited in place as the bundle advances.
     Receipt { chat_id: i64, queue_id: i64, message_id: Option<i64>, text: String, keyboard: Option<Keyboard> },
+    /// The one summary message for a document batch. Sent by the worker, which then points every row in the batch
+    /// (`key_prefix`) at that message so later rows edit it in place.
+    BatchReceipt { chat_id: i64, key_prefix: String, text: String },
     /// A short-lived message (a revealed value) the worker records and a sweeper deletes after the delay.
     Ephemeral { chat_id: i64, text: String, delete_after_secs: i64 },
 }

@@ -60,19 +60,25 @@ async fn handle_message(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, msg:
     let loc = state::locale(pool, chat_id).await.map_err(err)?;
     let text = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let is_command = text.map(|t| t.starts_with('/')).unwrap_or(false);
-    let has_image = msg.photo.is_some()
-        || msg
-            .document
-            .as_ref()
-            .and_then(|d| d.mime_type.as_deref())
-            .map(|mime| mime.starts_with("image/"))
-            .unwrap_or(false);
-    if !is_command && (text.is_some() || has_image) {
+    let is_image_document = msg
+        .document
+        .as_ref()
+        .and_then(|d| d.mime_type.as_deref())
+        .map(|mime| mime.starts_with("image/"))
+        .unwrap_or(false);
+    let has_image = msg.photo.is_some() || is_image_document;
+    let has_document = msg.document.is_some() && !is_image_document;
+    if !is_command && (text.is_some() || has_image || has_document) {
         // An open editor flow takes the message; otherwise a forwarded message is intake when it is switched on.
         let active = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.state);
         match active {
             Some(st) => return Ok(super::editor::handle_input(pool, ctx, chat_id, loc, &st, msg).await),
-            None if staff.intake_enabled() => return crate::intake::live::collect_staff_message(pool, chat_id, msg).await,
+            None if staff.intake_enabled() => {
+                if has_document {
+                    return Ok(super::batch::handle(pool, ctx, chat_id, loc, msg).await);
+                }
+                return crate::intake::live::collect_staff_message(pool, chat_id, msg).await;
+            }
             None => return show_home(pool, chat_id, role, loc).await,
         }
     }
@@ -96,8 +102,28 @@ async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_
         "ops" => show_ops(pool, staff, ctx, chat_id, role, loc, &arg).await,
         "intake" => show_intake(pool, chat_id, loc).await,
         "find" => show_find(pool, chat_id, loc, &arg).await,
+        "batch" => start_batch(pool, staff, chat_id, role, loc).await,
         _ => show_home(pool, chat_id, role, loc).await,
     }
+}
+
+async fn start_batch(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, role: Role, loc: Locale) -> R {
+    if !can(role, Area::Intake) {
+        return Ok(vec![Reply::text(chat_id, render::not_permitted(loc))]);
+    }
+    if !staff.intake_enabled() {
+        return Ok(vec![Reply::text(chat_id, intake_disabled(loc))]);
+    }
+    state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "batch_upload"}))).await.map_err(err)?;
+    Ok(vec![Reply::text(chat_id, ask_batch_file(loc))])
+}
+
+fn intake_disabled(loc: Locale) -> String {
+    loc.pick("Intake is disabled.", "ورودی غیرفعال است.").to_string()
+}
+
+fn ask_batch_file(loc: Locale) -> String {
+    loc.pick("Send a .txt or .json file.", "یک فایل .txt یا .json بفرستید.").to_string()
 }
 
 async fn show_intake(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
@@ -385,6 +411,7 @@ pub async fn push_scoped_commands(staff: &StaffRuntime) {
                 ("start", "Home menu"),
                 ("ops", "Operation"),
                 ("intake", "Intake"),
+                ("batch", "Upload a file"),
                 ("find", "Find a profile"),
                 ("language", "Language"),
                 ("cancel", "Clear"),
@@ -392,6 +419,7 @@ pub async fn push_scoped_commands(staff: &StaffRuntime) {
             Role::Matchmaker => &[
                 ("start", "Home menu"),
                 ("intake", "Intake"),
+                ("batch", "Upload a file"),
                 ("find", "Find a profile"),
                 ("language", "Language"),
                 ("cancel", "Clear"),

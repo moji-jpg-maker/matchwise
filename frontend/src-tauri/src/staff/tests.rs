@@ -29,6 +29,8 @@ struct FakeApi {
     commands: Mutex<Vec<(i64, Vec<(String, String)>)>>,
     cleared_default: Mutex<u32>,
     deleted: Mutex<Vec<(i64, i64)>>,
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+    downloads: Mutex<usize>,
 }
 
 #[async_trait]
@@ -72,11 +74,18 @@ impl TelegramApi for FakeApi {
         self.deleted.lock().unwrap().push((chat_id, message_id));
         Ok(())
     }
-    async fn get_file(&self, _file_id: &str) -> Result<FileInfo, TgError> {
-        Err(TgError::BadRequest("none".into()))
+    async fn get_file(&self, file_id: &str) -> Result<FileInfo, TgError> {
+        match self.files.lock().unwrap().get(file_id) {
+            Some(bytes) => Ok(FileInfo { file_id: file_id.into(), file_path: format!("files/{file_id}"), file_size: Some(bytes.len() as i64) }),
+            None => Err(TgError::BadRequest("none".into())),
+        }
     }
-    async fn download_file(&self, _file: &FileInfo) -> Result<Vec<u8>, TgError> {
-        Err(TgError::BadRequest("none".into()))
+    async fn download_file(&self, file: &FileInfo) -> Result<Vec<u8>, TgError> {
+        *self.downloads.lock().unwrap() += 1;
+        match self.files.lock().unwrap().get(&file.file_id) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => Err(TgError::BadRequest("none".into())),
+        }
     }
 }
 
@@ -456,6 +465,183 @@ async fn a_leftover_suggestion_can_be_edited_and_accepted() {
     let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(stored.profile.fields.get("city").unwrap().value, Value::Text("Shiraz".into()));
     assert_eq!(stored.profile.fields.get("city").unwrap().source, Provenance::Matchmaker);
+}
+
+// ------------------------------------------------------------------ document intake
+
+fn runtime_with_intake(members: Vec<Member>, enabled: bool) -> (Arc<StaffRuntime>, Arc<FakeApi>) {
+    let api = Arc::new(FakeApi::default());
+    let mut config = crate::runtime::config::RuntimeConfig::default();
+    config.intake.enabled = enabled;
+    let reload = ReloadContext {
+        config: Arc::new(Mutex::new(config)),
+        config_path: None,
+        token: None,
+        env: BTreeMap::new(),
+    };
+    let rt = Arc::new(StaffRuntime::new(api.clone(), members, Some(reload)));
+    (rt, api)
+}
+
+fn doc_msg(update_id: i64, chat: i64, file_id: &str, file_name: Option<&str>, mime: Option<&str>, size: Option<i64>) -> Update {
+    let mut document = json!({"file_id": file_id, "file_unique_id": format!("uniq-{file_id}")});
+    if let Some(name) = file_name {
+        document["file_name"] = json!(name);
+    }
+    if let Some(mime) = mime {
+        document["mime_type"] = json!(mime);
+    }
+    if let Some(size) = size {
+        document["file_size"] = json!(size);
+    }
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 10,
+            "date": 1000,
+            "from": {"id": chat, "is_bot": false},
+            "chat": {"id": chat, "type": "private"},
+            "document": document
+        }
+    }))
+    .unwrap()
+}
+
+fn batch_receipts(replies: &[Reply]) -> Vec<(i64, String)> {
+    replies
+        .iter()
+        .filter_map(|r| match r {
+            Reply::BatchReceipt { chat_id, key_prefix, .. } => Some((*chat_id, key_prefix.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn batch_then_a_file_gives_one_summary_and_the_rows_carry_its_receipt() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    api.files.lock().unwrap().insert("f1".into(), b"Sara, 30\n---\nReza, 40".to_vec());
+
+    let ask = handle_update(&pool, &msg(1, 1, "/batch"), &ctx).await.unwrap();
+    assert!(texts(&ask).contains("Send a .txt or .json file"), "{}", texts(&ask));
+
+    let replies = handle_update(&pool, &doc_msg(2, 1, "f1", Some("people.txt"), Some("text/plain"), Some(19)), &ctx).await.unwrap();
+    let receipts = batch_receipts(&replies);
+    assert_eq!(receipts.len(), 1, "one summary for the whole file");
+    assert_eq!(receipts[0].1, "doc:uniq-f1:");
+
+    // Deliver the summary the way the worker does, then check every row points at it.
+    for reply in &replies {
+        crate::telegram::worker::deliver_reply(&pool, api.as_ref(), reply, &ctx).await;
+    }
+    let ids: Vec<Option<i64>> = sqlx::query_scalar("SELECT receipt_message_id FROM mm_intake_queue ORDER BY source_key").fetch_all(&pool).await.unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| id.is_some() && id == &ids[0]), "every row in the batch shares the summary: {ids:?}");
+}
+
+#[tokio::test]
+async fn a_file_sent_with_no_flow_open_is_batched() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    api.files.lock().unwrap().insert("f2".into(), br#"["Sara, 30", "Reza, 40"]"#.to_vec());
+
+    let replies = handle_update(&pool, &doc_msg(1, 1, "f2", Some("people.json"), Some("application/json"), Some(20)), &ctx).await.unwrap();
+    assert_eq!(batch_receipts(&replies).len(), 1);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_intake_queue").fetch_one(&pool).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_pdf_is_refused() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    api.files.lock().unwrap().insert("f3".into(), b"%PDF".to_vec());
+
+    let replies = handle_update(&pool, &doc_msg(1, 1, "f3", Some("people.pdf"), Some("application/pdf"), Some(4)), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Only .txt or .json files"), "{}", texts(&replies));
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_intake_queue").fetch_one(&pool).await.unwrap(), 0);
+    assert_eq!(*api.downloads.lock().unwrap(), 0, "a refused kind is never downloaded");
+}
+
+#[tokio::test]
+async fn a_file_over_two_megabytes_is_refused_without_downloading() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    let replies = handle_update(
+        &pool,
+        &doc_msg(1, 1, "f4", Some("big.txt"), Some("text/plain"), Some(crate::intake::document::MAX_DOCUMENT_BYTES as i64 + 1)),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(texts(&replies).contains("larger than 2 MB"), "{}", texts(&replies));
+    assert_eq!(*api.downloads.lock().unwrap(), 0, "the declared size is checked before downloading");
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_intake_queue").fetch_one(&pool).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn batch_is_refused_when_intake_is_off() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], false);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    let replies = handle_update(&pool, &msg(1, 1, "/batch"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Intake is disabled"), "{}", texts(&replies));
+    let state = crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state);
+    assert!(state.is_none(), "no flow is opened when intake is off");
+}
+
+#[tokio::test]
+async fn a_matchmaker_can_use_batch() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![matchmaker(2)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 2).await;
+
+    let replies = handle_update(&pool, &msg(1, 2, "/batch"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Send a .txt or .json file"), "{}", texts(&replies));
+}
+
+#[tokio::test]
+async fn the_batch_audit_holds_no_text() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    api.files.lock().unwrap().insert("f5".into(), b"Sara, 30, secret phone +989121234567".to_vec());
+
+    handle_update(&pool, &doc_msg(1, 1, "f5", Some("people.txt"), Some("text/plain"), Some(40)), &ctx).await.unwrap();
+    let (action, entity, entity_id, detail): (String, String, String, Option<String>) =
+        sqlx::query_as("SELECT action, entity, entity_id, detail FROM mm_audit_log WHERE action='staff_batch_upload'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(action, "staff_batch_upload");
+    assert_eq!(entity, "intake");
+    assert_eq!(entity_id, "uniq-f5");
+    assert!(detail.is_none(), "the audit records the file id, never its contents");
+}
+
+#[tokio::test]
+async fn an_image_document_with_no_flow_open_still_goes_to_photo_intake() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    let replies = handle_update(&pool, &doc_msg(1, 1, "img", Some("photo.png"), Some("image/png"), Some(100)), &ctx).await.unwrap();
+    assert!(batch_receipts(&replies).is_empty(), "an image is not a batch");
+    assert!(replies.iter().any(|r| matches!(r, Reply::Receipt { .. })), "the image is collected as a photo: {replies:?}");
 }
 
 #[tokio::test]

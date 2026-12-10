@@ -2,6 +2,7 @@
 //! Telegram Desktop export importer. Tauri-free: every function takes a `SqlitePool`.
 
 pub mod segment;
+pub mod document;
 pub mod export;
 pub mod repo;
 pub mod receipt;

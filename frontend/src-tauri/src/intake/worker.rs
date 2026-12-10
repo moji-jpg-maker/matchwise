@@ -315,5 +315,17 @@ async fn edit_receipt(deps: &WorkerDeps, row: &QueueRow, text: &str, keyboard: O
     let (Some(api), Some(chat_id), Some(message_id)) = (deps.staff_api.as_ref(), row.chat_id, row.receipt_message_id) else {
         return;
     };
+    // A document batch shares one summary message. Recompute the whole batch's counts rather than showing this
+    // row's own Created or Failed text, so the summary always reflects every entry in the file.
+    if row.source_kind == SourceKind::Document.as_str() {
+        let Some(prefix) = row.source_key.rsplit_once(':').map(|(head, _)| format!("{head}:")) else {
+            return;
+        };
+        let Ok(counts) = repo::batch_counts(&deps.pool, &prefix).await else { return };
+        let locale = crate::staff::state::locale(&deps.pool, chat_id).await.unwrap_or(Locale::Fa);
+        let summary = receipt::batch_text(locale, receipt::BatchView::Counts(&counts));
+        receipt::edit(api.as_ref(), chat_id, message_id, &summary, None).await;
+        return;
+    }
     receipt::edit(api.as_ref(), chat_id, message_id, text, keyboard).await;
 }

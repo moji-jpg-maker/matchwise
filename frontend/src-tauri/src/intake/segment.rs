@@ -29,6 +29,7 @@ pub enum SourceKind {
     Forward,
     Channel,
     Export,
+    Document,
 }
 
 impl SourceKind {
@@ -37,6 +38,7 @@ impl SourceKind {
             SourceKind::Forward => "forward",
             SourceKind::Channel => "channel",
             SourceKind::Export => "export",
+            SourceKind::Document => "document",
         }
     }
 
@@ -45,6 +47,7 @@ impl SourceKind {
             "forward" => Some(SourceKind::Forward),
             "channel" => Some(SourceKind::Channel),
             "export" => Some(SourceKind::Export),
+            "document" => Some(SourceKind::Document),
             _ => None,
         }
     }
@@ -162,7 +165,7 @@ fn forward_key(chat_id: i64, message_id: i64) -> String {
 /// bundle at a time instead of running the whole segmenter.
 pub fn source_key_for(cfg: &SegmentConfig, unit: &Unit) -> String {
     match cfg.source {
-        SourceKind::Channel | SourceKind::Export => {
+        SourceKind::Channel | SourceKind::Export | SourceKind::Document => {
             channel_key(cfg.channel_id.unwrap_or(cfg.chat_id), unit.message_id)
         }
         SourceKind::Forward => match &unit.origin {
@@ -286,13 +289,13 @@ impl Builder {
         }
         match cfg.source {
             SourceKind::Forward => eff - self.last_eff <= cfg.bundle_quiet_secs,
-            SourceKind::Channel | SourceKind::Export => eff - self.first_eff <= cfg.bundle_window_secs,
+            SourceKind::Channel | SourceKind::Export | SourceKind::Document => eff - self.first_eff <= cfg.bundle_window_secs,
         }
     }
 
     fn finish(self) -> Bundle {
         let source_key = match self.source {
-            SourceKind::Channel | SourceKind::Export => {
+            SourceKind::Channel | SourceKind::Export | SourceKind::Document => {
                 channel_key(self.channel_id.unwrap_or(self.chat_id), self.first_message_id)
             }
             SourceKind::Forward => match &self.first_origin {

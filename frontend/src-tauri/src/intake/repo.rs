@@ -409,6 +409,50 @@ pub async fn set_receipt(pool: &SqlitePool, id: i64, message_id: i64) -> Result<
     Ok(())
 }
 
+/// Point every row whose `source_key` starts with `key_prefix` at one shared receipt message.
+pub async fn set_receipt_for_prefix(pool: &SqlitePool, key_prefix: &str, message_id: i64) -> Result<(), String> {
+    let len = key_prefix.chars().count() as i64;
+    sqlx::query("UPDATE mm_intake_queue SET receipt_message_id=?, updated_at=? WHERE org_id=? AND substr(source_key, 1, ?) = ?")
+        .bind(message_id)
+        .bind(now())
+        .bind(ORG)
+        .bind(len)
+        .bind(key_prefix)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Counts by status for the rows that share a source-key prefix. Uses `substr` rather than `LIKE`, because a file id
+/// may contain `_`, which `LIKE` treats as a wildcard.
+pub async fn batch_counts(pool: &SqlitePool, key_prefix: &str) -> Result<IntakeCounts, String> {
+    let len = key_prefix.chars().count() as i64;
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT status, COUNT(*) FROM mm_intake_queue WHERE org_id=? AND substr(source_key, 1, ?) = ? GROUP BY status",
+    )
+    .bind(ORG)
+    .bind(len)
+    .bind(key_prefix)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut counts = IntakeCounts::default();
+    for (status, n) in rows {
+        match status.as_str() {
+            "collecting" => counts.collecting = n,
+            "queued" => counts.queued = n,
+            "processing" => counts.processing = n,
+            "done" => counts.done = n,
+            "failed" => counts.failed = n,
+            "orphan" => counts.orphan = n,
+            "duplicate" => counts.duplicate = n,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
 /// Counts by status.
 pub async fn counts(pool: &SqlitePool) -> Result<IntakeCounts, String> {
     let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, COUNT(*) FROM mm_intake_queue WHERE org_id=? GROUP BY status")

@@ -61,7 +61,7 @@ fn within(row: &repo::QueueRow, eff: i64, cfg: &SegmentConfig) -> bool {
     }
     match cfg.source {
         SourceKind::Forward => eff - row.last_at <= cfg.bundle_quiet_secs,
-        SourceKind::Channel | SourceKind::Export => eff - row.first_at <= cfg.bundle_window_secs,
+        SourceKind::Channel | SourceKind::Export | SourceKind::Document => eff - row.first_at <= cfg.bundle_window_secs,
     }
 }
 

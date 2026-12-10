@@ -3,6 +3,7 @@
 //! stored profile values, names, scores or identifiers.
 
 pub mod access;
+pub(crate) mod batch;
 pub(crate) mod editor;
 pub mod ephemeral;
 pub mod engine;
