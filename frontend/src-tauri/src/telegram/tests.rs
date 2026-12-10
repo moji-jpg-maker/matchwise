@@ -2113,7 +2113,7 @@ impl TelegramApi for ScriptApi {
 }
 
 fn ctx(admin: i64) -> Ctx {
-    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store() }
+    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store(), bot: crate::telegram::repo::Bot::Candidate, staff: None }
 }
 
 fn outbox_store() -> PhotoStore {
@@ -2141,6 +2141,10 @@ fn fast(admin: i64) -> SupervisorConfig {
     c.watch_interval = Duration::from_millis(10);
     c.check_interval = Duration::from_millis(10);
     c
+}
+
+fn test_alerter(pool: &SqlitePool, api: Arc<ScriptApi>, chat: i64) -> Arc<super::alerts::Alerter> {
+    Arc::new(super::alerts::Alerter::new(pool.clone(), api, vec![chat], true, Duration::from_secs(3600)))
 }
 
 #[test]
@@ -2172,6 +2176,48 @@ async fn an_update_claimed_but_never_finished_is_retried_then_set_aside() {
     assert_eq!(repo::claim_update(&pool, 8).await.unwrap(), repo::Claim::Fresh);
     repo::finish_update(&pool, 8).await.unwrap();
     assert_eq!(repo::claim_update(&pool, 8).await.unwrap(), repo::Claim::Done);
+}
+
+#[tokio::test]
+async fn each_bot_keeps_its_own_ledger_and_outbox() {
+    let pool = test_pool().await;
+    // The same update id from both bots is two separate ledger rows, each handled once.
+    assert_eq!(repo::claim_update_bot(&pool, repo::Bot::Candidate, 42).await.unwrap(), repo::Claim::Fresh);
+    assert_eq!(repo::claim_update_bot(&pool, repo::Bot::Staff, 42).await.unwrap(), repo::Claim::Fresh);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_telegram_updates WHERE update_id = 42").fetch_one(&pool).await.unwrap();
+    assert_eq!(rows, 2);
+    repo::finish_update_bot(&pool, repo::Bot::Candidate, 42).await.unwrap();
+    repo::finish_update_bot(&pool, repo::Bot::Staff, 42).await.unwrap();
+    assert_eq!(repo::claim_update_bot(&pool, repo::Bot::Candidate, 42).await.unwrap(), repo::Claim::Done);
+    assert_eq!(repo::claim_update_bot(&pool, repo::Bot::Staff, 42).await.unwrap(), repo::Claim::Done);
+
+    // The last handled id is tracked per bot.
+    repo::set_last_update_id_bot(&pool, repo::Bot::Candidate, 7).await.unwrap();
+    repo::set_last_update_id_bot(&pool, repo::Bot::Staff, 9).await.unwrap();
+    assert_eq!(repo::last_update_id_bot(&pool, repo::Bot::Candidate).await.unwrap(), 7);
+    assert_eq!(repo::last_update_id_bot(&pool, repo::Bot::Staff).await.unwrap(), 9);
+
+    // A staff outbox row carries a chat and no profile, and only the staff bot sees it.
+    let id = repo::enqueue_staff(&pool, 321, "digest", "hello", None).await.unwrap();
+    let staff_due = repo::due_bot(&pool, repo::Bot::Staff, 10).await.unwrap();
+    assert!(staff_due.iter().any(|r| r.id == id && r.chat_id == Some(321) && r.profile_id.is_none()), "{staff_due:?}");
+    assert!(repo::due_bot(&pool, repo::Bot::Candidate, 10).await.unwrap().iter().all(|r| r.id != id));
+
+    // The schema refuses a staff row without a chat.
+    let bad = sqlx::query("INSERT INTO mm_outbox (bot, kind, text, status, attempts, next_attempt_at, created_at, actor) VALUES ('staff','x','y','pending',0,'2000-01-01T00:00:00+00:00','2000-01-01T00:00:00+00:00','system')").execute(&pool).await;
+    assert!(bad.is_err(), "a staff outbox row needs a chat_id");
+}
+
+#[tokio::test]
+async fn the_candidate_admin_fallback_is_off_when_staff_is_on() {
+    let pool = test_pool().await;
+    let api = ScriptApi::default();
+    // With the staff bot on, the daemon gives the candidate bot admin_chat_id 0, so the legacy /ops intercept never fires.
+    let c = ctx(0);
+    super::worker::process_update(&pool, &api, numbered(700, 900, "/ops pause"), &c).await.unwrap();
+    assert!(!crate::mm::autonomy_repo::AutonomyRepo::load_policy(&pool).await.unwrap().paused);
+    let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_audit_log WHERE actor='operator' AND action='agent_paused'").fetch_one(&pool).await.unwrap();
+    assert_eq!(audited, 0);
 }
 
 #[tokio::test]
@@ -2231,7 +2277,8 @@ async fn the_supervisor_restarts_after_a_failed_start_and_reaches_running() {
     let pool = test_pool().await;
     let api = Arc::new(ScriptApi::default());
     api.me.lock().unwrap().extend([Err(TgError::Network("down".into())), Err(TgError::Network("down".into()))]);
-    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup"), fast(0));
+    let alerter = test_alerter(&pool, api.clone(), 0);
+    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup"), fast(0), alerter);
     wait_for("running", || sup.state() == SupState::Running).await;
     sup.stop().await;
     assert_eq!(sup.state(), SupState::Stopped);
@@ -2242,7 +2289,8 @@ async fn the_supervisor_restarts_a_worker_that_died_and_alerts_once_for_a_confli
     let pool = test_pool().await;
     let api = Arc::new(ScriptApi::default());
     api.polls.lock().unwrap().push(Err(TgError::Conflict));
-    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup2"), fast(900));
+    let alerter = test_alerter(&pool, api.clone(), 900);
+    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup2"), fast(900), alerter);
     wait_for("conflict alert", || api.sent.lock().unwrap().iter().any(|(c, t)| *c == 900 && t.contains("polling this bot"))).await;
     assert_eq!(sup.runtime().status().conflicts, 1);
     sup.stop().await;
@@ -2255,7 +2303,8 @@ async fn a_revoked_token_is_fatal_and_alerts_exactly_once() {
     let pool = test_pool().await;
     let api = Arc::new(ScriptApi::default());
     api.polls.lock().unwrap().push(Err(TgError::Unauthorized));
-    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup3"), fast(900));
+    let alerter = test_alerter(&pool, api.clone(), 900);
+    let sup = Supervisor::spawn(pool, api.clone(), std::env::temp_dir().join("mm_photos_sup3"), fast(900), alerter);
     wait_for("fatal", || sup.state() == SupState::Fatal).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let alerts = api.sent.lock().unwrap().iter().filter(|(c, t)| *c == 900 && t.contains("rejected the bot token")).count();

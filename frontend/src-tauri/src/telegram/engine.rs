@@ -43,7 +43,7 @@ pub async fn handle_update(pool: &SqlitePool, update: Update) -> R {
 }
 
 /// "/start abc" -> ("start", "abc"); "/help@MyBot" -> ("help", "").
-pub(super) fn parse_command(text: &str) -> Option<(String, String)> {
+pub(crate) fn parse_command(text: &str) -> Option<(String, String)> {
     let rest = text.strip_prefix('/')?;
     let (cmd, arg) = match rest.split_once(char::is_whitespace) {
         Some((c, a)) => (c, a.trim()),

@@ -241,7 +241,12 @@ async fn require_match(pool: &SqlitePool, id: &str, locale: Locale) -> Result<Ma
 /// Find the record for a pair of people, if one exists.
 #[tauri::command]
 pub async fn mm_find_match_record(state: State<'_, AppState>, profile_a: String, profile_b: String) -> Result<Option<String>, String> {
-    Ok(MatchRepo::find_by_pair(state.db_manager.pool(), &profile_a, &profile_b).await.map_err(err)?.map(|m| m.id))
+    find_match_record(state.db_manager.pool(), profile_a, profile_b).await
+}
+
+/// The body of [`mm_find_match_record`], over a pool.
+pub(crate) async fn find_match_record(pool: &SqlitePool, profile_a: String, profile_b: String) -> Result<Option<String>, String> {
+    Ok(MatchRepo::find_by_pair(pool, &profile_a, &profile_b).await.map_err(err)?.map(|m| m.id))
 }
 
 /// Start tracking a pair. The pair is scored now and that score is kept as the first snapshot (the record of why
@@ -256,7 +261,18 @@ pub async fn mm_create_match(
     source_profile: Option<String>,
     locale: Option<String>,
 ) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    create_match(state.db_manager.pool(), profile_a, profile_b, rule_set_id, source_profile, locale).await
+}
+
+/// The body of [`mm_create_match`], over a pool.
+pub(crate) async fn create_match(
+    pool: &SqlitePool,
+    profile_a: String,
+    profile_b: String,
+    rule_set_id: String,
+    source_profile: Option<String>,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     let id = create_match_as(pool, &profile_a, &profile_b, &rule_set_id, source_profile.as_deref(), locale_of(&locale), matchmaking_core::autonomy::Actor::Matchmaker).await?;
     detail(pool, &id, locale_of(&locale)).await
 }
@@ -333,7 +349,17 @@ pub async fn mm_list_matches(
     include_finished: Option<bool>,
     include_hidden: Option<bool>,
 ) -> Result<Vec<MatchSummary>, String> {
-    let pool = state.db_manager.pool();
+    list_matches(state.db_manager.pool(), status, profile_id, include_finished, include_hidden).await
+}
+
+/// The body of [`mm_list_matches`], over a pool.
+pub(crate) async fn list_matches(
+    pool: &SqlitePool,
+    status: Option<MatchStatus>,
+    profile_id: Option<String>,
+    include_finished: Option<bool>,
+    include_hidden: Option<bool>,
+) -> Result<Vec<MatchSummary>, String> {
     let names: BTreeMap<String, Option<String>> = MmRepository::list_profiles(pool, true)
         .await
         .map_err(err)?
@@ -367,12 +393,22 @@ pub async fn mm_list_matches(
 /// Number of visible matches per status (for the pipeline tabs).
 #[tauri::command]
 pub async fn mm_match_counts(state: State<'_, AppState>) -> Result<BTreeMap<String, i64>, String> {
-    MatchRepo::counts(state.db_manager.pool()).await.map_err(err)
+    match_counts(state.db_manager.pool()).await
+}
+
+/// The body of [`mm_match_counts`], over a pool.
+pub(crate) async fn match_counts(pool: &SqlitePool) -> Result<BTreeMap<String, i64>, String> {
+    MatchRepo::counts(pool).await.map_err(err)
 }
 
 #[tauri::command]
 pub async fn mm_get_match(state: State<'_, AppState>, id: String, locale: Option<String>) -> Result<MatchDetail, String> {
-    detail(state.db_manager.pool(), &id, locale_of(&locale)).await
+    get_match(state.db_manager.pool(), id, locale).await
+}
+
+/// The body of [`mm_get_match`], over a pool.
+pub(crate) async fn get_match(pool: &SqlitePool, id: String, locale: Option<String>) -> Result<MatchDetail, String> {
+    detail(pool, &id, locale_of(&locale)).await
 }
 
 /// Move a match along its lifecycle. Approving or recommending a pair the rules exclude needs `override_reason`;
@@ -387,7 +423,19 @@ pub async fn mm_transition_match(
     outcome: Option<Outcome>,
     locale: Option<String>,
 ) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    transition_match(state.db_manager.pool(), id, to_status, reason, override_reason, outcome, locale).await
+}
+
+/// The body of [`mm_transition_match`], over a pool.
+pub(crate) async fn transition_match(
+    pool: &SqlitePool,
+    id: String,
+    to_status: MatchStatus,
+    reason: Option<String>,
+    override_reason: Option<String>,
+    outcome: Option<Outcome>,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     transition_match_as(pool, Actor::Matchmaker, &id, to_status, reason, override_reason, outcome, locale_of(&locale)).await?;
     detail(pool, &id, locale_of(&locale)).await
 }
@@ -443,7 +491,11 @@ pub(crate) async fn check_transition_as(
 /// Human undo restores the status and prior override metadata of the last agent recommendation/review.
 #[tauri::command]
 pub async fn agent_undo_transition(state: State<'_, AppState>, event_id: i64, locale: Option<String>) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    agent_undo_transition_cmd(state.db_manager.pool(), event_id, locale).await
+}
+
+/// The body of [`agent_undo_transition`], over a pool.
+pub(crate) async fn agent_undo_transition_cmd(pool: &SqlitePool, event_id: i64, locale: Option<String>) -> Result<MatchDetail, String> {
     let language = locale_of(&locale);
     let id = undo_transition(pool, event_id, language).await?;
     detail(pool, &id, language).await
@@ -488,7 +540,17 @@ pub(crate) async fn set_response_inner(pool: &SqlitePool, id: &str, side: &str, 
 /// Record whether a person is interested in the introduction. Two "yes" answers advance the match; a "no" ends it.
 #[tauri::command]
 pub async fn mm_set_response(state: State<'_, AppState>, id: String, side: String, response: Interest, locale: Option<String>) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    set_response(state.db_manager.pool(), id, side, response, locale).await
+}
+
+/// The body of [`mm_set_response`], over a pool.
+pub(crate) async fn set_response(
+    pool: &SqlitePool,
+    id: String,
+    side: String,
+    response: Interest,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     set_response_inner(pool, &id, &side, response, locale_of(&locale)).await?;
     detail(pool, &id, locale_of(&locale)).await
 }
@@ -496,7 +558,16 @@ pub async fn mm_set_response(state: State<'_, AppState>, id: String, side: Strin
 /// Record what happened (first conversation, first meeting, relationship formed, ...). This is the label later learning uses.
 #[tauri::command]
 pub async fn mm_record_outcome(state: State<'_, AppState>, id: String, outcome: Outcome, locale: Option<String>) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    record_outcome(state.db_manager.pool(), id, outcome, locale).await
+}
+
+/// The body of [`mm_record_outcome`], over a pool.
+pub(crate) async fn record_outcome(
+    pool: &SqlitePool,
+    id: String,
+    outcome: Outcome,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     let m = require_match(pool, &id, locale_of(&locale)).await?;
     if !can_record_outcome(m.status) {
         return Err(locale_of(&locale)
@@ -514,7 +585,16 @@ pub async fn mm_record_outcome(state: State<'_, AppState>, id: String, outcome: 
 /// Mark that more information is needed (with what is needed), or clear the hold with `reason = None`.
 #[tauri::command]
 pub async fn mm_set_match_hold(state: State<'_, AppState>, id: String, reason: Option<String>, locale: Option<String>) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    set_match_hold(state.db_manager.pool(), id, reason, locale).await
+}
+
+/// The body of [`mm_set_match_hold`], over a pool.
+pub(crate) async fn set_match_hold(
+    pool: &SqlitePool,
+    id: String,
+    reason: Option<String>,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     let m = require_match(pool, &id, locale_of(&locale)).await?;
     let reason = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     validate_text_for(locale_of(&locale).pick("The request", "درخواست"), &reason, locale_of(&locale))?;
@@ -528,7 +608,16 @@ pub async fn mm_set_match_hold(state: State<'_, AppState>, id: String, reason: O
 
 #[tauri::command]
 pub async fn mm_add_match_note(state: State<'_, AppState>, id: String, text: String, locale: Option<String>) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    add_match_note(state.db_manager.pool(), id, text, locale).await
+}
+
+/// The body of [`mm_add_match_note`], over a pool.
+pub(crate) async fn add_match_note(
+    pool: &SqlitePool,
+    id: String,
+    text: String,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     add_match_note_as(pool, Actor::Matchmaker, &id, &text, locale_of(&locale)).await?;
     detail(pool, &id, locale_of(&locale)).await
 }
@@ -548,7 +637,16 @@ pub(crate) async fn add_match_note_as(pool: &SqlitePool, actor: Actor, id: &str,
 /// Hide a match from the default lists (it is kept, and can be shown again).
 #[tauri::command]
 pub async fn mm_set_match_hidden(state: State<'_, AppState>, id: String, hidden: bool, locale: Option<String>) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    set_match_hidden(state.db_manager.pool(), id, hidden, locale).await
+}
+
+/// The body of [`mm_set_match_hidden`], over a pool.
+pub(crate) async fn set_match_hidden(
+    pool: &SqlitePool,
+    id: String,
+    hidden: bool,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     require_match(pool, &id, locale_of(&locale)).await?;
     MatchRepo::set_hidden(pool, &id, hidden).await.map_err(err)?;
     MmRepository::audit(pool, if hidden { "match_hidden" } else { "match_unhidden" }, "match", &id, None).await;
@@ -566,7 +664,17 @@ pub async fn mm_rescore_match(
     weights: Option<BTreeMap<String, f64>>,
     locale: Option<String>,
 ) -> Result<MatchDetail, String> {
-    let pool = state.db_manager.pool();
+    rescore_match(state.db_manager.pool(), id, use_latest_rule_set, weights, locale).await
+}
+
+/// The body of [`mm_rescore_match`], over a pool.
+pub(crate) async fn rescore_match(
+    pool: &SqlitePool,
+    id: String,
+    use_latest_rule_set: Option<bool>,
+    weights: Option<BTreeMap<String, f64>>,
+    locale: Option<String>,
+) -> Result<MatchDetail, String> {
     let m = require_match(pool, &id, locale_of(&locale)).await?;
     if m.status.is_terminal() {
         return Err(locale_of(&locale).pick("This match is finished", "این تطبیق پایان یافته است").into());

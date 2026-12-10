@@ -176,6 +176,7 @@ pub async fn run(options: &DoctorOptions) -> Report {
         checks.push(check);
     }
     checks.push(check_disk(&runtime.server.data_dir, options.disk_min_bytes));
+    checks.extend(check_staff(runtime, &options.env));
 
     if options.deep && errors.is_empty() {
         let net = probe_network(runtime, &options.env).await;
@@ -349,6 +350,65 @@ async fn check_database(
 }
 
 fn check_disk(data_dir: &Path, minimum: u64) -> Check {
+    check_disk_inner(data_dir, minimum)
+}
+
+/// The staff bot and the people who may run it. Local only: `--deep` asks Telegram and sends a test message.
+fn check_staff(runtime: &config::RuntimeConfig, env: &BTreeMap<String, String>) -> Vec<Check> {
+    let mut checks = Vec::new();
+    match runtime.telegram_staff_token(env) {
+        Ok(None) => checks.push(Check {
+            name: "staff",
+            status: Status::Warn,
+            detail: format!("disabled: no token in ${} and [staff].token_file is empty", runtime.staff.token_env),
+        }),
+        Ok(Some(token)) => {
+            let well_formed = config::valid_bot_token(&token);
+            let same_as_candidate = runtime
+                .telegram_token(env)
+                .ok()
+                .flatten()
+                .is_some_and(|candidate| candidate == token);
+            let detail = if !well_formed {
+                "the staff token is not shaped like <digits>:<secret>".to_string()
+            } else if same_as_candidate {
+                "the staff token is identical to the candidate token".to_string()
+            } else {
+                "staff token present and well-formed".to_string()
+            };
+            checks.push(Check {
+                name: "staff",
+                status: if well_formed && !same_as_candidate { Status::Ok } else { Status::Fail },
+                detail,
+            });
+        }
+        Err(error) => checks.push(Check {
+            name: "staff",
+            status: Status::Fail,
+            detail: error,
+        }),
+    }
+
+    let members = runtime.resolved_staff_members(env);
+    let owners: Vec<_> = members
+        .iter()
+        .filter(|m| m.role == crate::staff::access::Role::Owner)
+        .collect();
+    let from_admin = owners.iter().any(|m| m.name.as_deref() == Some("admin"));
+    checks.push(Check {
+        name: "owners",
+        status: if owners.is_empty() { Status::Warn } else { Status::Ok },
+        detail: format!(
+            "{} owner(s), {} member(s){}",
+            owners.len(),
+            members.len(),
+            if from_admin { "; owner comes from [telegram].admin_chat_id" } else { "" }
+        ),
+    });
+    checks
+}
+
+fn check_disk_inner(data_dir: &Path, minimum: u64) -> Check {
     let probe = nearest_existing_ancestor(data_dir);
     match available_space_for(&probe) {
         Some((mount, available)) => {
@@ -509,7 +569,93 @@ async fn probe_network(
     }
     checks.extend(admin.0);
 
+    let staff = probe_staff(&client, runtime, env).await;
+    if clock.is_none() {
+        clock = staff.1;
+    }
+    checks.extend(staff.0);
+
     NetworkChecks { checks, clock }
+}
+
+/// The staff bot's deep check: `getMe` succeeds, the token differs from the candidate's, and each owner receives
+/// a test message. A disabled staff bot is reported as a warning, not a failure.
+async fn probe_staff(
+    client: &reqwest::Client,
+    runtime: &config::RuntimeConfig,
+    env: &BTreeMap<String, String>,
+) -> (Vec<Check>, Option<ClockSample>) {
+    let token = match runtime.telegram_staff_token(env) {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            return (
+                vec![Check { name: "staff.deep", status: Status::Warn, detail: "skipped: staff bot disabled".into() }],
+                None,
+            )
+        }
+        Err(error) => return (vec![Check { name: "staff.deep", status: Status::Fail, detail: error }], None),
+    };
+    let base = runtime.staff.api_base.trim_end_matches('/');
+
+    // getMe
+    let url = format!("{base}/bot{token}/getMe");
+    let answer = post_json(client, &url, &json!({}), &[]).await;
+    let mut clock = None;
+    match answer {
+        Ok(answer) => {
+            clock = answer.date;
+            if !telegram_ok(&answer) || answer.body.pointer("/result/id").and_then(Value::as_i64).is_none() {
+                let detail = answer.body.get("description").and_then(Value::as_str).unwrap_or("unknown error");
+                return (
+                    vec![Check { name: "staff.deep", status: Status::Fail, detail: format!("getMe failed: {}", redact(detail, Some(&token))) }],
+                    clock,
+                );
+            }
+        }
+        Err(error) => {
+            return (
+                vec![Check { name: "staff.deep", status: Status::Fail, detail: format!("{base} could not be reached: {}", redact(&error, Some(&token))) }],
+                None,
+            )
+        }
+    }
+
+    // A test message to each owner.
+    let owners: Vec<i64> = runtime
+        .resolved_staff_members(env)
+        .into_iter()
+        .filter(|m| m.role == crate::staff::access::Role::Owner)
+        .map(|m| m.chat_id)
+        .collect();
+    if owners.is_empty() {
+        return (
+            vec![Check { name: "staff.deep", status: Status::Warn, detail: "getMe ok; no owner to message".into() }],
+            clock,
+        );
+    }
+    let mut delivered = 0;
+    let mut failed = 0;
+    for chat in &owners {
+        let url = format!("{base}/bot{token}/sendMessage");
+        let body = json!({
+            "chat_id": chat,
+            "text": "Matchwise doctor: this chat is registered as a staff owner.",
+            "disable_web_page_preview": true
+        });
+        match post_json(client, &url, &body, &[]).await {
+            Ok(answer) if telegram_ok(&answer) && answer.body.pointer("/result/message_id").and_then(Value::as_i64).is_some() => delivered += 1,
+            _ => failed += 1,
+        }
+    }
+    let status = if failed == 0 { Status::Ok } else if delivered > 0 { Status::Warn } else { Status::Fail };
+    (
+        vec![Check {
+            name: "staff.deep",
+            status,
+            detail: format!("getMe ok; test message delivered to {delivered}/{}, {failed} failed", owners.len()),
+        }],
+        clock,
+    )
 }
 
 async fn probe_model(

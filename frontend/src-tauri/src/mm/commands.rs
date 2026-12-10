@@ -1,8 +1,9 @@
 use super::repository::{MmRepository, StoredProfile};
 use crate::state::AppState;
 use matchmaking_core::{
-    conditions_to_expr, evaluate_preferences, preferences_to_ruleset, search, validate_preference_for, CompletionContext,
-    CompletionReport, Condition, FieldDef, FieldKind, Locale, MatchOutcome, Preference, Profile, Provenance, ValidationIssue, Value,
+    conditions_to_expr, evaluate_preferences as core_evaluate_preferences, preferences_to_ruleset, search,
+    validate_preference_for, CompletionContext, CompletionReport, Condition, FieldDef, FieldKind, Locale, MatchOutcome,
+    Preference, Profile, Provenance, ValidationIssue, Value,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -144,14 +145,23 @@ async fn completion_ctx(pool: &sqlx::SqlitePool, profile_id: &str) -> Result<Com
 
 #[tauri::command]
 pub async fn mm_list_fields(state: State<'_, AppState>) -> Result<Vec<FieldDef>, String> {
-    let reg = MmRepository::registry(state.db_manager.pool()).await.map_err(err)?;
+    list_fields(state.db_manager.pool()).await
+}
+
+/// The body of [`mm_list_fields`], over a pool.
+pub(crate) async fn list_fields(pool: &sqlx::SqlitePool) -> Result<Vec<FieldDef>, String> {
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
     Ok(reg.defs().cloned().collect())
 }
 
 #[tauri::command]
 pub async fn mm_save_field(state: State<'_, AppState>, def: FieldDef, locale: Option<String>) -> Result<(), String> {
+    save_field(state.db_manager.pool(), def, locale).await
+}
+
+/// The body of [`mm_save_field`], over a pool.
+pub(crate) async fn save_field(pool: &sqlx::SqlitePool, def: FieldDef, locale: Option<String>) -> Result<(), String> {
     validate_field_def(&def, locale_of(&locale))?;
-    let pool = state.db_manager.pool();
     let order = MmRepository::next_field_order(pool).await.map_err(err)?;
     MmRepository::save_field(pool, &def, order).await.map_err(err)?;
     MmRepository::audit(pool, "save_field", "field", &def.key, None).await;
@@ -164,8 +174,16 @@ pub async fn mm_create_profile(
     values: Option<BTreeMap<String, Value>>,
     locale: Option<String>,
 ) -> Result<ProfileView, String> {
+    create_profile(state.db_manager.pool(), values, locale).await
+}
+
+/// The body of [`mm_create_profile`], over a pool.
+pub(crate) async fn create_profile(
+    pool: &sqlx::SqlitePool,
+    values: Option<BTreeMap<String, Value>>,
+    locale: Option<String>,
+) -> Result<ProfileView, String> {
     let locale = locale_of(&locale);
-    let pool = state.db_manager.pool();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let mut profile = Profile::new(uuid::Uuid::new_v4().to_string());
     let mut keys = vec![];
@@ -197,8 +215,18 @@ pub async fn mm_update_profile_fields(
     source: Option<String>,
     locale: Option<String>,
 ) -> Result<UpdateResult, String> {
+    update_profile_fields(state.db_manager.pool(), id, values, source, locale).await
+}
+
+/// The body of [`mm_update_profile_fields`], over a pool.
+pub(crate) async fn update_profile_fields(
+    pool: &sqlx::SqlitePool,
+    id: String,
+    values: BTreeMap<String, Option<Value>>,
+    source: Option<String>,
+    locale: Option<String>,
+) -> Result<UpdateResult, String> {
     let locale = locale_of(&locale);
-    let pool = state.db_manager.pool();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let source = parse_source(source.as_deref(), locale)?;
     let mut sp = MmRepository::get_profile(pool, &id).await.map_err(err)?.ok_or_else(|| profile_not_found(locale))?;
@@ -231,8 +259,12 @@ pub async fn mm_update_profile_fields(
 
 #[tauri::command]
 pub async fn mm_get_profile(state: State<'_, AppState>, id: String, locale: Option<String>) -> Result<ProfileView, String> {
+    get_profile(state.db_manager.pool(), id, locale).await
+}
+
+/// The body of [`mm_get_profile`], over a pool.
+pub(crate) async fn get_profile(pool: &sqlx::SqlitePool, id: String, locale: Option<String>) -> Result<ProfileView, String> {
     let locale = locale_of(&locale);
-    let pool = state.db_manager.pool();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let sp = MmRepository::get_profile(pool, &id).await.map_err(err)?.ok_or_else(|| profile_not_found(locale))?;
     let ctx = completion_ctx(pool, &id).await?;
@@ -244,7 +276,14 @@ pub async fn mm_list_profiles(
     state: State<'_, AppState>,
     include_deactivated: Option<bool>,
 ) -> Result<Vec<ProfileSummary>, String> {
-    let pool = state.db_manager.pool();
+    list_profiles(state.db_manager.pool(), include_deactivated).await
+}
+
+/// The body of [`mm_list_profiles`], over a pool.
+pub(crate) async fn list_profiles(
+    pool: &sqlx::SqlitePool,
+    include_deactivated: Option<bool>,
+) -> Result<Vec<ProfileSummary>, String> {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let all = MmRepository::list_profiles(pool, include_deactivated.unwrap_or(false)).await.map_err(err)?;
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
@@ -266,8 +305,18 @@ pub async fn mm_search_profiles(
     include_deactivated: Option<bool>,
     locale: Option<String>,
 ) -> Result<Vec<SearchResultRow>, String> {
+    search_profiles(state.db_manager.pool(), conditions, include_unknown, include_deactivated, locale).await
+}
+
+/// The body of [`mm_search_profiles`], over a pool.
+pub(crate) async fn search_profiles(
+    pool: &sqlx::SqlitePool,
+    conditions: Vec<Condition>,
+    include_unknown: Option<bool>,
+    include_deactivated: Option<bool>,
+    locale: Option<String>,
+) -> Result<Vec<SearchResultRow>, String> {
     let locale = locale_of(&locale);
-    let pool = state.db_manager.pool();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     for c in &conditions {
         match reg.get(&c.field) {
@@ -315,7 +364,16 @@ pub async fn mm_set_profile_active(
     active: bool,
     locale: Option<String>,
 ) -> Result<(), String> {
-    let pool = state.db_manager.pool();
+    set_profile_active(state.db_manager.pool(), id, active, locale).await
+}
+
+/// The body of [`mm_set_profile_active`], over a pool.
+pub(crate) async fn set_profile_active(
+    pool: &sqlx::SqlitePool,
+    id: String,
+    active: bool,
+    locale: Option<String>,
+) -> Result<(), String> {
     let n = MmRepository::set_status(pool, &id, if active { "active" } else { "deactivated" }).await.map_err(err)?;
     if n == 0 {
         return Err(profile_not_found(locale_of(&locale)));
@@ -332,13 +390,22 @@ pub async fn mm_delete_profile(
     id: String,
     locale: Option<String>,
 ) -> Result<(), String> {
-    let pool = state.db_manager.pool();
+    delete_profile(state.db_manager.pool(), &app, id, locale).await
+}
+
+/// The body of [`mm_delete_profile`], over a pool.
+pub(crate) async fn delete_profile(
+    pool: &sqlx::SqlitePool,
+    app: &tauri::AppHandle,
+    id: String,
+    locale: Option<String>,
+) -> Result<(), String> {
     let n = MmRepository::delete_profile(pool, &id).await.map_err(err)?;
     if n == 0 {
         return Err(profile_not_found(locale_of(&locale)));
     }
     // The rows are gone with the profile; the files are not, so remove the folder too.
-    super::photo_commands::delete_profile_photos(&app, pool, &id).await?;
+    super::photo_commands::delete_profile_photos(app, pool, &id).await?;
     MmRepository::audit(pool, "delete", "profile", &id, None).await;
     Ok(())
 }
@@ -347,7 +414,12 @@ const MAX_PREFERENCES: usize = 100;
 
 #[tauri::command]
 pub async fn mm_get_preferences(state: State<'_, AppState>, profile_id: String) -> Result<Vec<Preference>, String> {
-    MmRepository::get_preferences(state.db_manager.pool(), &profile_id).await.map_err(err)
+    get_preferences(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`mm_get_preferences`], over a pool.
+pub(crate) async fn get_preferences(pool: &sqlx::SqlitePool, profile_id: String) -> Result<Vec<Preference>, String> {
+    MmRepository::get_preferences(pool, &profile_id).await.map_err(err)
 }
 
 /// Replace a person's partner preferences. Every preference is validated against the field registry;
@@ -359,8 +431,17 @@ pub async fn mm_save_preferences(
     items: Vec<Preference>,
     locale: Option<String>,
 ) -> Result<Vec<Preference>, String> {
+    save_preferences(state.db_manager.pool(), profile_id, items, locale).await
+}
+
+/// The body of [`mm_save_preferences`], over a pool.
+pub(crate) async fn save_preferences(
+    pool: &sqlx::SqlitePool,
+    profile_id: String,
+    items: Vec<Preference>,
+    locale: Option<String>,
+) -> Result<Vec<Preference>, String> {
     let locale = locale_of(&locale);
-    let pool = state.db_manager.pool();
     if items.len() > MAX_PREFERENCES {
         return Err(match locale {
             Locale::En => format!("At most {MAX_PREFERENCES} preferences per profile"),
@@ -396,13 +477,22 @@ pub async fn mm_evaluate_preferences(
     candidate_id: String,
     locale: Option<String>,
 ) -> Result<MatchOutcome, String> {
+    evaluate_preferences(state.db_manager.pool(), profile_id, candidate_id, locale).await
+}
+
+/// The body of [`mm_evaluate_preferences`], over a pool.
+pub(crate) async fn evaluate_preferences(
+    pool: &sqlx::SqlitePool,
+    profile_id: String,
+    candidate_id: String,
+    locale: Option<String>,
+) -> Result<MatchOutcome, String> {
     let locale = locale_of(&locale);
-    let pool = state.db_manager.pool();
     let owner = MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or_else(|| profile_not_found(locale))?;
     let cand = MmRepository::get_profile(pool, &candidate_id)
         .await
         .map_err(err)?
         .ok_or_else(|| locale.pick("Candidate not found", "نامزد پیدا نشد").to_string())?;
     let prefs = MmRepository::get_preferences(pool, &profile_id).await.map_err(err)?;
-    evaluate_preferences(&prefs, &owner.profile, &cand.profile)
+    core_evaluate_preferences(&prefs, &owner.profile, &cand.profile)
 }

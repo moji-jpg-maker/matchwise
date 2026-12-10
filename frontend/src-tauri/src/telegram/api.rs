@@ -85,6 +85,30 @@ pub trait TelegramApi: Send + Sync {
     async fn answer_callback(&self, id: &str, text: Option<&str>) -> Result<(), TgError>;
     async fn edit_markup(&self, chat_id: i64, message_id: i64, keyboard: Option<&Keyboard>) -> Result<(), TgError>;
     async fn set_commands(&self) -> Result<(), TgError>;
+    /// Replace the whole text (and buttons) of a message the bot sent. Used to edit a menu in place.
+    async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<(), TgError> {
+        let _ = (chat_id, message_id, html, keyboard);
+        Ok(())
+    }
+    /// Remove a message the bot sent.
+    async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), TgError> {
+        let _ = (chat_id, message_id);
+        Ok(())
+    }
+    /// Upload a file (for example a report export) as a Telegram document.
+    async fn send_document(&self, chat_id: i64, bytes: Vec<u8>, filename: &str, caption: &str) -> Result<(), TgError> {
+        let _ = (chat_id, bytes, filename, caption);
+        Ok(())
+    }
+    /// Set the command menu shown in one chat only.
+    async fn set_chat_commands(&self, chat_id: i64, commands: &[(&str, &str)]) -> Result<(), TgError> {
+        let _ = (chat_id, commands);
+        Ok(())
+    }
+    /// Remove the default-scope command menu (the per-chat menus stay).
+    async fn clear_default_commands(&self) -> Result<(), TgError> {
+        Ok(())
+    }
     /// Where to fetch a file. Telegram only accepts files up to 20 MB this way; a larger one answers `BadRequest`.
     async fn get_file(&self, file_id: &str) -> Result<FileInfo, TgError>;
     /// Fetch a file already located with [`TelegramApi::get_file`]. The bytes are exactly what Telegram serves.
@@ -99,6 +123,13 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
         Reply::RemoveKeyboard { chat_id, text } => api.send_remove_keyboard(*chat_id, text).await.map(|_| ()),
         Reply::AnswerCallback { id, text } => api.answer_callback(id, text.as_deref()).await,
         Reply::EditMarkup { chat_id, message_id, keyboard } => api.edit_markup(*chat_id, *message_id, keyboard.as_ref()).await,
+        Reply::Edit { chat_id, message_id, text, keyboard } => api.edit_message_text(*chat_id, *message_id, text, keyboard.as_ref()).await,
+        Reply::Delete { chat_id, message_id } => api.delete_message(*chat_id, *message_id).await,
+        Reply::Document { chat_id, bytes, filename, caption } => api.send_document(*chat_id, bytes.clone(), filename, caption).await,
+        Reply::Menu { chat_id, message_id, text, keyboard } => match message_id {
+            Some(id) => api.edit_message_text(*chat_id, *id, text, Some(keyboard)).await,
+            None => api.send_message(*chat_id, text, Some(keyboard)).await.map(|_| ()),
+        },
         // Photos are resolved by the worker, which has the local store; nothing to do here.
         Reply::SendPhotos { .. } => Ok(()),
     }
@@ -141,6 +172,10 @@ impl HttpTelegramApi {
         }
         let code = json.get("error_code").and_then(|v| v.as_i64()).unwrap_or(status.as_u16() as i64);
         let desc = json.get("description").and_then(|v| v.as_str()).unwrap_or("unknown error").to_string();
+        // Editing a message with identical text is a no-op, not a failure.
+        if code == 400 && desc.to_lowercase().contains("message is not modified") {
+            return Ok(Value::Null);
+        }
         Err(match code {
             401 => TgError::Unauthorized,
             403 => TgError::Forbidden,
@@ -307,6 +342,39 @@ impl TelegramApi for HttpTelegramApi {
             {"command": "help", "description": "How this works"}
         ]);
         self.call("setMyCommands", json!({ "commands": commands })).await.map(|_| ())
+    }
+
+    async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<(), TgError> {
+        let mut body = json!({ "chat_id": chat_id, "message_id": message_id, "text": html, "parse_mode": "HTML", "disable_web_page_preview": true });
+        if let Some(k) = keyboard {
+            body["reply_markup"] = markup(Some(k));
+        }
+        self.call("editMessageText", body).await.map(|_| ())
+    }
+
+    async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), TgError> {
+        self.call("deleteMessage", json!({ "chat_id": chat_id, "message_id": message_id })).await.map(|_| ())
+    }
+
+    async fn send_document(&self, chat_id: i64, bytes: Vec<u8>, filename: &str, caption: &str) -> Result<(), TgError> {
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str("application/octet-stream")
+            .map_err(|e| TgError::Other(self.redact(e.to_string())))?;
+        let mut form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).part("document", part);
+        if !caption.is_empty() {
+            form = form.text("caption", caption.to_string());
+        }
+        self.call_multipart("sendDocument", form).await.map(|_| ())
+    }
+
+    async fn set_chat_commands(&self, chat_id: i64, commands: &[(&str, &str)]) -> Result<(), TgError> {
+        let commands: Vec<Value> = commands.iter().map(|(cmd, desc)| json!({ "command": cmd, "description": desc })).collect();
+        self.call("setMyCommands", json!({ "commands": commands, "scope": { "type": "chat", "chat_id": chat_id } })).await.map(|_| ())
+    }
+
+    async fn clear_default_commands(&self) -> Result<(), TgError> {
+        self.call("deleteMyCommands", json!({ "scope": { "type": "default" } })).await.map(|_| ())
     }
 
     async fn get_file(&self, file_id: &str) -> Result<FileInfo, TgError> {

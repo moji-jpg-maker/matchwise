@@ -134,6 +134,15 @@ pub enum Reply {
     AnswerCallback { id: String, text: Option<String> },
     /// Replace (Some) or remove (None) the buttons of an earlier message.
     EditMarkup { chat_id: i64, message_id: i64, keyboard: Option<Keyboard> },
+    /// Replace the whole text (and buttons) of a message the bot sent earlier.
+    Edit { chat_id: i64, message_id: i64, text: String, keyboard: Option<Keyboard> },
+    /// Remove a message the bot sent earlier.
+    Delete { chat_id: i64, message_id: i64 },
+    /// Upload a file as a Telegram document (for example a report export).
+    Document { chat_id: i64, bytes: Vec<u8>, filename: String, caption: String },
+    /// The staff home or ops menu. Edited in place when an earlier menu is known (`Some`), otherwise sent and its
+    /// id remembered so the next one edits in place.
+    Menu { chat_id: i64, message_id: Option<i64>, text: String, keyboard: Keyboard },
     /// Send a profile's photos before an introduction card or preview. The worker resolves the ids against the
     /// photo table and the local store.
     SendPhotos { chat_id: i64, profile_id: String, photo_ids: Vec<String> },
@@ -154,5 +163,17 @@ impl Reply {
     }
     pub fn photos(chat_id: i64, profile_id: impl Into<String>, photo_ids: Vec<String>) -> Reply {
         Reply::SendPhotos { chat_id, profile_id: profile_id.into(), photo_ids }
+    }
+    pub fn edit(chat_id: i64, message_id: i64, text: impl Into<String>, keyboard: Option<Keyboard>) -> Reply {
+        Reply::Edit { chat_id, message_id, text: text.into(), keyboard }
+    }
+    pub fn delete(chat_id: i64, message_id: i64) -> Reply {
+        Reply::Delete { chat_id, message_id }
+    }
+    pub fn document(chat_id: i64, bytes: Vec<u8>, filename: impl Into<String>, caption: impl Into<String>) -> Reply {
+        Reply::Document { chat_id, bytes, filename: filename.into(), caption: caption.into() }
+    }
+    pub fn menu(chat_id: i64, message_id: Option<i64>, text: impl Into<String>, keyboard: Keyboard) -> Reply {
+        Reply::Menu { chat_id, message_id, text: text.into(), keyboard }
     }
 }

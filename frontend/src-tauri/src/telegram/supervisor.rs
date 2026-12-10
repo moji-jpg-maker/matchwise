@@ -10,6 +10,7 @@
 
 use super::api::{TelegramApi, TgError};
 use super::alerts::Alerter;
+use super::repo::Bot;
 use super::worker::{SupState, TelegramRuntime};
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SupervisorConfig {
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
@@ -29,6 +30,10 @@ pub struct SupervisorConfig {
     pub alert_dedup: Duration,
     pub admin_chat_id: i64,
     pub alerts: bool,
+    /// Which bot this supervisor runs. The candidate bot by default.
+    pub bot: Bot,
+    /// Present only for the staff bot.
+    pub staff: Option<Arc<crate::staff::StaffRuntime>>,
 }
 
 impl SupervisorConfig {
@@ -42,7 +47,20 @@ impl SupervisorConfig {
             alert_dedup: Duration::from_secs(3600),
             admin_chat_id,
             alerts,
+            bot: Bot::Candidate,
+            staff: None,
         }
+    }
+
+    pub fn for_bot(mut self, bot: Bot) -> Self {
+        self.bot = bot;
+        self
+    }
+
+    pub fn with_staff(mut self, staff: Arc<crate::staff::StaffRuntime>) -> Self {
+        self.bot = Bot::Staff;
+        self.staff = Some(staff);
+        self
     }
 }
 
@@ -57,10 +75,14 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    pub fn spawn(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf, config: SupervisorConfig) -> Self {
-        let runtime = Arc::new(TelegramRuntime::default());
+    /// Spawn with a shared alerter, so the supervisor's own checks and the monitor deliver to the same recipients.
+    pub fn spawn(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf, config: SupervisorConfig, alerter: Arc<Alerter>) -> Self {
+        let runtime = Arc::new(match &config.staff {
+            Some(staff) => TelegramRuntime::staff(staff.clone()),
+            None => TelegramRuntime::for_bot(config.bot),
+        });
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(supervise(pool, api, photos, config, runtime.clone(), cancel.clone()));
+        let task = tokio::spawn(supervise(pool, api, photos, config, runtime.clone(), cancel.clone(), alerter));
         Self { runtime, cancel, task: tokio::sync::Mutex::new(Some(task)) }
     }
 
@@ -86,18 +108,17 @@ async fn sleep_or_cancel(cancel: &CancellationToken, d: Duration) -> bool {
     tokio::select! { _ = cancel.cancelled() => true, _ = tokio::time::sleep(d) => false }
 }
 
-async fn supervise(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf, config: SupervisorConfig, runtime: Arc<TelegramRuntime>, cancel: CancellationToken) {
-    let alerter = Alerter::new(pool.clone(), api.clone(), config.admin_chat_id, config.alerts, config.alert_dedup);
+async fn supervise(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf, config: SupervisorConfig, runtime: Arc<TelegramRuntime>, cancel: CancellationToken, alerter: Arc<Alerter>) {
     let mut backoff = config.backoff_initial;
     let mut seen = Seen::default();
     loop {
         runtime.set_sup_state(SupState::Starting);
         match runtime.start_with(pool.clone(), api.clone(), photos.clone(), config.admin_chat_id).await {
             Ok(bot) => {
-                log::info!("telegram bot @{} running", bot.username);
+                log::info!("telegram {} bot @{} running", config.bot.as_str(), bot.username);
                 runtime.set_sup_state(SupState::Running);
                 let started = tokio::time::Instant::now();
-                let outcome = watch(&pool, &runtime, &alerter, &config, &cancel, &mut seen).await;
+                let outcome = watch(&pool, &runtime, alerter.as_ref(), &config, &cancel, &mut seen).await;
                 if outcome == Watch::Cancelled {
                     return;
                 }
@@ -105,13 +126,13 @@ async fn supervise(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf,
                     backoff = config.backoff_initial;
                 }
                 if runtime.status().fatal_auth {
-                    fatal(&runtime, &alerter, &cancel).await;
+                    fatal(&runtime, alerter.as_ref(), &cancel).await;
                     return;
                 }
                 log::warn!("telegram worker exited; restarting in {backoff:?}");
             }
             Err(TgError::Unauthorized) => {
-                fatal(&runtime, &alerter, &cancel).await;
+                fatal(&runtime, alerter.as_ref(), &cancel).await;
                 return;
             }
             Err(error) => log::warn!("telegram did not start: {error}; retrying in {backoff:?}"),

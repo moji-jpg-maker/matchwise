@@ -16,7 +16,7 @@ use sqlx::SqlitePool;
 use super::config::{self, RuntimeConfig};
 use super::{metrics, ops, provision, recovery};
 use crate::agent::scheduler::AgentRuntime;
-use crate::telegram::api::HttpTelegramApi;
+use crate::telegram::api::{HttpTelegramApi, TelegramApi};
 use crate::telegram::supervisor::{Supervisor, SupervisorConfig};
 use crate::telegram::worker::{SupState, TelegramRuntime};
 
@@ -68,6 +68,10 @@ struct Health {
     pool: SqlitePool,
     agent: Arc<AgentRuntime>,
     telegram: Arc<TelegramRuntime>,
+    /// The staff bot runtime, when the staff bot is enabled.
+    staff: Option<Arc<TelegramRuntime>>,
+    /// The staff allowlist, so a reload rereads the members along with the rest of the configuration.
+    staff_dir: Option<Arc<crate::staff::StaffRuntime>>,
     workers: bool,
     config: Arc<Mutex<RuntimeConfig>>,
     config_path: Option<std::path::PathBuf>,
@@ -85,15 +89,27 @@ async fn unhealthy_reasons(health: &Health) -> Vec<&'static str> {
         if !health.agent.is_running().await {
             reasons.push("agent_stopped");
         }
-        match health.telegram.sup_state() {
-            SupState::Running if health.telegram.status().running => {}
-            SupState::Fatal => reasons.push("telegram_fatal"),
-            SupState::Backoff => reasons.push("telegram_backoff"),
-            SupState::Starting => reasons.push("telegram_starting"),
-            _ => reasons.push("telegram_stopped"),
+        push_telegram_reasons(&mut reasons, &health.telegram, "telegram");
+        if let Some(staff) = &health.staff {
+            push_telegram_reasons(&mut reasons, staff, "staff_telegram");
         }
     }
     reasons
+}
+
+fn push_telegram_reasons(reasons: &mut Vec<&'static str>, runtime: &TelegramRuntime, prefix: &'static str) {
+    let state = runtime.sup_state();
+    match state {
+        SupState::Running if runtime.status().running => {}
+        SupState::Fatal if prefix == "telegram" => reasons.push("telegram_fatal"),
+        SupState::Fatal => reasons.push("staff_telegram_fatal"),
+        SupState::Backoff if prefix == "telegram" => reasons.push("telegram_backoff"),
+        SupState::Backoff => reasons.push("staff_telegram_backoff"),
+        SupState::Starting if prefix == "telegram" => reasons.push("telegram_starting"),
+        SupState::Starting => reasons.push("staff_telegram_starting"),
+        _ if prefix == "telegram" => reasons.push("telegram_stopped"),
+        _ => reasons.push("staff_telegram_stopped"),
+    }
 }
 
 fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
@@ -131,20 +147,27 @@ fn token_ok(health: &Health, request: &Request<Body>) -> bool {
 }
 
 fn metrics_text(health: &Health, mut text: String) -> String {
-    let status = health.telegram.status();
-    let state = health.telegram.sup_state();
-    let mut line = |name: &str, help: &str, value: u64| {
-        text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"));
+    let mut emit = |bot: &str, runtime: &TelegramRuntime| {
+        let status = runtime.status();
+        let state = runtime.sup_state();
+        let label = format!("{{bot=\"{bot}\"}}");
+        let mut line = |name: &str, help: &str, value: u64| {
+            text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name}{label} {value}\n"));
+        };
+        line("matchwise_telegram_up", "1 when the Telegram worker is running", u64::from(state == SupState::Running && status.running));
+        line("matchwise_telegram_processed_updates", "Updates handled since start", status.processed_updates);
+        line("matchwise_telegram_sent_messages", "Outbox messages delivered since start", status.sent_messages);
+        line("matchwise_telegram_blocked_users", "Blocked-bot events since start", status.blocked_users);
+        line("matchwise_telegram_rate_limited", "Telegram 429 responses since start", status.rate_limited);
+        line("matchwise_telegram_conflicts", "Telegram 409 responses since start", status.conflicts);
+        text.push_str("# HELP matchwise_telegram_state Supervisor state (1 for the current state)\n# TYPE matchwise_telegram_state gauge\n");
+        for name in ["stopped", "starting", "running", "backoff", "fatal"] {
+            text.push_str(&format!("matchwise_telegram_state{{bot=\"{bot}\",state=\"{name}\"}} {}\n", u8::from(state.as_str() == name)));
+        }
     };
-    line("matchwise_telegram_up", "1 when the Telegram worker is running", u64::from(state == SupState::Running && status.running));
-    line("matchwise_telegram_processed_updates", "Updates handled since start", status.processed_updates);
-    line("matchwise_telegram_sent_messages", "Outbox messages delivered since start", status.sent_messages);
-    line("matchwise_telegram_blocked_users", "Blocked-bot events since start", status.blocked_users);
-    line("matchwise_telegram_rate_limited", "Telegram 429 responses since start", status.rate_limited);
-    line("matchwise_telegram_conflicts", "Telegram 409 responses since start", status.conflicts);
-    text.push_str("# HELP matchwise_telegram_state Supervisor state (1 for the current state)\n# TYPE matchwise_telegram_state gauge\n");
-    for name in ["stopped", "starting", "running", "backoff", "fatal"] {
-        text.push_str(&format!("matchwise_telegram_state{{state=\"{name}\"}} {}\n", u8::from(state.as_str() == name)));
+    emit("candidate", &health.telegram);
+    if let Some(staff) = &health.staff {
+        emit("staff", staff);
     }
     text
 }
@@ -235,70 +258,137 @@ async fn runs(pool: &SqlitePool, limit: i64) -> Result<Vec<serde_json::Value>, S
 
 async fn reload(health: &Health) -> Response<Body> {
     let env = config::env_from_process();
-    let loaded = config::load(health.config_path.as_deref(), &env);
+    match reload_config(
+        &health.pool,
+        &health.config,
+        health.config_path.as_deref(),
+        health.token.as_ref().map(|token| token.as_str()),
+        &env,
+        "admin_api",
+        None,
+        health.staff_dir.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) => json_response(
+            StatusCode::OK,
+            serde_json::json!({"policy_version": outcome.policy_version, "restart_required": outcome.restart_required}),
+        ),
+        Err(ReloadError::Invalid(issues)) => json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"issues": issues})),
+        Err(ReloadError::Failed(error)) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error})),
+    }
+}
+
+/// What a successful reload changed that only a restart can fully apply.
+pub struct ReloadOutcome {
+    pub policy_version: u32,
+    pub restart_required: Vec<String>,
+}
+
+pub enum ReloadError {
+    /// The new configuration is invalid; the running one is kept.
+    Invalid(Vec<String>),
+    /// Applying the new configuration failed.
+    Failed(String),
+}
+
+/// Re-read the configuration and apply it, then report the fields that need a restart. Shared by the admin API
+/// (`/v1/reload`) and the staff bot (`/ops reload`).
+pub async fn reload_config(
+    pool: &SqlitePool,
+    config_cell: &Mutex<RuntimeConfig>,
+    config_path: Option<&Path>,
+    token: Option<&str>,
+    env: &BTreeMap<String, String>,
+    detail: &str,
+    staff_chat_id: Option<i64>,
+    staff: Option<&crate::staff::StaffRuntime>,
+) -> Result<ReloadOutcome, ReloadError> {
+    let loaded = config::load(config_path, env);
     let mut errors: Vec<String> = loaded.errors().map(|issue| issue.message.clone()).collect();
-    for issue in loaded.config.validate(&env) {
+    for issue in loaded.config.validate(env) {
         if issue.is_error() && !errors.contains(&issue.message) {
             errors.push(issue.message);
         }
     }
     if !errors.is_empty() {
-        return json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"issues": errors}));
+        return Err(ReloadError::Invalid(errors));
     }
     let new = loaded.config;
-    let level = match new.level() {
-        Ok(level) => level,
-        Err(error) => {
-            return json_response(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({"issues": [error]}));
-        }
-    };
-    let old = health.config.lock().map(|c| c.clone()).unwrap_or_default();
-    if let Err(error) = provision::apply_config(&health.pool, &new, level).await {
-        return json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": error}));
+    let level = new.level().map_err(|error| ReloadError::Invalid(vec![error]))?;
+    let old = config_cell.lock().map(|c| c.clone()).unwrap_or_default();
+    if let Err(error) = provision::apply_config(pool, &new, level).await {
+        return Err(ReloadError::Failed(error));
     }
-    crate::mm::repository::MmRepository::audit_as(
-        &health.pool,
-        matchmaking_core::autonomy::Actor::Operator,
-        "config_reloaded",
-        "config",
-        "runtime",
-        Some("admin_api"),
-    )
-    .await;
+    match staff_chat_id {
+        Some(chat) => {
+            crate::mm::repository::MmRepository::audit_as_staff(
+                pool,
+                matchmaking_core::autonomy::Actor::Operator,
+                "config_reloaded",
+                "config",
+                if staff_chat_id.is_some() { "staff_bot" } else { "runtime" },
+                Some(detail),
+                chat,
+            )
+            .await
+        }
+        None => {
+            crate::mm::repository::MmRepository::audit_as(
+                pool,
+                matchmaking_core::autonomy::Actor::Operator,
+                "config_reloaded",
+                "config",
+                "runtime",
+                Some(detail),
+            )
+            .await
+        }
+    }
     let mut restart_required = Vec::new();
     if old.server.data_dir != new.server.data_dir {
-        restart_required.push("data_dir");
+        restart_required.push("data_dir".to_string());
     }
     if old.server.admin_addr != new.server.admin_addr {
-        restart_required.push("admin_addr");
+        restart_required.push("admin_addr".to_string());
     }
     if old.server.admin_token_file != new.server.admin_token_file {
-        restart_required.push("admin_token_file");
+        restart_required.push("admin_token_file".to_string());
     }
     if old.telegram.admin_chat_id != new.telegram.admin_chat_id {
-        restart_required.push("admin_chat_id");
+        restart_required.push("admin_chat_id".to_string());
     }
     if old.telegram.api_base != new.telegram.api_base {
-        restart_required.push("api_base");
+        restart_required.push("api_base".to_string());
+    }
+    if old.staff.token_env != new.staff.token_env || old.staff.token_file != new.staff.token_file {
+        restart_required.push("staff_token".to_string());
+    }
+    if old.staff.api_base != new.staff.api_base {
+        restart_required.push("staff_api_base".to_string());
     }
     let new_token = std::fs::read_to_string(&new.server.admin_token_file)
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
-    if new_token.as_deref() != health.token.as_ref().map(|token| token.as_str()) {
-        restart_required.push("admin_token");
+    if new_token.as_deref() != token {
+        restart_required.push("admin_token".to_string());
     }
-    if let Ok(mut stored) = health.config.lock() {
+    // A reload rereads the staff allowlist too: members added or removed take effect without a restart, and each
+    // member's scoped command menu is pushed again.
+    let staff_members = staff.map(|_| new.resolved_staff_members(env));
+    if let Ok(mut stored) = config_cell.lock() {
         *stored = new;
     }
-    let version = crate::mm::autonomy_repo::AutonomyRepo::load_policy(&health.pool)
+    if let (Some(staff), Some(members)) = (staff, staff_members) {
+        staff.replace_members(members);
+        crate::staff::engine::push_scoped_commands(staff).await;
+    }
+    let version = crate::mm::autonomy_repo::AutonomyRepo::load_policy(pool)
         .await
         .map(|policy| policy.version)
         .unwrap_or(0);
-    json_response(
-        StatusCode::OK,
-        serde_json::json!({"policy_version": version, "restart_required": restart_required}),
-    )
+    Ok(ReloadOutcome { policy_version: version, restart_required })
 }
 
 async fn handle(health: Health, request: Request<Body>) -> Result<Response<Body>, hyper::Error> {
@@ -485,38 +575,83 @@ async fn daemon(options: Options) -> i32 {
     agent.start(pool.clone()).await;
     let api = Arc::new(HttpTelegramApi::with_base(&config.telegram.api_base, &token));
     let photos = crate::mm::photo_repo::photos_dir(&config.server.data_dir);
-    let supervisor = Supervisor::spawn(
-        pool.clone(),
-        api.clone(),
-        photos,
-        SupervisorConfig::new(config.telegram.admin_chat_id, config.telegram.alerts),
-    );
-    let telegram = supervisor.runtime();
-
     let cancel = tokio_util::sync::CancellationToken::new();
-    let alerter = crate::telegram::alerts::Alerter::new(
-        pool.clone(),
-        api.clone(),
-        config.telegram.admin_chat_id,
-        config.telegram.alerts,
-        Duration::from_secs(3600),
-    );
-    let monitor_pool = pool.clone();
-    let monitor_cancel = cancel.clone();
-    tokio::spawn(async move {
-        super::monitor::run_loop(monitor_pool, alerter, monitor_cancel).await;
-    });
+
     let admin_token = std::fs::read_to_string(&config.server.admin_token_file)
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .map(Arc::new);
+    let config_cell = Arc::new(Mutex::new(config.clone()));
+
+    let candidate_api: Arc<dyn TelegramApi> = api.clone();
+    // The staff bot is enabled only when its token resolves. Its own reload handle shares the running config.
+    let staff = match config.telegram_staff_token(&env) {
+        Ok(Some(staff_token)) => {
+            let staff_api: Arc<dyn TelegramApi> = Arc::new(HttpTelegramApi::with_base(&config.staff.api_base, &staff_token));
+            let reload = crate::staff::ReloadContext {
+                config: config_cell.clone(),
+                config_path: config_path.clone(),
+                token: admin_token.clone(),
+                env: env.clone(),
+            };
+            let runtime = Arc::new(crate::staff::StaffRuntime::new(staff_api.clone(), config.resolved_staff_members(&env), Some(reload)));
+            Some((staff_api, runtime))
+        }
+        _ => None,
+    };
+
+    // Alerts go to every owner through the staff bot when it is enabled and has alerts on; otherwise to the
+    // admin chat through the candidate bot.
+    let (alert_api, recipients, alerts_on): (Arc<dyn TelegramApi>, Vec<i64>, bool) = match &staff {
+        Some((staff_api, runtime)) => (staff_api.clone(), if config.staff.alerts { runtime.owners() } else { Vec::new() }, config.staff.alerts),
+        None => (candidate_api.clone(), vec![config.telegram.admin_chat_id], config.telegram.alerts),
+    };
+    let alerter = Arc::new(crate::telegram::alerts::Alerter::new(
+        pool.clone(),
+        alert_api,
+        recipients,
+        alerts_on,
+        Duration::from_secs(3600),
+    ));
+
+    // With the staff bot on, the candidate bot's admin intercept is disabled (admin_chat_id = 0).
+    let candidate_admin = if staff.is_some() { 0 } else { config.telegram.admin_chat_id };
+    let supervisor = Supervisor::spawn(
+        pool.clone(),
+        candidate_api.clone(),
+        photos.clone(),
+        SupervisorConfig::new(candidate_admin, false),
+        alerter.clone(),
+    );
+    let telegram = supervisor.runtime();
+
+    let mut staff_supervisor = None;
+    if let Some((staff_api, runtime)) = &staff {
+        crate::staff::engine::push_scoped_commands(runtime).await;
+        let sup = Supervisor::spawn(
+            pool.clone(),
+            staff_api.clone(),
+            photos.clone(),
+            SupervisorConfig::new(0, false).with_staff(runtime.clone()),
+            alerter.clone(),
+        );
+        staff_supervisor = Some(sup);
+    }
+
+    let monitor_pool = pool.clone();
+    let monitor_cancel = cancel.clone();
+    tokio::spawn(async move {
+        super::monitor::run_loop(monitor_pool, alerter, monitor_cancel).await;
+    });
     let health = Health {
         pool: pool.clone(),
         agent: agent.clone(),
         telegram: telegram.clone(),
+        staff: staff_supervisor.as_ref().map(|s| s.runtime()),
+        staff_dir: staff.as_ref().map(|(_, runtime)| runtime.clone()),
         workers: true,
-        config: Arc::new(Mutex::new(config.clone())),
+        config: config_cell,
         config_path,
         token: admin_token,
     };
@@ -544,6 +679,9 @@ async fn daemon(options: Options) -> i32 {
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), listener).await;
     supervisor.stop().await;
+    if let Some(staff) = &staff_supervisor {
+        staff.stop().await;
+    }
     agent.stop().await;
     let _ = manager.cleanup().await;
     log::info!("matchwise daemon stopped");
@@ -562,6 +700,8 @@ mod tests {
             pool,
             agent: Arc::new(AgentRuntime::default()),
             telegram: Arc::new(TelegramRuntime::default()),
+            staff: None,
+            staff_dir: None,
             workers: false,
             config: Arc::new(Mutex::new(RuntimeConfig::default())),
             config_path,

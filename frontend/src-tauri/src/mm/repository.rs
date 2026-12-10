@@ -494,6 +494,25 @@ impl MmRepository {
             log::warn!("audit log write failed: {e}");
         }
     }
+
+    /// Like [`audit_as`](Self::audit_as), recording the staff chat an operator used. `detail` is still a fixed
+    /// token, never free text.
+    pub async fn audit_as_staff(pool: &SqlitePool, actor: matchmaking_core::autonomy::Actor, action: &str, entity: &str, entity_id: &str, detail: Option<&str>, staff_chat_id: i64) {
+        let res = sqlx::query("INSERT INTO mm_audit_log (org_id, actor, action, entity, entity_id, detail, staff_chat_id, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(ORG)
+            .bind(actor.as_text())
+            .bind(action)
+            .bind(entity)
+            .bind(entity_id)
+            .bind(detail)
+            .bind(staff_chat_id)
+            .bind(Utc::now().to_rfc3339())
+            .execute(pool)
+            .await;
+        if let Err(e) = res {
+            log::warn!("audit log write failed: {e}");
+        }
+    }
 }
 
 pub struct RuleSetRow {

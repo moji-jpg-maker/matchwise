@@ -13,6 +13,24 @@ fn bad(msg: impl Into<String>) -> sqlx::Error {
     sqlx::Error::Protocol(msg.into())
 }
 
+/// Which bot a ledger or outbox row belongs to. The same Telegram `update_id` can arrive from both bots, and
+/// each bot only ever sends its own outbox rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Bot {
+    #[default]
+    Candidate,
+    Staff,
+}
+
+impl Bot {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Bot::Candidate => "candidate",
+            Bot::Staff => "staff",
+        }
+    }
+}
+
 pub fn now_str() -> String {
     Utc::now().to_rfc3339()
 }
@@ -62,12 +80,28 @@ pub async fn set_sharing(pool: &SqlitePool, fields: &[String], show_first_name: 
     set_meta(pool, "telegram_show_first_name", if show_first_name { "1" } else { "0" }).await
 }
 
+/// The meta key the last handled update id is stored under, per bot.
+fn last_update_key(bot: Bot) -> &'static str {
+    match bot {
+        Bot::Candidate => "telegram_last_update_id",
+        Bot::Staff => "staff_last_update_id",
+    }
+}
+
 pub async fn last_update_id(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    Ok(get_meta(pool, "telegram_last_update_id").await?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    last_update_id_bot(pool, Bot::Candidate).await
+}
+
+pub async fn last_update_id_bot(pool: &SqlitePool, bot: Bot) -> Result<i64, sqlx::Error> {
+    Ok(get_meta(pool, last_update_key(bot)).await?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 pub async fn set_last_update_id(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    set_meta(pool, "telegram_last_update_id", &id.to_string()).await
+    set_last_update_id_bot(pool, Bot::Candidate, id).await
+}
+
+pub async fn set_last_update_id_bot(pool: &SqlitePool, bot: Bot, id: i64) -> Result<(), sqlx::Error> {
+    set_meta(pool, last_update_key(bot), &id.to_string()).await
 }
 
 // ------------------------------------------------------------------ update ledger
@@ -85,25 +119,33 @@ pub enum Claim {
 }
 
 pub async fn claim_update(pool: &SqlitePool, update_id: i64) -> Result<Claim, sqlx::Error> {
-    let inserted = sqlx::query("INSERT OR IGNORE INTO mm_telegram_updates (update_id, state, attempts, at) VALUES (?, 'claimed', 1, ?)")
-        .bind(update_id).bind(now_str()).execute(pool).await?.rows_affected();
+    claim_update_bot(pool, Bot::Candidate, update_id).await
+}
+
+pub async fn claim_update_bot(pool: &SqlitePool, bot: Bot, update_id: i64) -> Result<Claim, sqlx::Error> {
+    let inserted = sqlx::query("INSERT OR IGNORE INTO mm_telegram_updates (bot, update_id, state, attempts, at) VALUES (?, ?, 'claimed', 1, ?)")
+        .bind(bot.as_str()).bind(update_id).bind(now_str()).execute(pool).await?.rows_affected();
     if inserted == 1 {
         return Ok(Claim::Fresh);
     }
-    let (state, attempts): (String, i64) = sqlx::query_as("SELECT state, attempts FROM mm_telegram_updates WHERE update_id = ?").bind(update_id).fetch_one(pool).await?;
+    let (state, attempts): (String, i64) = sqlx::query_as("SELECT state, attempts FROM mm_telegram_updates WHERE bot = ? AND update_id = ?").bind(bot.as_str()).bind(update_id).fetch_one(pool).await?;
     if state != "claimed" {
         return Ok(Claim::Done);
     }
     if attempts >= MAX_UPDATE_ATTEMPTS {
-        sqlx::query("UPDATE mm_telegram_updates SET state = 'poison' WHERE update_id = ?").bind(update_id).execute(pool).await?;
+        sqlx::query("UPDATE mm_telegram_updates SET state = 'poison' WHERE bot = ? AND update_id = ?").bind(bot.as_str()).bind(update_id).execute(pool).await?;
         return Ok(Claim::Done);
     }
-    sqlx::query("UPDATE mm_telegram_updates SET attempts = attempts + 1 WHERE update_id = ?").bind(update_id).execute(pool).await?;
+    sqlx::query("UPDATE mm_telegram_updates SET attempts = attempts + 1 WHERE bot = ? AND update_id = ?").bind(bot.as_str()).bind(update_id).execute(pool).await?;
     Ok(Claim::Retry)
 }
 
 pub async fn finish_update(pool: &SqlitePool, update_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE mm_telegram_updates SET state = 'done' WHERE update_id = ? AND state = 'claimed'").bind(update_id).execute(pool).await?;
+    finish_update_bot(pool, Bot::Candidate, update_id).await
+}
+
+pub async fn finish_update_bot(pool: &SqlitePool, bot: Bot, update_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE mm_telegram_updates SET state = 'done' WHERE bot = ? AND update_id = ? AND state = 'claimed'").bind(bot.as_str()).bind(update_id).execute(pool).await?;
     Ok(())
 }
 
@@ -382,8 +424,11 @@ pub fn first_kept_of_album(chat_id: i64, media_group_id: Option<&str>) -> bool {
 #[derive(Debug, Clone)]
 pub struct OutboxRow {
     pub id: i64,
+    pub bot: Bot,
     pub actor: String,
-    pub profile_id: String,
+    pub profile_id: Option<String>,
+    /// Set only for staff rows: the chat the message goes to.
+    pub chat_id: Option<i64>,
     pub kind: String,
     pub text: String,
     pub keyboard: Option<Keyboard>,
@@ -403,10 +448,16 @@ fn row_to_outbox(r: &sqlx::sqlite::SqliteRow) -> Result<OutboxRow, sqlx::Error> 
         .get::<Option<String>, _>("media")
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
+    let bot = match r.get::<String, _>("bot").as_str() {
+        "staff" => Bot::Staff,
+        _ => Bot::Candidate,
+    };
     Ok(OutboxRow {
         id: r.get("id"),
+        bot,
         actor: r.get("actor"),
         profile_id: r.get("profile_id"),
+        chat_id: r.get("chat_id"),
         kind: r.get("kind"),
         text: r.get("text"),
         keyboard: kb.map(|k| serde_json::from_str(&k).map_err(|e| bad(e.to_string()))).transpose()?,
@@ -421,7 +472,7 @@ fn row_to_outbox(r: &sqlx::sqlite::SqliteRow) -> Result<OutboxRow, sqlx::Error> 
     })
 }
 
-const OUTBOX_COLS: &str = "id, actor, profile_id, kind, text, keyboard, media, media_sent_at, match_id, attempts, status, created_at, sent_at, last_error";
+const OUTBOX_COLS: &str = "id, bot, actor, profile_id, chat_id, kind, text, keyboard, media, media_sent_at, match_id, attempts, status, created_at, sent_at, last_error";
 
 pub async fn enqueue(pool: &SqlitePool, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>) -> Result<i64, sqlx::Error> {
     let mut connection = pool.acquire().await?;
@@ -432,6 +483,16 @@ pub async fn enqueue(pool: &SqlitePool, profile_id: &str, kind: &str, text: &str
 pub async fn enqueue_with_media(pool: &SqlitePool, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>, media: &[String]) -> Result<i64, sqlx::Error> {
     let mut connection = pool.acquire().await?;
     enqueue_on_as_with_media(&mut connection, matchmaking_core::autonomy::Actor::System, profile_id, kind, text, keyboard, match_id, media).await
+}
+
+/// Queue a message the staff bot will send to a staff chat. A staff row has a chat and no profile.
+pub async fn enqueue_staff(pool: &SqlitePool, chat_id: i64, kind: &str, text: &str, keyboard: Option<&Keyboard>) -> Result<i64, sqlx::Error> {
+    let now = now_str();
+    let kb = keyboard.map(|k| serde_json::to_string(k)).transpose().map_err(|e| bad(e.to_string()))?;
+    let r = sqlx::query("INSERT INTO mm_outbox (bot, chat_id, kind, text, keyboard, status, attempts, next_attempt_at, created_at, actor) VALUES ('staff', ?, ?, ?, ?, 'pending', 0, ?, ?, 'system')")
+        .bind(chat_id).bind(kind).bind(text).bind(kb).bind(&now).bind(&now)
+        .execute(pool).await?;
+    Ok(r.last_insert_rowid())
 }
 
 pub(crate) async fn enqueue_on_as(connection: &mut sqlx::SqliteConnection, actor: matchmaking_core::autonomy::Actor, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>) -> Result<i64, sqlx::Error> {
@@ -451,7 +512,7 @@ pub(crate) async fn enqueue_on_as_with_media(
     let now = now_str();
     let kb = keyboard.map(|k| serde_json::to_string(k)).transpose().map_err(|e| bad(e.to_string()))?;
     let media = if media.is_empty() { None } else { Some(serde_json::to_string(media).map_err(|e| bad(e.to_string()))?) };
-    let r = sqlx::query("INSERT INTO mm_outbox (profile_id, kind, text, keyboard, media, match_id, status, attempts, next_attempt_at, created_at, actor) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)")
+    let r = sqlx::query("INSERT INTO mm_outbox (bot, profile_id, kind, text, keyboard, media, match_id, status, attempts, next_attempt_at, created_at, actor) VALUES ('candidate', ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)")
         .bind(profile_id).bind(kind).bind(text).bind(kb).bind(media).bind(match_id).bind(&now).bind(&now).bind(actor.as_text())
         .execute(connection).await?;
     Ok(r.last_insert_rowid())
@@ -472,8 +533,12 @@ pub async fn shareable_photo_ids(pool: &SqlitePool, profile_id: &str) -> Result<
 }
 
 pub async fn due(pool: &SqlitePool, limit: i64) -> Result<Vec<OutboxRow>, sqlx::Error> {
-    let rows = sqlx::query(&format!("SELECT {OUTBOX_COLS} FROM mm_outbox WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY id LIMIT ?"))
-        .bind(now_str()).bind(limit).fetch_all(pool).await?;
+    due_bot(pool, Bot::Candidate, limit).await
+}
+
+pub async fn due_bot(pool: &SqlitePool, bot: Bot, limit: i64) -> Result<Vec<OutboxRow>, sqlx::Error> {
+    let rows = sqlx::query(&format!("SELECT {OUTBOX_COLS} FROM mm_outbox WHERE bot = ? AND status = 'pending' AND next_attempt_at <= ? ORDER BY id LIMIT ?"))
+        .bind(bot.as_str()).bind(now_str()).bind(limit).fetch_all(pool).await?;
     rows.iter().map(row_to_outbox).collect()
 }
 

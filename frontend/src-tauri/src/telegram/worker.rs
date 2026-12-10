@@ -121,11 +121,58 @@ async fn fetch_photo(pool: &SqlitePool, api: &dyn TelegramApi, store: &PhotoStor
     }
 }
 
-/// Deliver due outbox messages. A person who is no longer reachable (unlinked, withdrew consent, stopped
-/// notifications) never receives anything that was queued earlier: the message is cancelled instead.
+/// Deliver the candidate bot's due outbox messages.
 pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &PhotoStore) -> Result<FlushStats, String> {
+    flush_outbox_bot(pool, repo::Bot::Candidate, api, store).await
+}
+
+/// Deliver due outbox messages for one bot. A person who is no longer reachable (unlinked, withdrew consent,
+/// stopped notifications) never receives anything that was queued earlier: the message is cancelled instead.
+/// A staff row has no profile: it goes straight to its chat.
+pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn TelegramApi, store: &PhotoStore) -> Result<FlushStats, String> {
     let mut stats = FlushStats::default();
-    for row in repo::due(pool, 20).await.map_err(err)? {
+    for row in repo::due_bot(pool, bot, 20).await.map_err(err)? {
+        if row.bot == repo::Bot::Staff {
+            let Some(chat_id) = row.chat_id else {
+                repo::cancel(pool, row.id, "staff row without a chat").await.map_err(err)?;
+                stats.cancelled += 1;
+                continue;
+            };
+            match api.send_message(chat_id, &row.text, row.keyboard.as_ref()).await {
+                Ok(_) => {
+                    repo::mark_sent(pool, row.id).await.map_err(err)?;
+                    stats.sent += 1;
+                }
+                Err(TgError::Unauthorized) => return Err(TgError::Unauthorized.to_string()),
+                Err(TgError::Forbidden) => {
+                    repo::mark_failed(pool, row.id, "the chat blocked the bot", None).await.map_err(err)?;
+                    stats.failed += 1;
+                    stats.blocked += 1;
+                }
+                Err(TgError::RateLimited { retry_after_secs }) => {
+                    repo::mark_failed(pool, row.id, "rate limited", Some(retry_after_secs as i64 + 1)).await.map_err(err)?;
+                    stats.retried += 1;
+                    stats.rate_limited += 1;
+                    break;
+                }
+                Err(TgError::BadRequest(m)) => {
+                    repo::mark_failed(pool, row.id, &m, None).await.map_err(err)?;
+                    stats.failed += 1;
+                }
+                Err(e @ (TgError::Network(_) | TgError::Other(_) | TgError::Conflict)) => {
+                    if row.attempts + 1 >= MAX_ATTEMPTS {
+                        repo::mark_failed(pool, row.id, &e.to_string(), None).await.map_err(err)?;
+                        stats.failed += 1;
+                    } else {
+                        let backoff = 30i64 * (1i64 << row.attempts.min(6));
+                        repo::mark_failed(pool, row.id, &e.to_string(), Some(backoff)).await.map_err(err)?;
+                        stats.retried += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let profile_id = row.profile_id.clone().unwrap_or_default();
         if row.actor.starts_with("agent:") {
             let policy = crate::mm::autonomy_repo::AutonomyRepo::load_policy(pool).await.map_err(err)?;
             if policy.paused || crate::mm::autonomy::ai_gate(pool).await? != matchmaking_core::autonomy::AiGate::Open {
@@ -136,17 +183,17 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
                 None => None,
             };
             let waiting = if row.kind == "request_info" {
-                super::agent_message::info_delivery_allowed(pool, &row.profile_id, row.id, &row.text).await?
+                super::agent_message::info_delivery_allowed(pool, &profile_id, row.id, &row.text).await?
             } else if row.kind == "agent_message" {
                 if let Some(id) = row.match_id.as_deref() {
-                    super::agent_message::delivery_allowed(pool, &row.profile_id, id, &row.text).await?
+                    super::agent_message::delivery_allowed(pool, &profile_id, id, &row.text).await?
                 } else { false }
             } else if matches!(row.kind.as_str(), "profile_reminder" | "intro_reminder") {
-                super::follow_up::still_eligible(pool, &row.profile_id, row.match_id.as_deref()).await?
+                super::follow_up::still_eligible(pool, &profile_id, row.match_id.as_deref()).await?
             } else { current.is_some_and(|m| !m.hidden && m.hold_reason.is_none()
                 && m.status == matchmaking_core::MatchStatus::IntroductionProposed
-                && ((m.profile_a == row.profile_id && m.a_response == matchmaking_core::Interest::Unknown)
-                    || (m.profile_b == row.profile_id && m.b_response == matchmaking_core::Interest::Unknown))) };
+                && ((m.profile_a == profile_id && m.a_response == matchmaking_core::Interest::Unknown)
+                    || (m.profile_b == profile_id && m.b_response == matchmaking_core::Interest::Unknown))) };
             if !waiting {
                 repo::cancel(pool, row.id, "candidate no longer awaiting this message").await.map_err(err)?;
                 if row.kind == "request_info" { super::agent_message::clear_info(pool, row.id).await?; }
@@ -154,7 +201,7 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
                 continue;
             }
         }
-        let link = repo::link_by_profile(pool, &row.profile_id).await.map_err(err)?.filter(|l| l.consented && l.notifications_enabled);
+        let link = repo::link_by_profile(pool, &profile_id).await.map_err(err)?.filter(|l| l.consented && l.notifications_enabled);
         let Some(link) = link else {
             repo::cancel(pool, row.id, "recipient not reachable").await.map_err(err)?;
             if row.kind == "request_info" { super::agent_message::clear_info(pool, row.id).await?; }
@@ -173,7 +220,7 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
                 Err(TgError::Unauthorized) => return Err(TgError::Unauthorized.to_string()),
                 Err(TgError::Forbidden) => {
                     repo::mark_failed(pool, row.id, "the person blocked the bot", None).await.map_err(err)?;
-                    repo::set_notifications(pool, &row.profile_id, false).await.map_err(err)?;
+                    repo::set_notifications(pool, &profile_id, false).await.map_err(err)?;
                     stats.failed += 1;
                     stats.blocked += 1;
                     continue;
@@ -200,7 +247,7 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
             Err(TgError::Forbidden) => {
                 // The person blocked the bot: stop trying and stop queueing for them.
                 repo::mark_failed(pool, row.id, "the person blocked the bot", None).await.map_err(err)?;
-                repo::set_notifications(pool, &row.profile_id, false).await.map_err(err)?;
+                repo::set_notifications(pool, &profile_id, false).await.map_err(err)?;
                 stats.failed += 1;
                 stats.blocked += 1;
             }
@@ -293,11 +340,15 @@ async fn send_one_photo(api: &dyn TelegramApi, store: &PhotoStore, chat_id: i64,
 }
 
 #[derive(Clone)]
-pub(super) struct Ctx {
+pub(crate) struct Ctx {
     pub status: Arc<Mutex<RuntimeStatus>>,
     pub admin_chat_id: i64,
     pub state: SharedState,
     pub store: PhotoStore,
+    /// Which bot this run belongs to. Staff updates are dispatched to the staff engine.
+    pub bot: repo::Bot,
+    /// Present only for the staff bot: the allowlist, refusal rate-limit and reload handle.
+    pub staff: Option<Arc<crate::staff::StaffRuntime>>,
 }
 
 /// Handle one update at most once. The update is claimed in `mm_telegram_updates` first and marked done as soon as
@@ -306,7 +357,7 @@ pub(super) struct Ctx {
 /// failed and the update must not be skipped.
 pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, update: Update, ctx: &Ctx) -> Result<(), String> {
     let id = update.update_id;
-    match repo::claim_update(pool, id).await.map_err(err)? {
+    match repo::claim_update_bot(pool, ctx.bot, id).await.map_err(err)? {
         repo::Claim::Done => {
             log::debug!("update {id} was already handled; skipped");
             return Ok(());
@@ -314,17 +365,22 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         repo::Claim::Fresh | repo::Claim::Retry => {}
     }
     let chat = update.message.as_ref().map(|m| m.chat.id).or_else(|| update.callback_query.as_ref().map(|c| c.from.id));
-    let replies = match super::admin::intercept(pool, &update, ctx).await {
-        Some(replies) => replies,
-        None => match engine::handle_update(pool, update).await {
-            Ok(r) => r,
-            Err(e) => {
-                log::error!("Telegram update failed: {e}");
-                chat.map(|c| vec![Reply::text(c, "Sorry, something went wrong on my side. Please try again in a moment.")]).unwrap_or_default()
-            }
-        },
+    let handled = if ctx.bot == repo::Bot::Staff {
+        crate::staff::engine::handle_update(pool, &update, ctx).await
+    } else {
+        match super::admin::intercept(pool, &update, ctx).await {
+            Some(replies) => Ok(replies),
+            None => engine::handle_update(pool, update).await,
+        }
     };
-    repo::finish_update(pool, id).await.map_err(err)?;
+    let replies = match handled {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("Telegram update failed: {e}");
+            chat.map(|c| vec![Reply::text(c, "Sorry, something went wrong on my side. Please try again in a moment.")]).unwrap_or_default()
+        }
+    };
+    repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
     for r in &replies {
         deliver_reply(pool, api, r, ctx).await;
     }
@@ -332,6 +388,21 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
 }
 
 async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
+    if let Reply::Menu { chat_id, message_id, text, keyboard } = reply {
+        if let Some(id) = message_id {
+            if let Err(e) = api.edit_message_text(*chat_id, *id, text, Some(keyboard)).await {
+                log::debug!("could not edit the staff menu: {e}");
+            }
+        } else {
+            match api.send_message(*chat_id, text, Some(keyboard)).await {
+                Ok(id) => {
+                    let _ = crate::staff::state::set_menu_message(pool, *chat_id, id).await;
+                }
+                Err(e) => log::warn!("could not send the staff menu: {e}"),
+            }
+        }
+        return;
+    }
     if let Reply::SendPhotos { chat_id, profile_id: _, photo_ids } = reply {
         if let Err(e) = send_reply_photos(pool, api, &ctx.store, *chat_id, photo_ids).await {
             log::warn!("could not send profile photos: {e}");
@@ -430,6 +501,8 @@ pub struct TelegramRuntime {
     running: tokio::sync::Mutex<Option<Running>>,
     status: Arc<Mutex<RuntimeStatus>>,
     state: SharedState,
+    bot: repo::Bot,
+    staff: Option<Arc<crate::staff::StaffRuntime>>,
 }
 
 /// Where the supervisor is in its life cycle. The desktop app never sets it and leaves it `Stopped`.
@@ -459,6 +532,20 @@ impl SupState {
 pub type SharedState = Arc<Mutex<SupState>>;
 
 impl TelegramRuntime {
+    /// A runtime for the staff bot (the default is the candidate bot).
+    pub fn for_bot(bot: repo::Bot) -> Self {
+        Self { bot, ..Self::default() }
+    }
+
+    /// A staff runtime carrying the allowlist and reload handle.
+    pub fn staff(staff: Arc<crate::staff::StaffRuntime>) -> Self {
+        Self { bot: repo::Bot::Staff, staff: Some(staff), ..Self::default() }
+    }
+
+    pub fn bot(&self) -> repo::Bot {
+        self.bot
+    }
+
     pub fn status(&self) -> RuntimeStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -479,6 +566,7 @@ impl TelegramRuntime {
 
     /// `admin_chat_id` is the one chat that may use the operator commands; 0 turns them off.
     pub async fn start_with(&self, pool: SqlitePool, api: Arc<dyn TelegramApi>, photos_dir: PathBuf, admin_chat_id: i64) -> Result<BotInfo, TgError> {
+        let bot = self.bot;
         let mut guard = self.running.lock().await;
         if let Some(running) = guard.as_ref() {
             // A revoked token ends the poll loop on its own, which leaves a dead handle behind while the
@@ -498,7 +586,9 @@ impl TelegramRuntime {
             }
         }
         let me = api.get_me().await?;
-        let _ = api.set_commands().await; // cosmetic
+        if bot == repo::Bot::Candidate {
+            let _ = api.set_commands().await; // cosmetic; the staff bot pushes scoped menus instead
+        }
         repo::set_meta(&pool, "telegram_bot_username", &me.username).await.map_err(|e| TgError::Other(e.to_string()))?;
         let run = self.status.lock().map(|s| s.run).unwrap_or(0) + 1;
         if let Ok(mut s) = self.status.lock() {
@@ -506,9 +596,9 @@ impl TelegramRuntime {
         }
         let cancel = CancellationToken::new();
         let store = PhotoStore::new(photos_dir);
-        let ctx = Ctx { status: self.status.clone(), admin_chat_id, state: self.state.clone(), store: store.clone() };
+        let ctx = Ctx { status: self.status.clone(), admin_chat_id, state: self.state.clone(), store: store.clone(), bot, staff: self.staff.clone() };
         let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store.clone(), cancel.clone(), ctx, run));
-        let outbox = tokio::spawn(outbox_loop(pool, api, store, cancel.clone(), self.status.clone(), run));
+        let outbox = tokio::spawn(outbox_loop(pool, api, store, cancel.clone(), self.status.clone(), run, bot));
         *guard = Some(Running { cancel, tasks: vec![poll, outbox] });
         Ok(me)
     }
@@ -543,8 +633,9 @@ pub const CONFLICT_PAUSE: Duration = Duration::from_secs(30);
 
 async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStore, cancel: CancellationToken, ctx: Ctx, run: u64) {
     let status = ctx.status.clone();
+    let bot = ctx.bot;
     let _guard = RunGuard::new(status.clone(), run, cancel.clone());
-    let mut offset = repo::last_update_id(&pool).await.unwrap_or(0) + 1;
+    let mut offset = repo::last_update_id_bot(&pool, bot).await.unwrap_or(0) + 1;
     loop {
         let res = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -563,7 +654,7 @@ async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStor
                         break;
                     }
                     offset = offset.max(id + 1);
-                    let _ = repo::set_last_update_id(&pool, id).await;
+                    let _ = repo::set_last_update_id_bot(&pool, bot, id).await;
                     touch(&status, |s| s.processed_updates += 1);
                 }
                 if ledger_failed {
@@ -572,10 +663,12 @@ async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStor
                     }
                     continue;
                 }
-                // After each batch (an empty one included, which is what a quiet long poll returns) fetch the photos
-                // those updates queued, and any that an earlier round could not get.
-                if let Err(e) = download_pending_photos(&pool, api.as_ref(), &store).await {
-                    log::warn!("photo download round failed: {e}");
+                // Only the candidate bot handles photos. After each batch (an empty one included, which is what a
+                // quiet long poll returns) fetch the photos those updates queued, and any an earlier round could not.
+                if bot == repo::Bot::Candidate {
+                    if let Err(e) = download_pending_photos(&pool, api.as_ref(), &store).await {
+                        log::warn!("photo download round failed: {e}");
+                    }
                 }
             }
             Err(TgError::Unauthorized) => {
@@ -614,11 +707,11 @@ async fn poll_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStor
     }
 }
 
-async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStore, cancel: CancellationToken, status: Arc<Mutex<RuntimeStatus>>, run: u64) {
+async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoStore, cancel: CancellationToken, status: Arc<Mutex<RuntimeStatus>>, run: u64, bot: repo::Bot) {
     let _guard = RunGuard::new(status.clone(), run, cancel.clone());
     let mut ticks: u64 = 0;
     loop {
-        match flush_outbox(&pool, api.as_ref(), &store).await {
+        match flush_outbox_bot(&pool, bot, api.as_ref(), &store).await {
             Ok(st) => {
                 if st.sent + st.blocked + st.rate_limited > 0 {
                     touch(&status, |s| {
@@ -638,7 +731,8 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoSt
             }
             Err(e) => touch(&status, |s| s.last_error = Some(e)),
         }
-        if ticks % 300 == 0 {
+        // Reminders and tidy-up are the candidate bot's job; running them on both bots would double-queue them.
+        if bot == repo::Bot::Candidate && ticks % 300 == 0 {
             // every ~10 minutes (2s ticks): reminders; every ~hour: tidy old delivered messages
             if let Err(e) = notify::queue_reminders(&pool).await {
                 log::warn!("reminders failed: {e}");
@@ -647,7 +741,7 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoSt
                 log::warn!("registration reminders failed: {e}");
             }
         }
-        if ticks % 1800 == 0 {
+        if bot == repo::Bot::Candidate && ticks % 1800 == 0 {
             let _ = repo::purge_outbox(&pool, 30).await;
             let _ = repo::purge_updates(&pool, 7).await;
         }

@@ -27,7 +27,8 @@ matchwise ctl veto RUN_ID
 ```
 
 Exit codes: 0 ok, 1 connection or HTTP error, 2 usage error, 3 unauthorized. `reload` reports the fields that need a
-restart: `data_dir`, `admin_addr`, `admin_token_file`, `admin_chat_id`, `api_base` and the token itself.
+restart: `data_dir`, `admin_addr`, `admin_token_file`, `admin_chat_id`, `api_base`, `staff_token`, `staff_api_base`
+and the token itself.
 
 ## Spend
 
@@ -39,6 +40,8 @@ three values are written to `mm_meta` on boot and reload, so the chat, the API a
 ## Alerts and automatic pauses
 
 Alerts go to `admin_chat_id`, deduplicated per key to one an hour. Alert text carries counts and fixed words only.
+When the staff bot is on (see below) they go to every owner through it instead, and `[staff].alerts` decides whether
+any are sent at all.
 
 - `invalid_token`, `blocked_bot`, `telegram_rate_limited`, `polling_conflict`: Telegram-side checks; they alert but
   never pause the agent.
@@ -58,3 +61,31 @@ An operator `pause`/`resume` clears any automatic pause, so an operator pause st
 ## Telegram control plane
 
 The daemon supervises the bot: a crashed or failed worker restarts with backoff (1s to 60s). A 409 (another poller) pauses polling for 30s; an invalid token (401) is fatal and `/healthz` reports `telegram_fatal`. `/metrics` exposes `matchwise_telegram_up`, `matchwise_telegram_state{state=...}` and the counters. Only the chat in `admin_chat_id` may use `/status /pause /resume /spend /digest /veto <run_id>`; message the bot with `/start` from that account first so it can deliver alerts. Each alert fires at most once per hour.
+
+## Staff bot
+
+Set `[staff]` in `matchwise.toml` and put the token in `MATCHWISE_STAFF_TOKEN` (or `[staff].token_file`). The staff
+bot is a second bot, separate from the candidate bot; the daemon runs both when a staff token resolves and keeps the
+single-bot behaviour when it does not.
+
+```toml
+[staff]
+token_env = "MATCHWISE_STAFF_TOKEN"
+alerts = true
+
+[[staff.members]]
+chat_id = 123456789
+role = "owner"        # owner or matchmaker
+name = "Boss"
+```
+
+- Roles: `owner` may use `/ops`; `matchmaker` gets the shared areas only. A private chat that is not on the list gets
+  one fixed refusal, at most once an hour; group chats and unknown callbacks are ignored.
+- The home menu is Persian by default; `/language` switches to English and the choice is remembered per chat.
+- `/ops` shows status, pause, resume, spend, digest, `veto <run_id>` (also `veto 12`), reload and a doctor summary.
+  Ops actions are audited as `operator` with the owner's chat id.
+- Each owner must `/start` the staff bot once: alerts and the 09:00 digest go to every owner through it.
+- At least one owner is required while the staff bot is on. With no owner and `admin_chat_id` set, the admin chat
+  stands in as an owner named `admin` (a deprecation warning is reported).
+- `matchwise doctor --deep` checks the staff token (`getMe`, and that it differs from the candidate bot's) and sends
+  a test message to each owner through the staff bot.

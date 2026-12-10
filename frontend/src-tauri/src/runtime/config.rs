@@ -94,6 +94,40 @@ impl Default for Telegram {
     }
 }
 
+/// One configured staff member. The name is for the operator's own reading only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaffMember {
+    pub chat_id: i64,
+    pub role: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The optional second bot for the people running the operation. Enabled only when a staff token resolves.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Staff {
+    pub token_env: String,
+    pub token_file: PathBuf,
+    pub api_base: String,
+    /// Whether operational alerts go to the owners through the staff bot.
+    pub alerts: bool,
+    pub members: Vec<StaffMember>,
+}
+
+impl Default for Staff {
+    fn default() -> Self {
+        Self {
+            token_env: "MATCHWISE_STAFF_TOKEN".into(),
+            token_file: PathBuf::new(),
+            api_base: "https://api.telegram.org".into(),
+            alerts: true,
+            members: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Autonomy {
@@ -136,6 +170,7 @@ pub struct RuntimeConfig {
     pub ai: Ai,
     pub telegram: Telegram,
     pub autonomy: Autonomy,
+    pub staff: Staff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +369,19 @@ impl RuntimeConfig {
             self.telegram.api_base = value.to_string();
         }
 
+        if let Some(value) = env_str(env, "MATCHWISE_STAFF_TOKEN_ENV") {
+            self.staff.token_env = value.to_string();
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_STAFF_TOKEN_FILE") {
+            self.staff.token_file = PathBuf::from(value);
+        }
+        if let Some(value) = env_str(env, "MATCHWISE_STAFF_API_BASE") {
+            self.staff.api_base = value.to_string();
+        }
+        if let Some(value) = env_parse::<bool>(env, "MATCHWISE_STAFF_ALERTS", issues) {
+            self.staff.alerts = value;
+        }
+
         if let Some(value) = env_str(env, "MATCHWISE_AUTONOMY_LEVEL") {
             self.autonomy.level = value.to_string();
         }
@@ -399,6 +447,42 @@ impl RuntimeConfig {
             return Ok((!token.is_empty()).then(|| token.to_string()));
         }
         Ok(env_str(env, &self.telegram.token_env).map(str::to_string))
+    }
+
+    /// The staff bot token, from `token_file` when set, otherwise from `token_env`. `None` keeps the legacy
+    /// single-bot behaviour.
+    pub fn telegram_staff_token(&self, env: &BTreeMap<String, String>) -> Result<Option<String>, String> {
+        if !self.staff.token_file.as_os_str().is_empty() {
+            let text = std::fs::read_to_string(&self.staff.token_file).map_err(|error| {
+                format!("{} could not be read: {error}", self.staff.token_file.display())
+            })?;
+            let token = text.trim();
+            return Ok((!token.is_empty()).then(|| token.to_string()));
+        }
+        Ok(env_str(env, &self.staff.token_env).map(str::to_string))
+    }
+
+    /// The configured staff members, with the admin-chat fallback applied. A duplicate chat id keeps the last
+    /// entry. When staff is enabled with no owner and `admin_chat_id` is set, an owner named "admin" is added.
+    pub fn resolved_staff_members(&self, env: &BTreeMap<String, String>) -> Vec<crate::staff::access::Member> {
+        use crate::staff::access::{Member, Role};
+        let mut members: Vec<Member> = Vec::new();
+        for configured in &self.staff.members {
+            let Ok(role) = Role::parse(&configured.role) else { continue };
+            if configured.chat_id == 0 {
+                continue;
+            }
+            if let Some(existing) = members.iter_mut().find(|m| m.chat_id == configured.chat_id) {
+                *existing = Member { chat_id: configured.chat_id, role, name: configured.name.clone() };
+            } else {
+                members.push(Member { chat_id: configured.chat_id, role, name: configured.name.clone() });
+            }
+        }
+        let enabled = self.telegram_staff_token(env).ok().flatten().is_some();
+        if enabled && !members.iter().any(|m| m.role == Role::Owner) && self.telegram.admin_chat_id != 0 {
+            members.push(Member { chat_id: self.telegram.admin_chat_id, role: Role::Owner, name: Some("admin".into()) });
+        }
+        members
     }
 
     /// Everything `doctor` should report about this configuration. Errors are reasons a daemon must not start;
@@ -563,7 +647,34 @@ impl RuntimeConfig {
             }
             Err(error) => issues.push(ConfigIssue::error("telegram_token_unreadable", error)),
         }
-        if self.telegram.admin_chat_id == 0 {
+        // The staff bot is enabled only when its token resolves.
+        let staff_token = match self.telegram_staff_token(env) {
+            Ok(token) => token,
+            Err(error) => {
+                issues.push(ConfigIssue::error("staff_token_unreadable", error));
+                None
+            }
+        };
+        let staff_enabled = staff_token.is_some();
+        if let Some(token) = &staff_token {
+            if !valid_bot_token(token) {
+                issues.push(ConfigIssue::error(
+                    "staff_token_malformed",
+                    "the staff bot token is not shaped like <digits>:<secret>; check the BotFather value",
+                ));
+            }
+            if let Ok(Some(candidate)) = self.telegram_token(env) {
+                if &candidate == token {
+                    issues.push(ConfigIssue::error(
+                        "staff_token_same_as_candidate",
+                        "the staff bot token is identical to the candidate bot token; use a separate bot",
+                    ));
+                }
+            }
+        }
+        // With the staff bot on, `[staff].alerts` governs alerting and the candidate `[telegram]` chat is unused,
+        // so a zero admin chat is only a problem for the legacy single-bot setup.
+        if self.telegram.admin_chat_id == 0 && !staff_enabled {
             if self.telegram.alerts {
                 issues.push(ConfigIssue::error(
                     "admin_chat_unset",
@@ -589,6 +700,54 @@ impl RuntimeConfig {
                     "[telegram].api_base {:?} must be an http(s) URL",
                     self.telegram.api_base
                 ),
+            ));
+        }
+
+        if !self.staff.api_base.starts_with("http") {
+            issues.push(ConfigIssue::error(
+                "staff_api_base_invalid",
+                format!("[staff].api_base {:?} must be an http(s) URL", self.staff.api_base),
+            ));
+        }
+        let mut seen_chats: Vec<i64> = Vec::new();
+        let mut owner_seen = false;
+        for member in &self.staff.members {
+            match crate::staff::access::Role::parse(&member.role) {
+                Ok(crate::staff::access::Role::Owner) => owner_seen = true,
+                Ok(_) => {}
+                Err(error) => issues.push(ConfigIssue::error("staff_role_invalid", error)),
+            }
+            if member.chat_id == 0 {
+                issues.push(ConfigIssue::error(
+                    "staff_chat_id_invalid",
+                    "[staff.members].chat_id must be a non-zero chat id",
+                ));
+            } else if seen_chats.contains(&member.chat_id) {
+                issues.push(ConfigIssue::error(
+                    "staff_chat_id_duplicate",
+                    format!("[staff.members].chat_id {} is listed more than once", member.chat_id),
+                ));
+            } else {
+                seen_chats.push(member.chat_id);
+            }
+        }
+        if staff_enabled && !owner_seen {
+            if self.telegram.admin_chat_id != 0 {
+                issues.push(ConfigIssue::warning(
+                    "staff_owner_from_admin",
+                    "[staff] has no owner; the admin chat is being used as an owner by default. Add an explicit [staff.members] owner.",
+                ));
+            } else {
+                issues.push(ConfigIssue::error(
+                    "staff_owner_missing",
+                    "[staff] is enabled with no owner and [telegram].admin_chat_id is 0; add an owner or set the admin chat",
+                ));
+            }
+        }
+        if !staff_enabled && !self.staff.members.is_empty() {
+            issues.push(ConfigIssue::warning(
+                "staff_members_ignored",
+                "[staff.members] is configured but no staff token is set; the staff bot stays off",
             ));
         }
 
@@ -906,5 +1065,66 @@ model_calls_per_hour = 40
             assert_eq!(parse_level(text), Ok(level));
         }
         assert!(parse_level("l9").is_err());
+    }
+
+    fn local_config() -> RuntimeConfig {
+        let mut config = RuntimeConfig::default();
+        config.ai.base_url = "http://127.0.0.1:8080".into();
+        config
+    }
+
+    fn member(chat_id: i64, role: &str) -> StaffMember {
+        StaffMember { chat_id, role: role.into(), name: None }
+    }
+
+    const STAFF_TOKEN: &str = "223456789:AAH6yq3nb2gS9l0vXW1pQ7rT4uY8zK";
+
+    #[test]
+    fn staff_members_are_validated() {
+        let staff_env = env(&[("MATCHWISE_STAFF_TOKEN", STAFF_TOKEN)]);
+
+        let mut config = local_config();
+        config.staff.members = vec![member(5, "boss")];
+        assert!(codes(&config.validate(&staff_env)).contains(&"staff_role_invalid"));
+
+        let mut config = local_config();
+        config.staff.members = vec![member(0, "owner")];
+        assert!(codes(&config.validate(&staff_env)).contains(&"staff_chat_id_invalid"));
+
+        let mut config = local_config();
+        config.staff.members = vec![member(5, "owner"), member(5, "matchmaker")];
+        assert!(codes(&config.validate(&staff_env)).contains(&"staff_chat_id_duplicate"));
+
+        let mut config = local_config();
+        config.staff.members = vec![member(5, "owner")];
+        let same = env(&[("MATCHWISE_TELEGRAM_TOKEN", STAFF_TOKEN), ("MATCHWISE_STAFF_TOKEN", STAFF_TOKEN)]);
+        assert!(codes(&config.validate(&same)).contains(&"staff_token_same_as_candidate"));
+    }
+
+    #[test]
+    fn staff_needs_an_owner_or_the_admin_chat() {
+        let staff_env = env(&[("MATCHWISE_STAFF_TOKEN", STAFF_TOKEN)]);
+
+        // A matchmaker only, with no admin chat to fall back on, is an error.
+        let mut config = local_config();
+        config.staff.members = vec![member(5, "matchmaker")];
+        assert!(codes(&config.validate(&staff_env)).contains(&"staff_owner_missing"));
+
+        // The admin chat stands in as an owner, with a deprecation warning.
+        let mut config = local_config();
+        config.staff.members = vec![member(5, "matchmaker")];
+        config.telegram.admin_chat_id = 42;
+        assert!(codes(&config.validate(&staff_env)).contains(&"staff_owner_from_admin"));
+        let members = config.resolved_staff_members(&staff_env);
+        assert!(members.iter().any(|m| m.chat_id == 42
+            && m.role == crate::staff::access::Role::Owner
+            && m.name.as_deref() == Some("admin")));
+
+        // Members configured while the staff bot is off are only a warning.
+        let mut config = local_config();
+        config.staff.members = vec![member(5, "owner")];
+        let issues = config.validate(&env(&[("MATCHWISE_TELEGRAM_TOKEN", "123456789:AAH6yq3nb2gS9l0vXW1pQ7rT4uY8zK")]));
+        assert!(codes(&issues).contains(&"staff_members_ignored"));
+        assert!(!codes(&issues).contains(&"staff_owner_missing"));
     }
 }

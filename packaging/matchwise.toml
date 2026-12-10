@@ -18,6 +18,20 @@ admin_chat_id = 0          # required while alerts = true
 alerts = true
 open_registration = true
 
+[staff]
+# A second bot for the people running the operation. Leave the token unset to keep the single-bot behaviour; with it
+# set, every owner must /start this bot once before alerts can arrive.
+token_env = "MATCHWISE_STAFF_TOKEN"
+api_base = "https://api.telegram.org"
+# Send alerts to every owner through the staff bot. Takes over from [telegram].alerts while the staff bot is on.
+alerts = true
+# Owners may run /ops; matchmakers only get the shared areas. At least one owner is required, unless admin_chat_id
+# can stand in for one.
+# [[staff.members]]
+# chat_id = 123456789
+# role = "owner"           # owner or matchmaker
+# name = "Boss"
+
 [autonomy]
 level = "l4"
 model_calls_per_hour = 120

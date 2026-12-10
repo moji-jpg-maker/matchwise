@@ -327,7 +327,7 @@ struct Seen {
     circuit: Option<circuit::State>,
 }
 
-pub(crate) async fn run_loop(pool: SqlitePool, alerter: Alerter, cancel: CancellationToken) {
+pub(crate) async fn run_loop(pool: SqlitePool, alerter: std::sync::Arc<Alerter>, cancel: CancellationToken) {
     let mut seen = Seen::default();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -338,7 +338,7 @@ pub(crate) async fn run_loop(pool: SqlitePool, alerter: Alerter, cancel: Cancell
             _ = ticker.tick() => {}
         }
         let now = chrono::Utc::now().timestamp();
-        if let Err(error) = tick(&pool, &alerter, &mut seen, now).await {
+        if let Err(error) = tick(&pool, alerter.as_ref(), &mut seen, now).await {
             log::warn!("anomaly monitor tick failed: {error}");
         }
     }
@@ -394,7 +394,7 @@ mod tests {
 
     fn alerter(pool: &SqlitePool) -> (Alerter, Arc<FakeApi>) {
         let api = Arc::new(FakeApi::default());
-        let alerter = Alerter::new(pool.clone(), api.clone(), 1, true, Duration::from_secs(3600));
+        let alerter = Alerter::new(pool.clone(), api.clone(), vec![1], true, Duration::from_secs(3600));
         (alerter, api)
     }
 

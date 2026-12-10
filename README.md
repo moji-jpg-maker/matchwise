@@ -52,6 +52,11 @@ The interface is available in English and Persian (فارسی, right to left). S
 Matchwise can talk to candidates through a bot you create yourself (BotFather). See the Telegram page in the app and `docs/matchmaking/M5_STATUS.md`. On WSL or a machine without a credential store,
 provide the token as `MATCHWISE_TELEGRAM_TOKEN`. The bot answers only while the app is running.
 
+The headless daemon can also run a second, staff bot for the people running the operation (owners and matchmakers),
+with a home menu and an owner-only `/ops`. Configure `[staff]` and set `MATCHWISE_STAFF_TOKEN`; see
+`packaging/RUNBOOK.md` and `docs/matchmaking/M14_STATUS.md`. Each owner must `/start` the staff bot once so alerts
+and the daily digest can reach them.
+
 ## AI assistant
 Optional and off by default. Recommended: a model on this computer (Ollama); see the AI page in the app and `docs/matchmaking/M6_STATUS.md`. For a cloud provider on WSL or a machine without a
 credential store, provide the key as `MATCHWISE_AI_API_KEY`.

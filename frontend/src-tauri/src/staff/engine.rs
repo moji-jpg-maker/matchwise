@@ -1,0 +1,279 @@
+//! Entry point for the staff bot: the access gate, and routing of commands and callbacks.
+//!
+//! The gate is deliberately narrow. A message is served only when it is a private chat, the sender is a person,
+//! `from.id == chat.id`, and the chat is on the staff list. A private chat that is not on the list gets one
+//! fixed bilingual refusal, at most once an hour; group chats and callbacks from unknown users are ignored.
+
+use matchmaking_core::Locale;
+use sqlx::SqlitePool;
+
+use super::access::{can, Area, Role};
+use super::{menu, ops, render, state, StaffRuntime};
+use crate::telegram::engine::parse_command;
+use crate::telegram::types::{button, CallbackQuery, Message, Reply, Update};
+use crate::telegram::worker::Ctx;
+
+type R = Result<Vec<Reply>, String>;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+/// The longest a Telegram callback token may be.
+pub const MAX_CALLBACK_BYTES: usize = 64;
+
+/// Build a callback token, asserting in debug builds that it fits Telegram's 64-byte limit.
+fn token(data: impl Into<String>) -> String {
+    let data = data.into();
+    debug_assert!(data.len() <= MAX_CALLBACK_BYTES, "callback data too long: {data}");
+    data
+}
+
+pub async fn handle_update(pool: &SqlitePool, update: &Update, ctx: &Ctx) -> R {
+    let Some(staff) = ctx.staff.as_ref() else { return Ok(vec![]) };
+    if let Some(cb) = &update.callback_query {
+        return handle_callback(pool, staff, ctx, cb).await;
+    }
+    if let Some(msg) = &update.message {
+        return handle_message(pool, staff, ctx, msg).await;
+    }
+    Ok(vec![])
+}
+
+// ------------------------------------------------------------------ messages
+
+async fn handle_message(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, msg: &Message) -> R {
+    if msg.chat.kind != "private" {
+        return Ok(vec![]);
+    }
+    let Some(from) = &msg.from else { return Ok(vec![]) };
+    if from.is_bot || from.id != msg.chat.id {
+        return Ok(vec![]);
+    }
+    let chat_id = msg.chat.id;
+    let Some(role) = staff.role_of(chat_id) else {
+        if staff.should_refuse(chat_id) {
+            return Ok(vec![Reply::text(chat_id, render::refusal())]);
+        }
+        return Ok(vec![]);
+    };
+    let loc = state::locale(pool, chat_id).await.map_err(err)?;
+    let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        return show_home(pool, chat_id, role, loc).await;
+    };
+    route_command(pool, staff, ctx, chat_id, role, loc, text).await
+}
+
+async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i64, role: Role, loc: Locale, text: &str) -> R {
+    let Some((cmd, arg)) = parse_command(text) else {
+        return show_home(pool, chat_id, role, loc).await;
+    };
+    match cmd.as_str() {
+        "start" | "menu" | "help" => show_home(pool, chat_id, role, loc).await,
+        "cancel" => {
+            state::clear_state(pool, chat_id).await.map_err(err)?;
+            Ok(vec![Reply::text(chat_id, render::cancelled(loc))])
+        }
+        "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt(loc), language_keyboard())]),
+        "ops" => show_ops(pool, staff, ctx, chat_id, role, loc, &arg).await,
+        _ => show_home(pool, chat_id, role, loc).await,
+    }
+}
+
+async fn show_home(pool: &SqlitePool, chat_id: i64, role: Role, loc: Locale) -> R {
+    let menu_id = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.menu_message_id);
+    Ok(vec![Reply::menu(chat_id, menu_id, render::home_title(loc), menu::home_keyboard(loc, role))])
+}
+
+fn language_keyboard() -> crate::telegram::types::Keyboard {
+    vec![vec![
+        button("English", token("lang:set:en")),
+        button("فارسی", token("lang:set:fa")),
+    ]]
+}
+
+async fn show_ops(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i64, role: Role, loc: Locale, arg: &str) -> R {
+    if !can(role, Area::Ops) {
+        return Ok(vec![Reply::text(chat_id, render::not_permitted(loc))]);
+    }
+    let mut parts = arg.split_whitespace();
+    let sub = parts.next().unwrap_or("");
+    let rest = parts.collect::<Vec<_>>().join(" ");
+    if sub.is_empty() {
+        let menu_id = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.menu_message_id);
+        return Ok(vec![Reply::menu(chat_id, menu_id, render::ops_title(loc), menu::ops_keyboard(loc))]);
+    }
+    let text = run_ops(pool, staff, ctx, chat_id, loc, sub, &rest).await;
+    Ok(vec![Reply::text(chat_id, text)])
+}
+
+fn telegram_state(ctx: &Ctx) -> String {
+    ctx.state.lock().map(|s| s.as_str()).unwrap_or("unknown").to_string()
+}
+
+async fn run_ops(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i64, loc: Locale, sub: &str, rest: &str) -> String {
+    let result: Result<String, String> = match sub {
+        "status" => ops::status_text(pool, loc, &telegram_state(ctx)).await,
+        "pause" => ops::pause_text(pool, loc, chat_id).await,
+        "resume" => ops::resume_text(pool, loc, chat_id).await,
+        "spend" => ops::spend_text(pool, loc).await,
+        "digest" => ops::digest_text(pool, loc).await,
+        "veto" => ops::veto_text(pool, loc, chat_id, rest).await,
+        "reload" => run_reload(pool, staff, chat_id, loc).await,
+        "doctor" => ops::doctor_text(loc).await,
+        _ => Ok(menu_text(loc)),
+    };
+    match result {
+        Ok(text) => text,
+        Err(error) => render::failed(loc, &error),
+    }
+}
+
+fn menu_text(loc: Locale) -> String {
+    render::ops_title(loc)
+}
+
+async fn run_reload(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, loc: Locale) -> Result<String, String> {
+    let Some(rctx) = staff.reload() else { return Err("reload is not available".into()) };
+    let outcome = crate::runtime::headless::reload_config(
+        pool,
+        &rctx.config,
+        rctx.config_path.as_deref(),
+        rctx.token.as_ref().map(|t| t.as_str()),
+        &rctx.env,
+        "staff_bot",
+        Some(chat_id),
+        Some(staff),
+    )
+    .await
+    .map_err(|e| match e {
+        crate::runtime::headless::ReloadError::Invalid(issues) => issues.join("; "),
+        crate::runtime::headless::ReloadError::Failed(error) => error,
+    })?;
+    let restart: Vec<&str> = outcome.restart_required.iter().map(String::as_str).collect();
+    Ok(render::reload_done(loc, &restart))
+}
+
+// ------------------------------------------------------------------ callbacks
+
+fn toast(id: &str, text: Option<String>) -> Reply {
+    Reply::AnswerCallback { id: id.to_string(), text }
+}
+
+async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: &CallbackQuery) -> R {
+    let Some(data) = cb.data.as_deref() else {
+        return Ok(vec![toast(&cb.id, None)]);
+    };
+    let from = &cb.from;
+    if from.is_bot {
+        return Ok(vec![toast(&cb.id, None)]);
+    }
+    let (chat_id, kind) = cb
+        .message
+        .as_ref()
+        .map(|m| (m.chat.id, m.chat.kind.as_str()))
+        .unwrap_or((from.id, "private"));
+    let Some(role) = staff.role_of(from.id) else {
+        return Ok(vec![toast(&cb.id, None)]);
+    };
+    if kind != "private" || from.id != chat_id {
+        return Ok(vec![toast(&cb.id, None)]);
+    }
+    let loc = state::locale(pool, chat_id).await.map_err(err)?;
+    let parts: Vec<&str> = data.split(':').collect();
+    match parts.as_slice() {
+        ["home", "back"] => Ok(vec![
+            toast(&cb.id, None),
+            Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(loc), menu::home_keyboard(loc, role)),
+        ]),
+        ["home", "open", area] => {
+            let Some(area) = Area::parse(area) else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            if !can(role, area) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            if area == Area::Ops {
+                return Ok(vec![
+                    toast(&cb.id, None),
+                    Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::ops_title(loc), menu::ops_keyboard(loc)),
+                ]);
+            }
+            if !area.built() {
+                return Ok(vec![toast(&cb.id, Some(render::coming_soon(loc, area)))]);
+            }
+            Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))])
+        }
+        ["lang", "set", code] => {
+            let new = match *code {
+                "en" => Locale::En,
+                "fa" => Locale::Fa,
+                _ => return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            };
+            state::set_locale(pool, chat_id, new).await.map_err(err)?;
+            Ok(vec![
+                toast(&cb.id, Some(render::language_changed(new))),
+                Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(new), menu::home_keyboard(new, role)),
+            ])
+        }
+        ["ops", "veto", run_id] => {
+            if !can(role, Area::Ops) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let text = run_ops(pool, staff, ctx, chat_id, loc, "veto", run_id).await;
+            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+        }
+        ["ops", action] => {
+            if !can(role, Area::Ops) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let text = run_ops(pool, staff, ctx, chat_id, loc, action, "").await;
+            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+        }
+        _ => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+    }
+}
+
+// ------------------------------------------------------------------ scoped command menus
+
+/// Push each member's scoped command menu and clear the default scope. Called at startup and after a reload.
+pub async fn push_scoped_commands(staff: &StaffRuntime) {
+    let api = staff.api();
+    let _ = api.clear_default_commands().await;
+    for member in staff.members() {
+        let commands: &[(&str, &str)] = match member.role {
+            Role::Owner => &[
+                ("start", "Home menu"),
+                ("ops", "Operation"),
+                ("language", "Language"),
+                ("cancel", "Clear"),
+            ],
+            Role::Matchmaker => &[
+                ("start", "Home menu"),
+                ("language", "Language"),
+                ("cancel", "Clear"),
+            ],
+        };
+        // Cosmetic: a failure to set the menu must never stop the bot.
+        let _ = api.set_chat_commands(member.chat_id, commands).await;
+    }
+}
+
+/// The phase-1 callback tokens. A unit test checks each is within Telegram's limit.
+pub fn phase_one_tokens() -> Vec<String> {
+    let mut tokens = vec![
+        token("home:back"),
+        token("home:open:profiles"),
+        token("home:open:intake"),
+        token("home:open:matches"),
+        token("home:open:inbox"),
+        token("home:open:agent"),
+        token("home:open:settings"),
+        token("home:open:ops"),
+        token("lang:set:fa"),
+        token("lang:set:en"),
+        token("ops:veto:1000"),
+    ];
+    for action in ["status", "pause", "resume", "spend", "digest", "reload", "doctor"] {
+        tokens.push(token(format!("ops:{action}")));
+    }
+    tokens
+}

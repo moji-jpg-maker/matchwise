@@ -276,7 +276,6 @@ pub async fn ai_extract_profile(
     with_preferences: Option<bool>,
     extraction_mode: Option<String>,
 ) -> Result<ExtractionView, String> {
-    let pool = state.db_manager.pool();
     let locale = locale_of(locale);
     let mode = ExtractionMode::parse(extraction_mode.as_deref())?;
     let with_preferences = with_preferences.unwrap_or(false);
@@ -286,16 +285,40 @@ pub async fn ai_extract_profile(
             json!({ "profile_id": profile_id, "run_id": p.run_id, "mode": p.mode, "suggestions": p.suggestions }),
         );
     };
+    extract_profile(
+        state.db_manager.pool(),
+        &profile_id,
+        extra_text.as_deref(),
+        locale,
+        fields,
+        with_preferences,
+        mode,
+        &progress,
+    )
+    .await
+}
 
+/// The body of [`ai_extract_profile`], over a pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn extract_profile(
+    pool: &SqlitePool,
+    profile_id: &str,
+    extra_text: Option<&str>,
+    locale: Locale,
+    fields: Option<Vec<String>>,
+    with_preferences: bool,
+    mode: ExtractionMode,
+    progress: service::ProgressSink<'_>,
+) -> Result<ExtractionView, String> {
     if mode == ExtractionMode::RulesOnly {
-        return run_extract(pool, mode, &profile_id, extra_text.as_deref(), fields, with_preferences, None, None, &progress).await;
+        return run_extract(pool, mode, profile_id, extra_text, fields, with_preferences, None, None, progress).await;
     }
     match prepare_for(pool, locale).await {
         Ok((config, settings_mode, backend)) => {
             let s = Session { backend: backend.as_ref(), provider: config.provider, model: config.model, mode: settings_mode, locale, agent_config: None };
-            run_extract(pool, mode, &profile_id, extra_text.as_deref(), fields, with_preferences, Some(&s), None, &progress).await
+            run_extract(pool, mode, profile_id, extra_text, fields, with_preferences, Some(&s), None, progress).await
         }
-        Err(reason) => run_extract(pool, mode, &profile_id, extra_text.as_deref(), fields, with_preferences, None, Some(reason), &progress).await,
+        Err(reason) => run_extract(pool, mode, profile_id, extra_text, fields, with_preferences, None, Some(reason), progress).await,
     }
 }
 
@@ -378,12 +401,22 @@ pub async fn mm_delete_extraction_preset(state: State<'_, AppState>, id: String,
 
 #[tauri::command]
 pub async fn ai_pending_suggestions(state: State<'_, AppState>, profile_id: String) -> Result<Vec<SuggestionRow>, String> {
-    repo::pending_suggestions(state.db_manager.pool(), &profile_id).await.map_err(err)
+    pending_suggestions(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`ai_pending_suggestions`], over a pool.
+pub(crate) async fn pending_suggestions(pool: &SqlitePool, profile_id: String) -> Result<Vec<SuggestionRow>, String> {
+    repo::pending_suggestions(pool, &profile_id).await.map_err(err)
 }
 
 /// `decision` is "accept", "accept_verified" or "reject".
 #[tauri::command]
 pub async fn ai_decide_suggestion(state: State<'_, AppState>, id: i64, decision: String, locale: Option<String>) -> Result<(), String> {
+    decide_suggestion(state.db_manager.pool(), id, decision, locale).await
+}
+
+/// The body of [`ai_decide_suggestion`], over a pool.
+pub(crate) async fn decide_suggestion(pool: &SqlitePool, id: i64, decision: String, locale: Option<String>) -> Result<(), String> {
     let locale = locale_of(locale);
     let d = match decision.as_str() {
         "accept" => Decision::Accept,
@@ -391,7 +424,7 @@ pub async fn ai_decide_suggestion(state: State<'_, AppState>, id: i64, decision:
         "reject" => Decision::Reject,
         _ => return Err(locale.pick("decision must be accept, accept_verified or reject", "تصمیم باید accept، accept_verified یا reject باشد").to_string()),
     };
-    service::decide_suggestion(state.db_manager.pool(), id, d, locale).await
+    service::decide_suggestion(pool, id, d, locale).await
 }
 
 #[tauri::command]

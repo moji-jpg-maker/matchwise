@@ -464,9 +464,12 @@ pub async fn mm_intake_note(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<String>, String> {
-    IntakeRepo::note_for_profile(state.db_manager.pool(), &id)
-        .await
-        .map_err(err)
+    intake_note(state.db_manager.pool(), id).await
+}
+
+/// The body of [`mm_intake_note`], over a pool.
+pub(crate) async fn intake_note(pool: &sqlx::SqlitePool, id: String) -> Result<Option<String>, String> {
+    IntakeRepo::note_for_profile(pool, &id).await.map_err(err)
 }
 
 /// The body of [`ai_intake_report`], over a pool.

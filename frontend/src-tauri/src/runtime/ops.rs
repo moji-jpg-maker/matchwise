@@ -20,6 +20,8 @@ pub const REGISTRATION_SUSPENDED_KEY: &str = "registration_suspended_until";
 pub enum Source {
     AdminChat,
     AdminApi,
+    /// An operator action taken from the staff bot.
+    StaffBot,
 }
 
 impl Source {
@@ -27,6 +29,7 @@ impl Source {
         match self {
             Source::AdminChat => "admin_chat",
             Source::AdminApi => "admin_api",
+            Source::StaffBot => "staff_bot",
         }
     }
 }
@@ -136,6 +139,11 @@ pub async fn status(pool: &SqlitePool, telegram_state: &str) -> Result<Status, S
 
 /// An operator pause clears any automatic pause, so it stays until an operator resumes.
 pub async fn pause(pool: &SqlitePool, source: Source, reason: Option<&str>) -> Result<(), String> {
+    pause_from(pool, source, reason, None).await
+}
+
+/// Like [`pause`], but records the staff chat that ran it (used by the staff bot).
+pub async fn pause_from(pool: &SqlitePool, source: Source, reason: Option<&str>, staff_chat_id: Option<i64>) -> Result<(), String> {
     if let Some(reason) = reason {
         if !valid_reason(reason) {
             return Err("reason must match ^[a-z0-9_]{1,40}$".into());
@@ -148,18 +156,28 @@ pub async fn pause(pool: &SqlitePool, source: Source, reason: Option<&str>) -> R
         AutonomyRepo::save_policy(pool, &policy).await?;
     }
     let detail = format!("{}:{}", source.as_str(), reason.unwrap_or("manual"));
-    MmRepository::audit_as(pool, Actor::Operator, "agent_paused", "policy", "autonomy", Some(&detail)).await;
+    match staff_chat_id {
+        Some(chat) => MmRepository::audit_as_staff(pool, Actor::Operator, "agent_paused", "policy", "autonomy", Some(&detail), chat).await,
+        None => MmRepository::audit_as(pool, Actor::Operator, "agent_paused", "policy", "autonomy", Some(&detail)).await,
+    }
     Ok(())
 }
 
 pub async fn resume(pool: &SqlitePool, source: Source) -> Result<(), String> {
+    resume_from(pool, source, None).await
+}
+
+pub async fn resume_from(pool: &SqlitePool, source: Source, staff_chat_id: Option<i64>) -> Result<(), String> {
     let mut policy = AutonomyRepo::load_policy(pool).await.map_err(|e| e.to_string())?;
     repo::delete_meta(pool, AUTO_PAUSE_KEY).await.map_err(|e| e.to_string())?;
     if policy.paused {
         policy.paused = false;
         AutonomyRepo::save_policy(pool, &policy).await?;
     }
-    MmRepository::audit_as(pool, Actor::Operator, "agent_resumed", "policy", "autonomy", Some(source.as_str())).await;
+    match staff_chat_id {
+        Some(chat) => MmRepository::audit_as_staff(pool, Actor::Operator, "agent_resumed", "policy", "autonomy", Some(source.as_str()), chat).await,
+        None => MmRepository::audit_as(pool, Actor::Operator, "agent_resumed", "policy", "autonomy", Some(source.as_str())).await,
+    }
     Ok(())
 }
 
@@ -240,6 +258,10 @@ pub async fn spend_report(pool: &SqlitePool) -> Result<Spend, String> {
 
 /// Cancel a run's scheduled steps. Returns how many were vetoed. The audit detail is `<source>`.
 pub async fn veto(pool: &SqlitePool, run_id: i64, source: Source) -> Result<u64, String> {
+    veto_from(pool, run_id, source, None).await
+}
+
+pub async fn veto_from(pool: &SqlitePool, run_id: i64, source: Source, staff_chat_id: Option<i64>) -> Result<u64, String> {
     let changed = sqlx::query(
         "UPDATE mm_agent_steps SET status='vetoed', decided_by='operator' WHERE run_id=? AND status='scheduled' AND run_id IN (SELECT id FROM mm_agent_runs WHERE org_id=?)",
     )
@@ -249,7 +271,10 @@ pub async fn veto(pool: &SqlitePool, run_id: i64, source: Source) -> Result<u64,
     .await
     .map_err(|e| e.to_string())?
     .rows_affected();
-    MmRepository::audit_as(pool, Actor::Operator, "agent_run_vetoed", "agent_run", &run_id.to_string(), Some(source.as_str())).await;
+    match staff_chat_id {
+        Some(chat) => MmRepository::audit_as_staff(pool, Actor::Operator, "agent_run_vetoed", "agent_run", &run_id.to_string(), Some(source.as_str()), chat).await,
+        None => MmRepository::audit_as(pool, Actor::Operator, "agent_run_vetoed", "agent_run", &run_id.to_string(), Some(source.as_str())).await,
+    }
     Ok(changed)
 }
 

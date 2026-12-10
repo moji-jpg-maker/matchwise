@@ -182,7 +182,11 @@ pub struct LinkView {
 
 #[tauri::command]
 pub async fn tg_get_link(state: State<'_, AppState>, profile_id: String) -> Result<LinkView, String> {
-    let pool = state.db_manager.pool();
+    get_link(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`tg_get_link`], over a pool.
+pub(crate) async fn get_link(pool: &SqlitePool, profile_id: String) -> Result<LinkView, String> {
     let link = repo::link_by_profile(pool, &profile_id).await.map_err(err)?;
     Ok(LinkView {
         linked: link.is_some(),
@@ -205,7 +209,11 @@ pub struct InviteView {
 
 #[tauri::command]
 pub async fn tg_create_invite(state: State<'_, AppState>, profile_id: String) -> Result<InviteView, String> {
-    let pool = state.db_manager.pool();
+    create_invite(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`tg_create_invite`], over a pool.
+pub(crate) async fn create_invite(pool: &SqlitePool, profile_id: String) -> Result<InviteView, String> {
     let p = MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     if p.status != "active" {
         return Err("Reactivate the profile first".into());
@@ -221,7 +229,11 @@ pub async fn tg_create_invite(state: State<'_, AppState>, profile_id: String) ->
 
 #[tauri::command]
 pub async fn tg_unlink(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
-    let pool = state.db_manager.pool();
+    unlink(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`tg_unlink`], over a pool.
+pub(crate) async fn unlink(pool: &SqlitePool, profile_id: String) -> Result<(), String> {
     repo::delete_link(pool, &profile_id).await.map_err(err)?;
     MmRepository::audit(pool, "telegram_unlink", "profile", &profile_id, Some("by matchmaker")).await;
     Ok(())
@@ -240,20 +252,34 @@ pub struct MessageView {
 /// The conversation with a candidate, oldest first.
 #[tauri::command]
 pub async fn tg_messages(state: State<'_, AppState>, profile_id: String) -> Result<Vec<MessageView>, String> {
-    let mut rows = repo::messages(state.db_manager.pool(), &profile_id, 200).await.map_err(err)?;
+    messages(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`tg_messages`], over a pool.
+pub(crate) async fn messages(pool: &SqlitePool, profile_id: String) -> Result<Vec<MessageView>, String> {
+    let mut rows = repo::messages(pool, &profile_id, 200).await.map_err(err)?;
     rows.reverse();
     Ok(rows.into_iter().map(|m| MessageView { id: m.id, direction: m.direction, text: m.text, match_id: m.match_id, created_at: m.created_at, is_read: m.is_read }).collect())
 }
 
 #[tauri::command]
 pub async fn tg_mark_read(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
-    repo::mark_read(state.db_manager.pool(), &profile_id).await.map_err(err)
+    mark_read(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`tg_mark_read`], over a pool.
+pub(crate) async fn mark_read(pool: &SqlitePool, profile_id: String) -> Result<(), String> {
+    repo::mark_read(pool, &profile_id).await.map_err(err)
 }
 
 /// Write to a candidate. Refused unless they are linked, agreed to the notice and have notifications on.
 #[tauri::command]
 pub async fn tg_send_message(state: State<'_, AppState>, profile_id: String, text: String) -> Result<(), String> {
-    let pool = state.db_manager.pool();
+    send_message(state.db_manager.pool(), profile_id, text).await
+}
+
+/// The body of [`tg_send_message`], over a pool.
+pub(crate) async fn send_message(pool: &SqlitePool, profile_id: String, text: String) -> Result<(), String> {
     let text = text.trim().to_string();
     if text.is_empty() || text.chars().count() > 2000 {
         return Err("A message needs 1 to 2000 characters".into());
@@ -277,7 +303,11 @@ pub struct InfoRequestResult {
 /// is reachable, sends it to them. Their next free-text reply is filed against the match.
 #[tauri::command]
 pub async fn tg_request_info(state: State<'_, AppState>, match_id: String, side: String, text: String) -> Result<InfoRequestResult, String> {
-    let pool = state.db_manager.pool();
+    request_info(state.db_manager.pool(), match_id, side, text).await
+}
+
+/// The body of [`tg_request_info`], over a pool.
+pub(crate) async fn request_info(pool: &SqlitePool, match_id: String, side: String, text: String) -> Result<InfoRequestResult, String> {
     let m = MatchRepo::get(pool, &match_id).await.map_err(err)?.ok_or("Match not found")?;
     let text = text.trim().to_string();
     if text.is_empty() || text.chars().count() > 1000 {
@@ -303,7 +333,11 @@ pub async fn tg_request_info(state: State<'_, AppState>, match_id: String, side:
 /// Send the "your profile is nearly ready" reminder now.
 #[tauri::command]
 pub async fn tg_remind_profile(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
-    let pool = state.db_manager.pool();
+    remind_profile(state.db_manager.pool(), profile_id).await
+}
+
+/// The body of [`tg_remind_profile`], over a pool.
+pub(crate) async fn remind_profile(pool: &SqlitePool, profile_id: String) -> Result<(), String> {
     let Some(link) = notify::reachable_link(pool, &profile_id).await? else {
         return Err("This person cannot be reached on Telegram".into());
     };
@@ -348,7 +382,11 @@ pub struct IntroPreview {
 /// Exactly what proposing the introduction would send, before the matchmaker commits to it.
 #[tauri::command]
 pub async fn tg_preview_introduction(state: State<'_, AppState>, match_id: String) -> Result<IntroPreview, String> {
-    let pool = state.db_manager.pool();
+    preview_introduction(state.db_manager.pool(), match_id).await
+}
+
+/// The body of [`tg_preview_introduction`], over a pool.
+pub(crate) async fn preview_introduction(pool: &SqlitePool, match_id: String) -> Result<IntroPreview, String> {
     let m = MatchRepo::get(pool, &match_id).await.map_err(err)?.ok_or("Match not found")?;
     async fn side(pool: &SqlitePool, m: &crate::mm::match_repo::MatchRow, me: &str, other: &str) -> Result<IntroPreviewSide, String> {
         let p = MmRepository::get_profile(pool, me).await.map_err(err)?.ok_or("Profile not found")?;
@@ -420,7 +458,11 @@ async fn name_of(pool: &SqlitePool, id: &str) -> Option<String> {
 /// Unread messages and open data requests across all candidates.
 #[tauri::command]
 pub async fn tg_inbox(state: State<'_, AppState>) -> Result<Inbox, String> {
-    let pool = state.db_manager.pool();
+    inbox(state.db_manager.pool()).await
+}
+
+/// The body of [`tg_inbox`], over a pool.
+pub(crate) async fn inbox(pool: &SqlitePool) -> Result<Inbox, String> {
     let mut unread = vec![];
     for (profile_id, n) in repo::unread_counts(pool).await.map_err(err)? {
         unread.push(InboxItem { name: name_of(pool, &profile_id).await, profile_id, unread: n });
