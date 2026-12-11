@@ -355,6 +355,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
                 }
                 repo::set_consent(pool, &link.profile_id).await.map_err(err)?;
                 MmRepository::audit_as(pool, Actor::Candidate, "telegram_consent", "profile", &link.profile_id, Some(&format!("v{}", repo::CONSENT_VERSION))).await;
+                crate::mm::invite::release(pool, &link.profile_id).await.map_err(err)?;
                 set_state(pool, chat_id, "collecting").await?;
                 let fresh = Link { consented: true, ..link.clone() };
                 out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });

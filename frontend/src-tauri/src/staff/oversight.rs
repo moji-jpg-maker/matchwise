@@ -339,6 +339,10 @@ pub async fn card(pool: &SqlitePool, profile_id: &str, chat_id: i64, locale: Loc
     if let Some(other) = duplicate_other {
         buttons.push(vec![button(locale.pick("Open the other profile", "باز کردن پروفایل دیگر"), format!("pr:open:{other}"))]);
     }
+    buttons.push(vec![
+        button(locale.pick("Find matches", "یافتن تطبیق"), format!("fm:start:{profile_id}")),
+        button(locale.pick("Matches", "تطبیق‌ها"), format!("mt:pf:{profile_id}")),
+    ]);
     // Oversight actions: edit, photos, preferences, the Telegram link, undo, the intake note, status and delete.
     buttons.push(vec![
         button(locale.pick("Edit", "ویرایش"), format!("pr:edit:{profile_id}")),

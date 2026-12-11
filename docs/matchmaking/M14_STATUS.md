@@ -166,3 +166,80 @@ only started at boot; a service restart is required after switching intake on. W
 3-profile `.json` from the matchmaker account queued 3 and finished 3; re-sending the same `.txt` queued 0 and
 reported 3 already seen, leaving the queue at 6 rows. Each batch shared one receipt message (ids 29 and 35), and every
 `staff_batch_upload` audit row carried only the file id (`detail = NULL`).
+
+## Phase 4 — Matching, lifecycle and inbox in the staff bot
+
+**Built:**
+
+- **Schema.** One additive migration (`20261213000000_add_staff_inbox.sql`): `mm_invite_needed` (an open row per
+  `(profile_id, match_id)` through a unique partial index) and `mm_staff_inbox_events` (a durable fan-out queue with
+  `kind`, `profile_id`, an opaque `ref_id`, `created_at` and `pushed_at`). The candidate side writes events and never
+  needs the staff list; the headless daemon pushes them.
+- **Shared scoring.** `score_candidates(pool, profile_id, rule_set_id)` is extracted from `find_matches_with_total` and
+  batch-loads profiles, preferences, Big Five applicability and photo counts once. It skips every profile that shares
+  a duplicate flag (open or resolved) with the target. `find_matches_with_total` keeps its sorting and exposure
+  logging on top; the agent's `find_matches` tool moves onto it and drops the per-candidate `compute_scorecard` calls.
+  `create_match_as` refuses a flagged duplicate pair with a localized error.
+- **Held introductions.** For non-agent actors moving to `introduction_proposed`, `transition_match_as` refuses the
+  move and holds the pair when either side is unreachable, inserting an open `mm_invite_needed` row and an inbox event
+  for each unlinked side. The agent's next-action calls the same `hold_for_invite` helper when an `approved` pair fails
+  `check_agent_introduction` only because a side has no link; the unique index keeps it idempotent. Consent in both the
+  invite-consent path (`telegram/engine.rs`) and the registration path calls `invite::release`, which resolves the
+  profile's open items and enqueues `Trigger::Registration` for the profile and the other side of each held match.
+- **Inbox writers.** An inbound `add_message` that is the profile's first unread message, `add_request` when it
+  creates a row, an invite-item insert, and a duplicate-flag insert each append one event. Paged listing uses
+  `MatchRepo::page` / `page_for_profile`, which load names only for the page's profiles.
+- **AI bodies.** `ai::commands::preview_match` and `analyse_match` take a pool; the Tauri commands are wrappers.
+- **Staff bot.** New modules `staff/matches.rs`, `staff/find_matches.rs` and `staff/inbox.rs`; `Area::Matches` and
+  `Area::Inbox` are built for both roles and `/matches` and `/inbox` join the scoped command menus. Callbacks use the
+  `mt:`, `fm:` and `ib:` prefixes (each within 64 bytes); transition/response/outcome buttons carry
+  `mm_staff_handles` tokens recording `{match_id, from_status, action}`, and a tap whose `from_status` no longer
+  matches the live status gets a stale toast and a re-rendered card. The profile card gains "Find matches" and
+  "Matches".
+- **Find matches.** Uses the only active rule set (or a picker when there are several), calls
+  `find_matches_with_total(limit 50)` once and caches ids and scores in a handle, so paging shows eight rows per page
+  without rescoring. Each row shows the full name, score, eligibility and its top strengths and concerns, with Score,
+  Create match and Open buttons; Score shows the dimension breakdown.
+- **Matches.** A status filter with counts from `match_counts`, then eight per page. The card shows both names (all
+  other values masked), status, score, eligibility, dimensions, both responses, outcome, hold/hidden flags, note count
+  and the last five transitions without reason text. Buttons come only from `MatchStatus::allowed_next()`, responses
+  only while `can_record_responses`, outcomes only while `can_record_outcome`, plus hold/release, hide/unhide, notes,
+  rescore, undo of the latest agent transition, introduction preview, AI preview and AI analysis. Reject, override,
+  hold and note text are entered through `mm_staff_state` flows, and `/cancel` clears them.
+- **Sensitive output.** Introduction previews, AI prompt previews, analyses and message threads are sent as ten-minute
+  ephemeral messages and audited as `staff_intro_preview`, `staff_ai_preview`, `staff_ai_analysis` and
+  `staff_view_messages`, with no text.
+- **Inbox.** Sections with counts: unread messages, data requests, invite needed and duplicates (the duplicate actions
+  reuse Phase 2). A thread shows the last ten messages and marks them read; actions are Reply (into the candidate
+  outbox via `send_message`), Request info from one side (`request_info`) and Resolve. Invite-needed items have
+  "Create invite", which sends the `create_invite` link as an ephemeral message and audits `staff_invite_created`.
+- **Push fan-out.** A five-second loop next to the ephemeral sweeper sends unpushed events to every current member via
+  `enqueue_staff`; the text is the kind label plus the profile's short reference and an Open button, never message
+  text. It then stamps `pushed_at`.
+- **Audit.** Every staff mutation calls `audit_as_staff(Actor::Matchmaker, …, chat_id)` with fixed action and detail
+  tokens (for example `staff_match_transition` with detail `from->to`). Free text stays in `mm_match_events` and
+  `mm_match_notes`.
+
+**Verified (unit/integration):** the buttons offered equal `allowed_next()` for every status, and response and outcome
+buttons follow `can_record_*`; a stale transition callback is rejected and changes nothing; reject and override require
+reason text (an override at least three characters) and the audit row holds no text; undo of an agent transition
+restores the previous status; find matches pages from the cache with no rescoring and Create match works; a staff move
+to `introduction_proposed` with an unlinked side is refused, raises an invite item and an event, and queues no outbox
+rows; "Create invite" sends an ephemeral link the sweeper deletes; a Reply lands in the candidate outbox and in
+`mm_telegram_messages` as outgoing; `request_info` reaches only the chosen side; every new callback token is at most 64
+bytes. Inbox/push: a fan-out reaches every member once, the pushed text never contains the message text, and a second
+unread message from the same profile does not push again. Agent/core: duplicates never appear in `find_matches`, the
+agent's `find_matches` or `create_match_as`; an agent-approved pair with an unlinked side creates an invite item and
+sends nothing; consent release resolves the item and enqueues the scheduler for both sides. Paging is checked across
+30 matches and 30 candidates.
+
+**Scale (release, `scale_twenty_thousand_profiles`):** with 20,000 active profiles, `find_matches_with_total` took
+**1.47 s** (limit 10 s) and a staff matches page took **1.04 ms** (limit 1 s). Reproduce with
+`cargo test -p matchwise --lib --release staff::tests::scale_twenty_thousand_profiles -- --ignored --nocapture`.
+
+**Rollout:**
+
+1. Deploy with `packaging/deploy.sh`.
+2. On staging, approve a match between a forwarded (unlinked) profile and a linked one.
+3. Confirm the invite-needed push, create the invite, claim it from a test account, and confirm the introduction
+   reaches both sides.

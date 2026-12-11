@@ -492,6 +492,14 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
             Some(text) => leftover_edit_text(pool, chat_id, loc, st, text).await,
             None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],
         },
+        "match_reject" | "match_override" | "match_hold" | "match_note" => match msg.text.as_deref() {
+            Some(text) => super::matches::handle_text(pool, chat_id, loc, st, text).await,
+            None => vec![Reply::text(chat_id, loc.pick("Send the text, or /cancel.", "متن را بفرستید، یا /cancel را بزنید.").to_string())],
+        },
+        "inbox_reply" | "inbox_request_info" => match msg.text.as_deref() {
+            Some(text) => super::inbox::handle_text(pool, chat_id, loc, st, text).await,
+            None => vec![Reply::text(chat_id, loc.pick("Send the text, or /cancel.", "متن را بفرستید، یا /cancel را بزنید.").to_string())],
+        },
         _ => {
             let _ = super::state::clear_state(pool, chat_id).await;
             vec![Reply::text(chat_id, super::render::cancelled(loc))]

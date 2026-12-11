@@ -132,6 +132,74 @@ impl MatchRepo {
             .collect()
     }
 
+    /// One page of matches with the latest snapshot, newest activity first. Names are not loaded here: the caller
+    /// loads names only for the page's profiles.
+    pub async fn page(
+        pool: &SqlitePool,
+        status: Option<MatchStatus>,
+        include_hidden: bool,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<(MatchRow, Option<Json>)>, sqlx::Error> {
+        let mut sql = format!(
+            "SELECT {COLS}, (SELECT s.scorecard FROM mm_match_snapshots s WHERE s.match_id = mm_matches.id ORDER BY s.id DESC LIMIT 1) AS card
+             FROM mm_matches WHERE org_id = ?"
+        );
+        if status.is_some() {
+            sql.push_str(" AND status = ?");
+        }
+        if !include_hidden {
+            sql.push_str(" AND hidden = 0");
+        }
+        sql.push_str(" ORDER BY updated_at DESC LIMIT ? OFFSET ?");
+        let mut query = sqlx::query(&sql).bind(ORG);
+        if let Some(status) = status {
+            query = query.bind(status.as_str());
+        }
+        let rows = query.bind(limit.max(0)).bind(offset.max(0)).fetch_all(pool).await?;
+        rows.iter()
+            .map(|r| {
+                let card: Option<String> = r.get("card");
+                let card = card.map(|c| serde_json::from_str(&c).map_err(|e| bad(e.to_string()))).transpose()?;
+                Ok((row_to_match(r)?, card))
+            })
+            .collect()
+    }
+
+    /// One page of matches involving one profile.
+    pub async fn page_for_profile(
+        pool: &SqlitePool,
+        profile_id: &str,
+        status: Option<MatchStatus>,
+        include_hidden: bool,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<(MatchRow, Option<Json>)>, sqlx::Error> {
+        let mut sql = format!(
+            "SELECT {COLS}, (SELECT s.scorecard FROM mm_match_snapshots s WHERE s.match_id = mm_matches.id ORDER BY s.id DESC LIMIT 1) AS card
+             FROM mm_matches WHERE org_id = ? AND (profile_a = ? OR profile_b = ?)"
+        );
+        if status.is_some() {
+            sql.push_str(" AND status = ?");
+        }
+        if !include_hidden {
+            sql.push_str(" AND hidden = 0");
+        }
+        sql.push_str(" ORDER BY updated_at DESC LIMIT ? OFFSET ?");
+        let mut query = sqlx::query(&sql).bind(ORG).bind(profile_id).bind(profile_id);
+        if let Some(status) = status {
+            query = query.bind(status.as_str());
+        }
+        let rows = query.bind(limit.max(0)).bind(offset.max(0)).fetch_all(pool).await?;
+        rows.iter()
+            .map(|r| {
+                let card: Option<String> = r.get("card");
+                let card = card.map(|c| serde_json::from_str(&c).map_err(|e| bad(e.to_string()))).transpose()?;
+                Ok((row_to_match(r)?, card))
+            })
+            .collect()
+    }
+
     /// Create the match, its first snapshot and a "created" event in one transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_as(

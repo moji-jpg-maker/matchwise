@@ -102,6 +102,8 @@ async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_
         "ops" => show_ops(pool, staff, ctx, chat_id, role, loc, &arg).await,
         "intake" => show_intake(pool, chat_id, loc).await,
         "find" => show_find(pool, chat_id, loc, &arg).await,
+        "matches" => show_matches(pool, chat_id, loc).await,
+        "inbox" => show_inbox(pool, chat_id, loc).await,
         "batch" => start_batch(pool, staff, chat_id, role, loc).await,
         _ => show_home(pool, chat_id, role, loc).await,
     }
@@ -133,6 +135,16 @@ async fn show_intake(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
 
 async fn show_find(pool: &SqlitePool, chat_id: i64, loc: Locale, query: &str) -> R {
     let (text, keyboard) = super::oversight::find_screen(pool, query, 0, chat_id, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
+}
+
+async fn show_matches(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
+    let (text, keyboard) = super::matches::list_screen(pool, None, 0, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
+}
+
+async fn show_inbox(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
+    let (text, keyboard) = super::inbox::screen(pool, loc).await;
     Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
 }
 
@@ -216,6 +228,14 @@ fn toast(id: &str, text: Option<String>) -> Reply {
     Reply::AnswerCallback { id: id.to_string(), text }
 }
 
+fn parse_match_status(code: &str) -> Option<matchmaking_core::MatchStatus> {
+    if code == "-" {
+        None
+    } else {
+        code.parse().ok()
+    }
+}
+
 async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: &CallbackQuery) -> R {
     let Some(data) = cb.data.as_deref() else {
         return Ok(vec![toast(&cb.id, None)]);
@@ -259,6 +279,14 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             }
             if area == Area::Profiles {
                 let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc).await;
+                return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
+            }
+            if area == Area::Matches {
+                let (text, keyboard) = super::matches::list_screen(pool, None, 0, loc).await;
+                return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
+            }
+            if area == Area::Inbox {
+                let (text, keyboard) = super::inbox::screen(pool, loc).await;
                 return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
             }
             if !area.built() {
@@ -380,6 +408,276 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             };
             Ok(vec![toast(&cb.id, None), reply])
         }
+        ["mt", "list", code] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::matches::list_screen(pool, parse_match_status(code), 0, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["mt", "page", code, page] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let page = page.parse::<usize>().unwrap_or(0);
+            let (text, keyboard) = super::matches::list_screen(pool, parse_match_status(code), page, loc).await;
+            let reply = match cb.message.as_ref().map(|m| m.message_id) {
+                Some(id) => Reply::Edit { chat_id, message_id: id, text, keyboard: Some(keyboard) },
+                None => Reply::with_keyboard(chat_id, text, keyboard),
+            };
+            Ok(vec![toast(&cb.id, None), reply])
+        }
+        ["mt", "open", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            match super::matches::card(pool, id, chat_id, loc).await {
+                Ok((text, keyboard)) => Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]),
+                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            }
+        }
+        ["mt", "pf", profile_id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::matches::list_for_profile(pool, profile_id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["mt", action @ ("t" | "r" | "o"), token] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let _ = action;
+            let message_id = cb.message.as_ref().map(|m| m.message_id);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::action(pool, token, chat_id, message_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "h", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::start_hold(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "hr", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let message_id = cb.message.as_ref().map(|m| m.message_id);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::release_hold(pool, id, chat_id, message_id, loc).await);
+            Ok(out)
+        }
+        ["mt", action @ ("hd" | "hu"), id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let message_id = cb.message.as_ref().map(|m| m.message_id);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::set_hidden(pool, id, *action == "hd", chat_id, message_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "n", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::start_note(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "rs", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let message_id = cb.message.as_ref().map(|m| m.message_id);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::rescore(pool, id, chat_id, message_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "u", event_id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(event_id) = event_id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let message_id = cb.message.as_ref().map(|m| m.message_id);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::undo(pool, event_id, chat_id, message_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "ip", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::intro_preview(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "ap", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::ai_preview(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["mt", "aa", id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::matches::ai_analysis(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["fm", "start", profile_id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::find_matches::start(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["fm", "rs", token, rule_set_id] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Some(profile_id) = super::find_matches::profile_of(pool, token).await else {
+                return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
+            };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::find_matches::run(pool, &profile_id, rule_set_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["fm", "p", token, page] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let page = page.parse::<usize>().unwrap_or(0);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::find_matches::page_view(pool, token, page, chat_id, loc).await);
+            Ok(out)
+        }
+        ["fm", "s", token, index] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let index = index.parse::<usize>().unwrap_or(usize::MAX);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::find_matches::score(pool, token, index, chat_id, loc).await);
+            Ok(out)
+        }
+        ["fm", "c", token, index] => {
+            if !can(role, Area::Matches) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let index = index.parse::<usize>().unwrap_or(usize::MAX);
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::find_matches::create(pool, token, index, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "home"] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::inbox::screen(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ib", "m"] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::inbox::messages_list(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ib", "r"] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::inbox::requests_list(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ib", "i"] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::inbox::invite_list(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ib", "d"] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::oversight::duplicates(pool, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ib", "t", profile_id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::thread(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "rep", profile_id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::start_reply(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "ri", profile_id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::request_info_picker(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "rif", token] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::start_request_info(pool, token, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "res", profile_id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::resolve_thread(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "dr", id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::resolve_request(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "ci", id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::create_invite(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ib", "o", id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::open_event(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
         _ => {
             let area = match parts.as_slice() {
                 ["pr", "sugv", ..] | ["pr", "suge", ..] => Area::Intake,
@@ -413,6 +711,8 @@ pub async fn push_scoped_commands(staff: &StaffRuntime) {
                 ("intake", "Intake"),
                 ("batch", "Upload a file"),
                 ("find", "Find a profile"),
+                ("matches", "Matches"),
+                ("inbox", "Inbox"),
                 ("language", "Language"),
                 ("cancel", "Clear"),
             ],
@@ -421,6 +721,8 @@ pub async fn push_scoped_commands(staff: &StaffRuntime) {
                 ("intake", "Intake"),
                 ("batch", "Upload a file"),
                 ("find", "Find a profile"),
+                ("matches", "Matches"),
+                ("inbox", "Inbox"),
                 ("language", "Language"),
                 ("cancel", "Clear"),
             ],

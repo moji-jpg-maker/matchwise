@@ -660,6 +660,22 @@ async fn daemon(options: Options) -> i32 {
                 let _ = crate::staff::ephemeral::sweep(&sweep_pool, sweep_api.as_ref()).await;
             }
         });
+
+        // Push inbox events to every current staff member every five seconds. The text carries only a kind label,
+        // a short profile reference and an Open button; message text never leaves the thread.
+        let push_pool = pool.clone();
+        let push_runtime = runtime.clone();
+        let push_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = push_cancel.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+                let _ = crate::staff::inbox::push_pending(&push_pool, push_runtime.as_ref()).await;
+            }
+        });
     }
 
     // Autonomous intake runs next to the agent when enabled. It shares the staff bot's API for forwarded photos

@@ -523,13 +523,17 @@ pub async fn insert_flag(pool: &SqlitePool, profile_id: &str, other_profile_id: 
     if exists > 0 {
         return Ok(());
     }
-    sqlx::query("INSERT INTO mm_duplicate_flags (org_id, profile_id, other_profile_id, reason, created_at) VALUES (?, ?, ?, ?, ?)")
+    let id = sqlx::query("INSERT INTO mm_duplicate_flags (org_id, profile_id, other_profile_id, reason, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(ORG)
         .bind(profile_id)
         .bind(other_profile_id)
         .bind(reason)
         .bind(now())
         .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid();
+    crate::mm::inbox::record(pool, "duplicate", profile_id, Some(&id.to_string()))
         .await
         .map_err(|e| e.to_string())?;
     Ok(())

@@ -77,7 +77,7 @@ pub struct ProfileView {
     pub issues: Vec<ValidationIssue>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct ProfileSummary {
     pub id: String,
     pub status: String,

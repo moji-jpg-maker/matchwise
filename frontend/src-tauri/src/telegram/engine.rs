@@ -269,7 +269,7 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
         MmRepository::audit(pool, "telegram_photo", "profile", &link.profile_id, Some("1 photo")).await;
         // The inbox shows one line per album, not one per photo, and only for a photo that was kept.
         if repo::first_kept_of_album(chat_id, msg.media_group_id.as_deref()) {
-            repo::add_message(pool, &link.profile_id, "in", render::photo_inbox_marker(), None).await.map_err(err)?;
+            repo::add_inbound_message(pool, &link.profile_id, render::photo_inbox_marker(), None).await.map_err(err)?;
         }
     }
     // During the registration photo step, a received photo unlocks the Continue button.
@@ -365,7 +365,7 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
         return flow_text(pool, link, state, text).await;
     }
     // Free text: it goes to the matchmaker.
-    repo::add_message(pool, &link.profile_id, "in", text, None).await.map_err(err)?;
+    repo::add_inbound_message(pool, &link.profile_id, text, None).await.map_err(err)?;
     // And, when the reply step is on and the AI gate is open, the agent may look at it as quoted untrusted data.
     // A queuing problem must never lose the message the matchmaker already has.
     if let Err(e) = crate::agent::note_inbound(pool, &link.profile_id, text).await {
@@ -1131,13 +1131,13 @@ async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
         Some("pref") => pref_text(pool, link, st, text).await,
         Some("reply") => {
             let match_id = state_str(&st, "match_id");
-            repo::add_message(pool, &link.profile_id, "in", text, match_id.as_deref()).await.map_err(err)?;
+            repo::add_inbound_message(pool, &link.profile_id, text, match_id.as_deref()).await.map_err(err)?;
             repo::clear_state(pool, chat_id).await.map_err(err)?;
             Ok(vec![Reply::text(chat_id, loc.pick("Thank you, I have passed that to your matchmaker.", "ممنون، این را به مشاورتان رساندم."))])
         }
         _ => {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
-            repo::add_message(pool, &link.profile_id, "in", text, None).await.map_err(err)?;
+            repo::add_inbound_message(pool, &link.profile_id, text, None).await.map_err(err)?;
             Ok(vec![Reply::text(chat_id, loc.pick("Thank you. I have passed your message to your matchmaker.", "ممنون. پیام شما را به مشاورتان رساندم."))])
         }
     }
@@ -1153,7 +1153,7 @@ async fn requested_answer(pool: &SqlitePool, link: &Link, state: Json, text: &st
     }
     if status.as_deref() != Some("sent") || state["profile_id"] != link.profile_id || state["linked_at"] != link.linked_at {
         super::agent_message::clear_info(pool, outbox_id).await?;
-        repo::add_message(pool, &link.profile_id, "in", text, None).await.map_err(err)?;
+        repo::add_inbound_message(pool, &link.profile_id, text, None).await.map_err(err)?;
         return Ok(vec![Reply::text(link.chat_id, loc.pick("That question is no longer active. Your message was passed to your matchmaker.", "این پرسش دیگر فعال نیست. پیام شما به مشاورتان فرستاده شد."))]);
     }
     let key = state["field"].as_str().ok_or("Request field missing")?;
@@ -1171,7 +1171,7 @@ async fn requested_answer(pool: &SqlitePool, link: &Link, state: Json, text: &st
     let definition = match super::agent_message::info_field_on(&mut transaction, &link.profile_id, key).await {
         Ok(definition) => definition,
         Err(_) => {
-            repo::add_message(&mut *transaction, &link.profile_id, "in", text, None).await.map_err(err)?;
+            repo::add_inbound_on(&mut *transaction, &link.profile_id, text, None).await.map_err(err)?;
             transaction.commit().await.map_err(err)?;
             return Ok(vec![Reply::text(link.chat_id, loc.pick("That question is no longer needed. Your message was passed to your matchmaker.", "این پرسش دیگر لازم نیست. پیام شما به مشاورتان فرستاده شد."))]);
         }
@@ -1183,7 +1183,7 @@ async fn requested_answer(pool: &SqlitePool, link: &Link, state: Json, text: &st
     let payload = serde_json::to_value(value).map_err(err)?;
     let run_id = crate::ai::repo::insert_run(&mut *transaction, Some(&link.profile_id), None, "extract", "rules", "telegram", false, "", None, &json!({"ambiguous":[],"request_outbox_id":outbox_id})).await.map_err(err)?;
     crate::ai::repo::insert_suggestion(&mut *transaction, &link.profile_id, run_id, "field", key, &payload, text, 1.0, false, "telegram", "rule").await.map_err(err)?;
-    repo::add_message(&mut *transaction, &link.profile_id, "in", text, None).await.map_err(err)?;
+    repo::add_inbound_on(&mut *transaction, &link.profile_id, text, None).await.map_err(err)?;
     sqlx::query("INSERT INTO mm_audit_log(org_id,actor,action,entity,entity_id,detail,at) VALUES (?,'system','request_info_answer','profile',?,NULL,?)")
         .bind(crate::mm::repository::ORG).bind(&link.profile_id).bind(chrono::Utc::now().to_rfc3339()).execute(&mut *transaction).await.map_err(err)?;
     transaction.commit().await.map_err(err)?;
@@ -1353,6 +1353,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
         if rest == "y" {
             repo::set_consent(pool, &link.profile_id).await.map_err(err)?;
             MmRepository::audit(pool, "telegram_consent", "profile", &link.profile_id, Some(&format!("v{}", repo::CONSENT_VERSION))).await;
+            crate::mm::invite::release(pool, &link.profile_id).await.map_err(err)?;
             let p = load_profile(pool, &link.profile_id).await?;
             out.push(Reply::text(chat_id, render::welcome_text(loc, &greeting_name(&p.profile, loc))));
         } else {

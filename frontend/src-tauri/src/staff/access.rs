@@ -72,7 +72,7 @@ impl Area {
 
     /// Built areas are reachable; the rest show "coming soon" in phase 1.
     pub fn built(self) -> bool {
-        matches!(self, Area::Ops | Area::Intake | Area::Profiles)
+        matches!(self, Area::Ops | Area::Intake | Area::Profiles | Area::Matches | Area::Inbox)
     }
 }
 

@@ -355,19 +355,40 @@ pub(crate) async fn next_action(
         }
     }
     for (pair, _) in &target_matches {
-        if pair.status == MatchStatus::Approved
-            && crate::telegram::notify::check_agent_introduction(
+        if pair.status == MatchStatus::Approved {
+            match crate::telegram::notify::check_agent_introduction(
                 pool,
                 &pair.id,
                 None,
                 matchmaking_core::Locale::En,
             )
             .await
-            .is_ok()
-        {
-            return Ok(Some(
-                json!({"tool":"propose_introduction","args":{"match_id":pair.id}}),
-            ));
+            {
+                Ok(_) => {
+                    return Ok(Some(
+                        json!({"tool":"propose_introduction","args":{"match_id":pair.id}}),
+                    ));
+                }
+                Err(_) if !pair.hidden && pair.hold_reason.is_none() => {
+                    // A side with no bot link cannot be introduced to. Hold the pair and raise an invite-needed
+                    // item; once they link and consent, consent releases it and the agent tries again.
+                    let mut all_active = true;
+                    for side in [&pair.profile_a, &pair.profile_b] {
+                        let active = MmRepository::get_profile(pool, side)
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .is_some_and(|profile| profile.status == "active");
+                        all_active &= active;
+                    }
+                    if all_active {
+                        let unlinked = crate::mm::invite::unlinked_sides(pool, pair).await?;
+                        if !unlinked.is_empty() {
+                            crate::mm::invite::hold_for_invite(pool, pair).await?;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
         }
     }
     for (pair, _) in &target_matches {

@@ -5511,3 +5511,67 @@ async fn follow_up_receipts_dedupe_per_day_and_allow_the_next() {
         2
     );
 }
+
+// ------------------------------------------------------------------ phase 4: duplicates and held introductions
+
+#[tokio::test]
+async fn find_matches_skips_flagged_duplicates() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    crate::intake::repo::insert_flag(&pool, "target", "candidate", "phone").await.unwrap();
+    let backend = ScriptedLlmBackend::new(vec![]);
+    let session = session(&backend);
+    let action: Action = serde_json::from_value(call("find_matches", json!({"rule_set_id":rules}))).unwrap();
+    let observation = crate::agent::tools::execute(
+        &pool,
+        &session,
+        "target",
+        matchmaking_core::autonomy::Actor::agent_deterministic(),
+        &action,
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = observation["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|candidate| candidate["profile_id"].as_str())
+        .collect();
+    assert!(!ids.contains(&"candidate"), "a flagged duplicate is never offered: {ids:?}");
+    assert!(ids.contains(&"edited"), "an unflagged profile is still offered: {ids:?}");
+}
+
+#[tokio::test]
+async fn an_approved_pair_with_an_unlinked_side_is_held_for_invite() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let id = MatchRepo::create(
+        &pool,
+        "target",
+        "candidate",
+        None,
+        &rules,
+        1,
+        None,
+        None,
+        MatchStatus::Approved,
+        &json!({"eligible": true, "ranking_score": 70.0}),
+    )
+    .await
+    .unwrap();
+
+    // Neither side is linked, so the agent cannot propose the introduction. It must hold the pair instead.
+    let next = super::next_action(&pool, "target").await.unwrap();
+    assert!(
+        next.as_ref().and_then(|a| a["tool"].as_str()) != Some("propose_introduction"),
+        "the agent does not propose to an unlinked person: {next:?}"
+    );
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_invite_needed WHERE match_id=? AND resolved_at IS NULL")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(open >= 1, "an invite-needed item is raised");
+    let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_outbox WHERE bot='candidate'").fetch_one(&pool).await.unwrap();
+    assert_eq!(outbox, 0, "nothing is sent while the introduction is held");
+}

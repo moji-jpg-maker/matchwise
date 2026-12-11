@@ -1,6 +1,6 @@
 use super::commands::{summary, ProfileSummary};
 use super::repository::{MmRepository, RuleSetRow};
-use super::scoring_config_repo::ScoringConfigRepo;
+use super::scoring_config_repo::{EffectiveConfig, ScoringConfigRepo};
 use crate::state::AppState;
 use matchmaking_core::{
     dimension_catalog, evaluate_match, score_pair, validate_ruleset_for, Direction, DimensionDef, Finding, HardStatus, MatchEvaluation,
@@ -237,7 +237,7 @@ pub async fn mm_score_pair(
     })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct MatchCandidate {
     #[serde(flatten)]
     pub summary: ProfileSummary,
@@ -311,27 +311,36 @@ pub async fn find_matches(
     find_matches_with_total(pool, profile_id, rule_set_id, limit, include_ineligible).await.map(|(out, _)| out)
 }
 
-/// [`find_matches`] plus how many candidates matched before the limit cut the list.
-pub async fn find_matches_with_total(
+/// The scored candidates for one person under one rule set, plus the rule set and scoring config that produced
+/// them (so callers can log exposure without reloading either).
+pub struct CandidateScores {
+    pub candidates: Vec<MatchCandidate>,
+    pub set: RuleSet,
+    pub config: EffectiveConfig,
+}
+
+/// Score every active candidate for one person under a rule set. Profiles, preferences, Big Five applicability and
+/// photo counts are batch-loaded once, and every profile that shares a duplicate flag with the target (open or
+/// resolved) is skipped. This is the single scoring path shared by the desktop, the agent and the staff bot.
+pub async fn score_candidates(
     pool: &sqlx::SqlitePool,
     profile_id: &str,
     rule_set_id: &str,
-    limit: Option<usize>,
-    include_ineligible: bool,
-) -> Result<(Vec<MatchCandidate>, usize), String> {
+) -> Result<CandidateScores, String> {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
-    let (_, set, _) = MmRepository::get_rule_set(pool, &rule_set_id, None).await.map_err(err)?.ok_or("Rule set not found")?;
-    let config = ScoringConfigRepo::effective_for_rule_set(pool, &rule_set_id).await.map_err(err)?;
-    let me = MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let (_, set, _) = MmRepository::get_rule_set(pool, rule_set_id, None).await.map_err(err)?.ok_or("Rule set not found")?;
+    let config = ScoringConfigRepo::effective_for_rule_set(pool, rule_set_id).await.map_err(err)?;
+    let me = MmRepository::get_profile(pool, profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let all = MmRepository::list_profiles(pool, false).await.map_err(err)?;
     let prefs = MmRepository::all_preferences(pool).await.map_err(err)?;
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
     let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+    let duplicates = super::match_commands::duplicate_partner_ids(pool, profile_id).await?;
     let none = vec![];
     let my_prefs = prefs.get(profile_id).unwrap_or(&none);
 
     let mut out = vec![];
-    for cand in all.iter().filter(|c| c.profile.id != profile_id) {
+    for cand in all.iter().filter(|c| c.profile.id != profile_id && !duplicates.contains(&c.profile.id)) {
         let cand_prefs = prefs.get(&cand.profile.id).unwrap_or(&none);
         let card = score_pair(&set, &config.definition, &me.profile, &cand.profile, my_prefs, cand_prefs)?;
         let mut blocking: Vec<String> = card.hard_constraints.violations.iter().map(describe).collect();
@@ -354,6 +363,18 @@ pub async fn find_matches_with_total(
             unknown_count: card.unknowns.len(),
         });
     }
+    Ok(CandidateScores { candidates: out, set, config })
+}
+
+/// [`find_matches`] plus how many candidates matched before the limit cut the list.
+pub async fn find_matches_with_total(
+    pool: &sqlx::SqlitePool,
+    profile_id: &str,
+    rule_set_id: &str,
+    limit: Option<usize>,
+    include_ineligible: bool,
+) -> Result<(Vec<MatchCandidate>, usize), String> {
+    let CandidateScores { candidates: mut out, set, config } = score_candidates(pool, profile_id, rule_set_id).await?;
     if !include_ineligible {
         out.retain(|c| c.eligible);
     }

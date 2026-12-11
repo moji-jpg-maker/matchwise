@@ -253,6 +253,63 @@ pub(crate) async fn queue_info(pool: &SqlitePool, actor: Actor, target: &str, fi
     queue_message(pool, actor, target, target, None, text, Some(field)).await
 }
 
+/// A staff reply into the candidate outbox. Same screening as an agent follow-up, but no agent run or budget:
+/// the operator is acting directly. The text is stored in `mm_telegram_messages` as outgoing.
+pub(crate) async fn queue_staff_message(pool: &SqlitePool, recipient: &str, text: &str) -> Result<(), String> {
+    let link = notify::reachable_link(pool, recipient)
+        .await?
+        .ok_or("Recipient unreachable")?;
+    let mut transaction = pool.begin().await.map_err(err)?;
+    screen_on(&mut transaction, text).await?;
+    repo::enqueue_on_as(
+        &mut transaction,
+        Actor::Matchmaker,
+        recipient,
+        "staff_message",
+        &render::agent_message_text(link.locale, text),
+        None,
+        None,
+    )
+    .await
+    .map_err(err)?;
+    repo::add_message(&mut *transaction, recipient, "out", text, None).await.map_err(err)?;
+    transaction.commit().await.map_err(err)?;
+    Ok(())
+}
+
+/// A staff request for one missing, nonsensitive field. It sets the same `request_info` state the candidate answer
+/// path expects, so the reply becomes an extraction suggestion rather than Interest.
+pub(crate) async fn queue_staff_info(pool: &SqlitePool, recipient: &str, field: &str, text: &str) -> Result<(), String> {
+    let link = notify::reachable_link(pool, recipient)
+        .await?
+        .ok_or("Recipient unreachable")?;
+    let mut transaction = pool.begin().await.map_err(err)?;
+    screen_on(&mut transaction, text).await?;
+    info_field_on(&mut transaction, recipient, field).await?;
+    let outbox_id = repo::enqueue_on_as(
+        &mut transaction,
+        Actor::Matchmaker,
+        recipient,
+        "request_info",
+        &render::agent_message_text(link.locale, text),
+        None,
+        None,
+    )
+    .await
+    .map_err(err)?;
+    let state = serde_json::json!({"flow":"request_info","field":field,"outbox_id":outbox_id,"profile_id":recipient,"linked_at":link.linked_at});
+    sqlx::query("INSERT INTO mm_telegram_state(chat_id,state,updated_at) VALUES (?,?,?)")
+        .bind(link.chat_id)
+        .bind(state.to_string())
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&mut *transaction)
+        .await
+        .map_err(err)?;
+    repo::add_message(&mut *transaction, recipient, "out", text, None).await.map_err(err)?;
+    transaction.commit().await.map_err(err)?;
+    Ok(())
+}
+
 async fn queue_message(
     pool: &SqlitePool,
     actor: Actor,

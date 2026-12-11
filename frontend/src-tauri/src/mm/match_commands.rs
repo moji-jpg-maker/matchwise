@@ -99,6 +99,39 @@ fn eligible_of(card: &Option<Json>) -> bool {
     card.as_ref().and_then(|c| c.get("eligible")).and_then(|e| e.as_bool()).unwrap_or(false)
 }
 
+/// Every profile that shares a duplicate flag with `profile_id`, open or resolved. A flagged pair is never paired
+/// again, even after the operator has resolved the flag.
+pub(crate) async fn duplicate_partner_ids(pool: &SqlitePool, profile_id: &str) -> Result<std::collections::HashSet<String>, String> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT profile_id, other_profile_id FROM mm_duplicate_flags WHERE org_id = ? AND (profile_id = ? OR other_profile_id = ?)",
+    )
+    .bind(super::repository::ORG)
+    .bind(profile_id)
+    .bind(profile_id)
+    .fetch_all(pool)
+    .await
+    .map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(a, b)| if a == profile_id { b } else { a })
+        .collect())
+}
+
+async fn pair_is_duplicate(pool: &SqlitePool, a: &str, b: &str) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mm_duplicate_flags WHERE org_id = ? AND ((profile_id = ? AND other_profile_id = ?) OR (profile_id = ? AND other_profile_id = ?))",
+    )
+    .bind(super::repository::ORG)
+    .bind(a)
+    .bind(b)
+    .bind(b)
+    .bind(a)
+    .fetch_one(pool)
+    .await
+    .map_err(err)?;
+    Ok(count > 0)
+}
+
 async fn localized_scorecard(pool: &SqlitePool, card: &mut Json, a_id: &str, b_id: &str, locale: Locale) -> Result<(), String> {
     if locale == Locale::En {
         return Ok(());
@@ -299,6 +332,14 @@ pub(crate) async fn create_match_as(
             return Err(locale_of(&locale).pick("Deactivated profiles cannot be matched", "پروفایل‌های غیرفعال را نمی‌توان تطبیق داد").into());
         }
     }
+    if pair_is_duplicate(pool, profile_a, profile_b).await? {
+        return Err(language
+            .pick(
+                "These two profiles are flagged as duplicates and cannot be matched",
+                "این دو پروفایل به‌عنوان تکراری علامت خورده‌اند و نمی‌توانند تطبیق داده شوند",
+            )
+            .into());
+    }
     let (_, set, _) = MmRepository::get_rule_set(pool, &rule_set_id, None).await.map_err(err)?.ok_or(locale_of(&locale).pick("Rule set not found", "مجموعه قوانین پیدا نشد"))?;
     let config = ScoringConfigRepo::effective_for_rule_set(pool, &rule_set_id).await.map_err(err)?;
     let (a, b) = super::match_repo::pair_key(&profile_a, &profile_b);
@@ -448,6 +489,20 @@ pub(crate) async fn transition_match_as(
 ) -> Result<(), String> {
     let req = TransitionRequest { reason, override_reason, outcome };
     let (m, plan) = check_transition_as(pool, actor, id, to, &req, locale).await?;
+    // A person with no bot link cannot receive an introduction. Hold the pair, raise an invite-needed item for each
+    // unlinked side, and refuse the move; once they link and consent the agent proposes the introduction itself.
+    if !actor.is_agent() && to == MatchStatus::IntroductionProposed {
+        let (reachable_a, reachable_b) = crate::telegram::notify::reachable_sides(pool, &m).await?;
+        if !reachable_a || !reachable_b {
+            let _ = crate::mm::invite::hold_for_invite(pool, &m).await?;
+            return Err(locale
+                .pick(
+                    "Held: an invite is needed before this introduction can be sent",
+                    "نگه داشته شد: پیش از ارسال این معرفی، دعوت‌نامه لازم است",
+                )
+                .into());
+        }
+    }
     let override_text = if plan.override_used { req.override_reason.as_ref().map(|s| s.trim().to_string()) } else { None };
     let detail_text = match (&plan.reason, &override_text) {
         (Some(r), Some(o)) => Some(format!("{r}\nOverride: {o}")),

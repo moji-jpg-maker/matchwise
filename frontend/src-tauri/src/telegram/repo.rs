@@ -607,6 +607,26 @@ pub async fn add_message<'connection>(pool: impl sqlx::Executor<'connection, Dat
     Ok(())
 }
 
+/// Record an inbound message and, when it is the profile's first unread message, raise one inbox event. A burst of
+/// messages from one person therefore produces a single push.
+pub async fn add_inbound_message(pool: &SqlitePool, profile_id: &str, text: &str, match_id: Option<&str>) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    add_inbound_on(&mut connection, profile_id, text, match_id).await
+}
+
+/// The transaction form of [`add_inbound_message`].
+pub async fn add_inbound_on(connection: &mut sqlx::SqliteConnection, profile_id: &str, text: &str, match_id: Option<&str>) -> Result<(), sqlx::Error> {
+    let unread: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_telegram_messages WHERE profile_id = ? AND direction = 'in' AND is_read = 0")
+        .bind(profile_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    add_message(&mut *connection, profile_id, "in", text, match_id).await?;
+    if unread == 0 {
+        crate::mm::inbox::record(&mut *connection, "message", profile_id, None).await?;
+    }
+    Ok(())
+}
+
 pub async fn messages(pool: &SqlitePool, profile_id: &str, limit: i64) -> Result<Vec<MessageRow>, sqlx::Error> {
     let rows = sqlx::query("SELECT id, direction, text, match_id, created_at, is_read FROM mm_telegram_messages WHERE profile_id = ? ORDER BY id DESC LIMIT ?")
         .bind(profile_id).bind(limit).fetch_all(pool).await?;
@@ -629,7 +649,8 @@ pub async fn add_request(pool: &SqlitePool, profile_id: &str, kind: &str) -> Res
     if open > 0 {
         return Ok(false);
     }
-    sqlx::query("INSERT INTO mm_data_requests (profile_id, kind, created_at) VALUES (?, ?, ?)").bind(profile_id).bind(kind).bind(now_str()).execute(pool).await?;
+    let id = sqlx::query("INSERT INTO mm_data_requests (profile_id, kind, created_at) VALUES (?, ?, ?)").bind(profile_id).bind(kind).bind(now_str()).execute(pool).await?.last_insert_rowid();
+    crate::mm::inbox::record(pool, "data_request", profile_id, Some(&id.to_string())).await?;
     Ok(true)
 }
 

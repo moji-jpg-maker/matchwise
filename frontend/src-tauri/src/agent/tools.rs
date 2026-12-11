@@ -6,12 +6,11 @@ use crate::ai::{
 use crate::mm::{
     autonomy_repo::AutonomyRepo,
     match_commands::{
-        add_match_note_as, check_transition_as, compute_scorecard, create_match_as,
+        add_match_note_as, check_transition_as, create_match_as,
         transition_match_as,
     },
     match_repo::MatchRepo,
     repository::MmRepository,
-    scoring_config_repo::ScoringConfigRepo,
 };
 use matchmaking_core::{
     autonomy::{
@@ -22,7 +21,6 @@ use matchmaking_core::{
 };
 use serde_json::{json, Value as Json};
 use sqlx::SqlitePool;
-use std::collections::BTreeMap;
 
 pub async fn acceptance_decision(
     pool: &SqlitePool,
@@ -297,34 +295,13 @@ pub async fn execute(
         }
         "find_matches" => {
             let rule_id = action.string("rule_set_id");
-            let (_, rules, _) = MmRepository::get_rule_set(pool, rule_id, None)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or("Rules not found")?;
-            let config = ScoringConfigRepo::effective_for_rule_set(pool, rule_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let profiles = MmRepository::list_profiles(pool, false)
-                .await
-                .map_err(|error| error.to_string())?;
-            let mut matches = Vec::new();
-            for candidate in profiles
+            let scored = crate::mm::rules_commands::score_candidates(pool, target, rule_id).await?;
+            let mut matches: Vec<(String, Option<f64>)> = scored
+                .candidates
                 .into_iter()
-                .filter(|candidate| candidate.profile.id != target)
-            {
-                let score = compute_scorecard(
-                    pool,
-                    &rules,
-                    &config.definition,
-                    target,
-                    &candidate.profile.id,
-                    &BTreeMap::new(),
-                )
-                .await?;
-                if score.eligible {
-                    matches.push((candidate.profile.id, score.overall));
-                }
-            }
+                .filter(|candidate| candidate.eligible)
+                .map(|candidate| (candidate.summary.id, candidate.overall))
+                .collect();
             matches.sort_by(|left, right| {
                 right
                     .1

@@ -429,20 +429,26 @@ pub(crate) async fn decide_suggestion(pool: &SqlitePool, id: i64, decision: Stri
 
 #[tauri::command]
 pub async fn ai_preview_match(state: State<'_, AppState>, match_id: String, locale: Option<String>) -> Result<PromptPreview, String> {
-    let pool = state.db_manager.pool();
-    let locale = locale_of(locale);
+    preview_match(state.db_manager.pool(), &match_id, locale_of(locale)).await
+}
+
+/// The body of [`ai_preview_match`], over a pool (shared with the staff bot).
+pub(crate) async fn preview_match(pool: &SqlitePool, match_id: &str, locale: Locale) -> Result<PromptPreview, String> {
     let (_, mode, _) = prepare_for(pool, locale).await?;
-    let (system, user) = service::preview_pair(pool, &match_id, mode, locale).await?;
+    let (system, user) = service::preview_pair(pool, match_id, mode, locale).await?;
     Ok(PromptPreview { system, user, is_cloud: mode.is_cloud, include_sensitive: mode.include_sensitive, will_send: true })
 }
 
 #[tauri::command]
 pub async fn ai_analyse_match(state: State<'_, AppState>, match_id: String, locale: Option<String>) -> Result<PairView, String> {
-    let pool = state.db_manager.pool();
-    let locale = locale_of(locale);
+    analyse_match(state.db_manager.pool(), &match_id, locale_of(locale)).await
+}
+
+/// The body of [`ai_analyse_match`], over a pool (shared with the staff bot).
+pub(crate) async fn analyse_match(pool: &SqlitePool, match_id: &str, locale: Locale) -> Result<PairView, String> {
     let (config, mode, backend) = prepare_for(pool, locale).await?;
     let s = Session { backend: backend.as_ref(), provider: config.provider, model: config.model, mode, locale, agent_config: None };
-    service::analyse_pair(pool, &s, &match_id).await
+    service::analyse_pair(pool, &s, match_id).await
 }
 
 /// The latest stored analysis for a match (works even when AI is switched off).
