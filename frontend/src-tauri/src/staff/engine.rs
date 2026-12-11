@@ -698,6 +698,23 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             out.extend(super::inbox::resolve_request(pool, id, chat_id, loc).await);
             Ok(out)
         }
+        ["ib", "drd", id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let (text, keyboard) = super::inbox::delete_data_confirm(id, loc);
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ib", "drok", id] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::inbox::delete_data(pool, ctx, id, chat_id, loc).await);
+            Ok(out)
+        }
         ["ib", "ci", id] => {
             if !can(role, Area::Inbox) {
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
@@ -1016,6 +1033,10 @@ pub fn phase_one_tokens() -> Vec<String> {
         "qn:as:0123456789abcdef",
         "qn:r:0123456789abcdef",
         "qn:s:1234",
+        "ib:dr:1234",
+        "ib:drd:1234",
+        "ib:drok:1234",
+        "pr:inv:0123456789abcdef0123456789abcdef0123",
     ] {
         tokens.push(token(data));
     }

@@ -331,3 +331,67 @@ callback token is at most 64 bytes; and an owner can open every settings, advanc
 2. On staging, set the key from the bot and confirm the message disappears, then run Test connection.
 3. Change the intake concurrency and confirm `/intake` shows it without a restart.
 4. Upload a modified rule set, export outcomes, and assign a questionnaire.
+
+## Phase 6 — Candidate bot: registration fixes, menu, claiming and deletion
+
+**Built:**
+
+- **Registration gaps.** The unused `registration_photo_skipped_text` is gone; a `reg:*` tap after the draft is
+  `complete` answers "Your registration is already complete." `registration::finish_stored` re-checks the full
+  completion report itself and returns `false` for an incomplete draft, so neither the review button, the crash-repair
+  sweep nor a direct call can activate one. While a registration row is active, a duplicate `/start` (text or command),
+  a photo or contact from an unconsented chat, and the generic `lang:` callback all resume the wizard; the generic
+  `consent:y/n` callback refuses with the stale toast, so link consent cannot drift from the registration state.
+  `Admission::HourlyLimit` now shows `registration_busy_text` ("Many people are registering right now…") while
+  `DailyLimit` keeps the daily pause text. When an `/edit` flow reaches the end of its queue for a draft whose
+  registration is still `collecting`, it goes to the photo/review gate instead of the section menu, including when
+  another command cleared the wizard state.
+- **Claiming an imported profile.** Invites are built as `https://t.me/<bot>?start=<code>` from the
+  `telegram_bot_username` meta; without a username the message shows the code and `/start <code>`. The profile card's
+  link view adds "Create invite" only when the profile has no link, reusing the ten-minute ephemeral invite and the
+  `staff_invite_created` audit. After `consent:y` (and the existing `invite::release`), a profile with any AI/rule
+  provenance gets a review message that lists only those intake-filled fields (label: value through `render.rs`), with
+  "All correct" (`claim:ok`) and "Edit" (`claim:edit`, the section menu); missing required fields are named. `claim:ok`
+  writes only the `claim_reviewed` audit (actor Candidate, no values) and leaves provenance AI/rule and undoable.
+- **Phone-match flag.** The intake worker's private duplicate check is now public
+  `intake::repo::flag_phone_duplicate(pool, profile_id)`; `finish_stored` calls it after activation, raising one `phone`
+  flag and an inbox event while the registration completes normally. A duplicate never blocks or merges anything, but
+  the engine keeps refusing to pair two flagged profiles.
+- **Candidate menu.** `/menu`, and `/start` for a linked, consented chat with no registration in progress, open one
+  home message with an inline keyboard; submenus edit it in place using the callback's message id. `home:*` covers My
+  profile (summary, Edit → `start_edit`, Photos), Questionnaires, My matches, "Message my matchmaker" (a prompt; the
+  next free text already reaches the inbox), Language, Notifications (`set:n:*`) and Delete my data (`forget`, with
+  copy saying staff will confirm). Photos are sent through `SendPhotos` with one Remove button per photo
+  (`ph:del:<photo_id>`); removal checks ownership and deletes both the row and the file. `set_commands` adds `menu` and
+  `questionnaires`. Questionnaire assignment now queues the notice with a `q:start:<response_id>` Start button.
+- **Delete-my-data.** `mm::erase::erase_profile(pool, store, profile_id)` runs one transaction that deletes the profile
+  and every row that refers to it — link, outbox, messages, photos, data requests, invite items, registrations,
+  preferences, questionnaire responses, intake note and queue rows, duplicate flags on either side, staff inbox events,
+  agent actions/work/messages/inbound/runs/steps, exposures, AI runs/suggestions/log, and matches with their events,
+  notes, snapshots and undo rows — then removes the photo folder after commit. Because the app does not enable SQLite
+  foreign keys, these are explicit deletes. A deletion request in the Inbox offers "Delete data" (`ib:drd:<id>`) then a
+  confirm (`ib:drok:<id>`, `Area::Inbox`); resolving erases the profile and audits `staff_data_erased` (actor
+  Matchmaker, request id only). `pr:delok` uses the same service. One additive migration adds
+  `mm_candidate_farewells` (`id`, `chat_id`, `locale`, `attempts`, `created_at`); the linked chat's row is written
+  before the link is deleted, the candidate outbox loop sends the fixed "your data has been deleted" text once and then
+  removes the row, and a row is dropped after three failures. The farewell holds no profile data.
+
+**Verified (unit/integration):** the completion reply has no `reg:*` buttons and a late tap gets the "already complete"
+toast; `finish_stored` refuses an incomplete draft from both a direct call and the reminder sweep; `/start` during the
+challenge and during consent resumes the right step, a photo and a generic `lang:` resume too, and a generic `consent:y`
+during registration changes nothing; the hourly cap shows the busy text while the daily cap still shows the daily text;
+an `/edit` with cleared wizard state still ends at the review gate and confirming activates the profile; the invite link
+contains the bot username; consenting to an imported profile reviews only AI/rule fields and `claim:ok` writes the
+audit with no values and leaves provenance unchanged; "Create invite" appears only without a link; a self-registration
+with a duplicate phone raises one flag and still activates; every home button edits the menu in place, photo removal
+checks ownership and deletes the file, and every callback token is at most 64 bytes; an assigned questionnaire push
+carries `q:start:<id>` and tapping it asks the first question; resolving a deletion request removes the profile, photos,
+folder, intake note, queue rows, flags and inbox events, queues one farewell that the worker sends once then deletes,
+and `pr:delok` erases photos, queue rows and matches the same way.
+
+**Rollout:**
+
+1. Deploy with `packaging/deploy.sh`.
+2. On staging, claim one forwarded profile through the invite link and confirm the review step.
+3. Self-register with a duplicate phone and check the flag in `/intake`/Inbox.
+4. Request deletion, resolve it from the staff bot, and confirm the farewell arrives.

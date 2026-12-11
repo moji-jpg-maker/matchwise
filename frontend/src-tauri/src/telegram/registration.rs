@@ -242,7 +242,8 @@ fn challenge_prompt(chat_id: i64, locale: Locale, challenge: &str) -> Reply {
 pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Option<&str>, _locale: Locale) -> R {
     match admit(pool, chat_id).await? {
         Admission::Blocked => return Ok(vec![]),
-        Admission::DailyLimit | Admission::HourlyLimit => return Ok(vec![Reply::text(chat_id, render::registration_paused_text(Locale::Fa))]),
+        Admission::DailyLimit => return Ok(vec![Reply::text(chat_id, render::registration_paused_text(Locale::Fa))]),
+        Admission::HourlyLimit => return Ok(vec![Reply::text(chat_id, render::registration_busy_text(Locale::Fa))]),
         Admission::Allowed => {}
     }
     let locale = Locale::Fa;
@@ -316,7 +317,12 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
         Err(e) => return Err(e),
     };
     if !ACTIVE_STATES.contains(&reg.state.as_str()) {
-        out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
+        let text = if reg.state == "complete" {
+            render::registration_already_complete_text(loc)
+        } else {
+            render::registration_button_stale_text(loc)
+        };
+        out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(text) });
         return Ok(out);
     }
     // Answering removes the keyboard from the message that was tapped.
@@ -608,16 +614,22 @@ async fn ask_wizard(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wiz
             next += 1;
         }
         if next >= wizard.sections.len() {
-            return match wizard.flow.as_str() {
-                "register" => {
-                    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
-                    if photos.get(&link.profile_id).copied().unwrap_or(0) == 0 {
-                        photo_step(pool, link, reg, wizard, out).await
-                    } else {
-                        review(pool, link, reg, wizard, out).await
-                    }
+            // A registration still collecting its draft must always end at the review gate, never at the edit
+            // menu: finishing the last field of an edit flow during registration is still a registration.
+            let draft_collecting = collecting(pool, link.chat_id).await?
+                && MmRepository::get_profile(pool, &link.profile_id)
+                    .await
+                    .map_err(err)?
+                    .map_or(false, |p| p.status == "draft");
+            return if wizard.flow == "register" || draft_collecting {
+                let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
+                if photos.get(&link.profile_id).copied().unwrap_or(0) == 0 {
+                    photo_step(pool, link, reg, wizard, out).await
+                } else {
+                    review(pool, link, reg, wizard, out).await
                 }
-                _ => section_menu(pool, link, reg, out).await,
+            } else {
+                section_menu(pool, link, reg, out).await
             };
         }
     }
@@ -1198,7 +1210,21 @@ pub(super) async fn collecting(pool: &SqlitePool, chat_id: i64) -> Result<bool, 
 /// The stored half of completion: activate the profile, queue the registration work, then stamp the row complete.
 pub(super) async fn finish_stored(pool: &SqlitePool, link: &Link) -> Result<bool, String> {
     let chat_id = link.chat_id;
+    // Re-check the full completion report here: this is the last gate before activation, so no caller (the review
+    // button, the crash-repair sweep or a direct call) can activate a profile that is still incomplete.
+    let registry = MmRepository::registry(pool).await.map_err(err)?;
+    let Some(stored) = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)? else {
+        return Ok(false);
+    };
+    let ctx = completion_ctx(pool, &link.profile_id).await?;
+    if !stored.profile.completion_report(&registry, &ctx).is_complete() {
+        return Ok(false);
+    }
     MmRepository::set_status(pool, &link.profile_id, "active").await.map_err(err)?;
+    // A self-registration whose phone matches an imported profile is flagged for the operator; it still activates.
+    if let Err(e) = crate::intake::repo::flag_phone_duplicate(pool, &link.profile_id).await {
+        log::warn!("could not flag a duplicate phone for {}: {e}", link.profile_id);
+    }
     crate::agent::scheduler::enqueue(pool, &link.profile_id, crate::agent::scheduler::Trigger::Registration)
         .await
         .map_err(err)?;
@@ -1247,8 +1273,9 @@ pub(super) async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>
         }
         return Ok(out);
     }
-    finish_stored(pool, link).await?;
-    out.push(Reply::text(chat_id, render::registration_complete_text(loc)));
+    if finish_stored(pool, link).await? {
+        out.push(Reply::text(chat_id, render::registration_complete_text(loc)));
+    }
     Ok(out)
 }
 

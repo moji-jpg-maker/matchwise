@@ -190,6 +190,24 @@ async fn a_phone_match_flags_the_pair_and_keeps_both_active() {
     }
 }
 
+#[tokio::test]
+async fn flag_phone_duplicate_raises_one_flag_and_keeps_both_active() {
+    let pool = test_pool().await;
+    profile_with(&pool, "p1", &[("phone", txt("+98 912 345 6789"), Provenance::User)]).await;
+    profile_with(&pool, "p2", &[("phone", txt("09123456789"), Provenance::User)]).await;
+    profile_with(&pool, "p3", &[("full_name", txt("No phone"), Provenance::User)]).await;
+
+    assert!(repo::flag_phone_duplicate(&pool, "p2").await.unwrap());
+    // Calling it again is idempotent: the open flag is not duplicated.
+    assert!(repo::flag_phone_duplicate(&pool, "p2").await.unwrap());
+    assert_eq!(repo::open_flags(&pool).await.unwrap().len(), 1);
+    assert!(!repo::flag_phone_duplicate(&pool, "p3").await.unwrap(), "a profile without a phone is not flagged");
+
+    for id in ["p1", "p2"] {
+        assert_eq!(MmRepository::get_profile(&pool, id).await.unwrap().unwrap().status, "active");
+    }
+}
+
 // ------------------------------------------------------------------ live accumulation
 
 fn message(id: i64, chat: i64, date: i64, text: Option<&str>, photo: Option<&str>) -> Message {

@@ -2,12 +2,12 @@
 //! double in place of Telegram. Nothing here needs a network.
 
 use super::api::{BotInfo, FileInfo, HttpTelegramApi, TelegramApi, TgError};
-use super::engine::handle_update;
+use super::engine::{handle_update, handle_update_with_store};
 use super::notify;
 use super::repo;
 use super::types::{Keyboard, Reply, Update};
-use super::worker::{download_pending_photos, flush_outbox, RunGuard, RuntimeStatus, TelegramRuntime, MAX_ATTEMPTS, MAX_PHOTO_ATTEMPTS};
-use crate::mm::photo_repo::{PhotoRepo, PhotoStore};
+use super::worker::{download_pending_photos, flush_outbox, send_farewells, RunGuard, RuntimeStatus, TelegramRuntime, MAX_ATTEMPTS, MAX_PHOTO_ATTEMPTS};
+use crate::mm::photo_repo::{PhotoRepo, PhotoRow, PhotoStore};
 use crate::mm::match_repo::MatchRepo;
 use crate::mm::repository::MmRepository;
 use async_trait::async_trait;
@@ -74,6 +74,7 @@ fn texts(replies: &[Reply]) -> String {
         .iter()
         .filter_map(|r| match r {
             Reply::Send { text, .. } => Some(text.clone()),
+            Reply::Menu { text, .. } => Some(text.clone()),
             Reply::AnswerCallback { text: Some(t), .. } => Some(t.clone()),
             _ => None,
         })
@@ -2865,13 +2866,18 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
     assert_eq!(challenge_nonce(&r).len(), 32);
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
 
-    // After completion every registration button is stale; nothing changes.
+    // After completion every registration button answers "already complete"; nothing changes.
     let profile = registration_through_consent(&pool, 200).await;
-    finish_registration(&pool, 200).await;
+    let completion = finish_registration(&pool, 200).await;
+    assert!(
+        !completion.iter().any(|reply| matches!(reply, Reply::Send { keyboard: Some(kb), .. }
+            if kb.iter().flatten().any(|b| b.callback_data.starts_with("reg:")))),
+        "the completion reply carries no registration buttons: {completion:?}"
+    );
     assert_eq!(registration_state(&pool, 200).await, "complete");
-    for data in ["reg:consent:y", "reg:lang:en", "reg:photo:skip"] {
+    for data in ["reg:consent:y", "reg:lang:en", "reg:photo:done"] {
         let r = texts(&press(&pool, 200, data).await);
-        assert!(r.contains("out of date"), "{data}: {r}");
+        assert!(r.contains("already complete"), "{data}: {r}");
     }
     assert_eq!(registration_state(&pool, 200).await, "complete");
     assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
@@ -2955,7 +2961,7 @@ async fn open_registration_is_bounded_per_chat_per_day_and_per_hour() {
             .unwrap();
     }
     let r = texts(&say(&hourly, 600, "/start").await);
-    assert!(r.contains("daily limit") || r.contains("سقف روزانه"), "the hourly cap uses the same pause text: {r}");
+    assert!(r.contains("registering right now") || r.contains("در حال ثبت‌نام"), "the hourly cap has its own busy text: {r}");
 
     // A blocked chat gets no reply and no draft.
     let blocked = test_pool().await;
@@ -3456,4 +3462,261 @@ async fn every_wizard_message_is_persian() {
     }
     let latin: String = cleaned.chars().filter(|c| c.is_ascii_alphabetic()).collect();
     assert!(latin.is_empty(), "candidate-facing text must be Persian, found Latin letters: {latin:?}\n---\n{seen}");
+}
+
+// ------------------------------------------------------------------ M14 phase 6: gaps, menu, claiming, deletion
+
+fn menu_keyboard(replies: &[Reply]) -> Option<Keyboard> {
+    replies.iter().find_map(|r| match r {
+        Reply::Menu { keyboard, .. } => Some(keyboard.clone()),
+        _ => None,
+    })
+}
+
+fn edited_menu(replies: &[Reply], message_id: i64) -> bool {
+    replies.iter().any(|r| matches!(r, Reply::Menu { message_id: Some(m), .. } if *m == message_id))
+}
+
+async fn make_profile_with(pool: &SqlitePool, id: &str, fields: &[(&str, Value, Provenance)]) {
+    let mut p = Profile::new(id);
+    for (key, value, source) in fields {
+        p.set(key, value.clone(), *source);
+    }
+    MmRepository::insert_profile(pool, &p).await.unwrap();
+}
+
+#[tokio::test]
+async fn finish_stored_refuses_an_incomplete_draft_even_when_called_directly() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
+    let link = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
+
+    assert!(!super::registration::finish_stored(&pool, &link).await.unwrap());
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+
+    // The crash-repair sweep must not finish a "confirmed" draft whose report is still incomplete either.
+    let mut st = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    st["step"] = json!("confirmed");
+    repo::set_state(&pool, 100, &st).await.unwrap();
+    super::registration::queue_reminders(&pool).await.unwrap();
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+}
+
+#[tokio::test]
+async fn a_duplicate_start_and_the_generic_consent_button_never_drift_from_the_registration() {
+    let pool = test_pool().await;
+    let profile = start_registration(&pool, 100).await;
+    // A second /start resumes the challenge, not the generic notice.
+    let r = say(&pool, 100, "/start").await;
+    assert_eq!(challenge_nonce(&r).len(), 32);
+    press(&pool, 100, "reg:lang:en").await;
+    let nonce = challenge_nonce(&press(&pool, 100, "reg:lang:en").await);
+    press(&pool, 100, &format!("reg:human:{nonce}")).await;
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_consent");
+
+    // /start during consent resumes the wizard's own consent prompt.
+    let r = say(&pool, 100, "/start").await;
+    let kb = first_keyboard(&r).unwrap();
+    assert!(kb.iter().flatten().any(|b| b.callback_data == "reg:consent:y"), "{}", texts(&r));
+
+    // The generic consent button is refused while the registration owns this chat.
+    let r = texts(&press(&pool, 100, "consent:y").await);
+    assert!(r.contains("out of date"), "{r}");
+    assert_eq!(registration_state(&pool, 100).await, "awaiting_consent");
+    assert!(!repo::link_by_chat(&pool, 100).await.unwrap().unwrap().consented);
+
+    // A photo or a generic language switch also resumes the registration.
+    let r = handle_update(&pool, photo(100, "unconsented-photo", None)).await.unwrap();
+    assert!(first_keyboard(&r).unwrap().iter().flatten().any(|b| b.callback_data == "reg:consent:y"));
+    let r = press(&pool, 100, "lang:en").await;
+    assert!(texts(&r).contains("Before we start"), "{}", texts(&r));
+    assert!(first_keyboard(&r).unwrap().iter().flatten().any(|b| b.callback_data == "reg:consent:y"));
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
+}
+
+#[tokio::test]
+async fn an_edit_flow_cleared_mid_registration_still_finishes_at_the_review_gate() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    for (key, value) in required_answers() {
+        if key == "about" {
+            break;
+        }
+        answer(&pool, 100, key, value).await;
+    }
+    // Another command clears the wizard state; /edit then rebuilds it from the missing fields.
+    repo::clear_state(&pool, 100).await.unwrap();
+    let r = say(&pool, 100, "/edit").await;
+    assert!(texts(&r).contains("About") || texts(&r).contains("about"), "{}", texts(&r));
+    answer(&pool, 100, "about", txt("I love hiking.")).await;
+    let review = skip_partner_and_review(&pool, 100).await;
+    assert!(first_keyboard(&review).unwrap().iter().flatten().any(|b| b.callback_data.ends_with(":finish")));
+    press(&pool, 100, "edit:finish").await;
+    assert_eq!(registration_state(&pool, 100).await, "complete");
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
+}
+
+#[tokio::test]
+async fn claiming_an_imported_profile_reviews_only_intake_fields_and_keeps_provenance() {
+    let pool = test_pool().await;
+    make_profile_with(
+        &pool,
+        "p1",
+        &[
+            ("full_name", txt("Zahra Ahmadi"), Provenance::Matchmaker),
+            ("occupation", txt("Architect"), Provenance::AiInferred),
+            ("religion", txt("Islam"), Provenance::RuleExtracted),
+            ("phone", txt("+989121234567"), Provenance::Matchmaker),
+        ],
+    )
+    .await;
+    repo::set_meta(&pool, "telegram_bot_username", "claim_bot").await.unwrap();
+    let invite = super::commands::create_invite(&pool, "p1".to_string()).await.unwrap();
+    let link = invite.link.expect("a bot username produces a working link");
+    assert!(link.starts_with("https://t.me/claim_bot?start="), "{link}");
+
+    say(&pool, 100, &format!("/start {}", invite.code)).await;
+    let r = press(&pool, 100, "consent:y").await;
+    let body = texts(&r);
+    assert!(body.contains("Architect"), "{body}");
+    assert!(body.contains("Islam"), "{body}");
+    assert!(!body.contains("Zahra Ahmadi"), "a matchmaker-typed value is not part of the claim review: {body}");
+    let kb = first_keyboard(&r).unwrap();
+    assert!(kb.iter().flatten().any(|b| b.callback_data == "claim:ok"));
+    assert!(kb.iter().flatten().any(|b| b.callback_data == "claim:edit"));
+
+    press(&pool, 100, "claim:ok").await;
+    let audit: (String, Option<String>) = sqlx::query_as("SELECT actor, detail FROM mm_audit_log WHERE action = 'claim_reviewed' AND entity_id = 'p1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit.0, "candidate");
+    assert!(audit.1.is_none());
+    let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    assert_eq!(stored.profile.fields["occupation"].source, Provenance::AiInferred);
+    assert_eq!(stored.profile.fields["religion"].source, Provenance::RuleExtracted);
+}
+
+#[tokio::test]
+async fn a_self_registration_with_a_duplicate_phone_is_flagged_and_still_activated() {
+    let pool = test_pool().await;
+    make_profile(&pool, "other", &[("phone", txt("+989123456789"))]).await;
+    let profile = registration_through_consent(&pool, 100).await;
+    finish_registration(&pool, 100).await;
+    assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
+    let flags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_duplicate_flags WHERE reason = 'phone' AND profile_id = ?")
+        .bind(&profile)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(flags, 1);
+}
+
+#[tokio::test]
+async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
+    make_profile(&pool, "p2", &[("full_name", txt("Ali"))]).await;
+    link(&pool, "p1", 100).await;
+
+    let r = say(&pool, 100, "/start").await;
+    assert!(texts(&r).contains("Menu"), "{}", texts(&r));
+    let kb = menu_keyboard(&r).unwrap();
+    for token in ["home:profile", "home:q", "home:matches", "home:msg", "home:lang", "home:notify", "home:delete"] {
+        assert!(kb.iter().flatten().any(|b| b.callback_data == token), "missing {token}");
+        assert!(token.len() <= 64);
+    }
+    for (data, needle) in [
+        ("home:profile", "Your profile"),
+        ("home:q", "questionnaire"),
+        ("home:matches", "no introductions"),
+        ("home:msg", "Write your message"),
+        ("home:lang", "Language"),
+        ("home:notify", "Notifications"),
+        ("home:delete", "delete all your data"),
+        ("home:menu", "Menu"),
+    ] {
+        let r = press(&pool, 100, data).await;
+        assert!(edited_menu(&r, 77), "{data} edits the menu in place: {r:?}");
+        assert!(texts(&r).to_lowercase().contains(&needle.to_lowercase()), "{data}: {}", texts(&r));
+    }
+
+    // Photos: one Remove button per photo, ownership enforced.
+    let store = PhotoStore::new(std::env::temp_dir().join(format!("mm_home_{}", uuid::Uuid::new_v4())));
+    let mut add_photo = |profile: &'static str| {
+        let store = store.clone();
+        let pool = pool.clone();
+        async move {
+            let file = store.save(profile, b"jpeg-bytes", "image/jpeg").unwrap();
+            let row = PhotoRow {
+                id: uuid::Uuid::new_v4().to_string(),
+                profile_id: profile.to_string(),
+                stored_name: Some(file.stored_name.clone()),
+                original_name: None,
+                mime: "image/jpeg".into(),
+                size_bytes: 10,
+                sha256: None,
+                position: 0,
+                source: "telegram".into(),
+                status: "ready".into(),
+                telegram_file_id: None,
+                download_attempts: 0,
+                created_at: repo::now_str(),
+            };
+            PhotoRepo::append(&pool, &row).await.unwrap();
+            (row, store.path_for(profile, &file.stored_name).unwrap())
+        }
+    };
+    let (mine, mine_path) = add_photo("p1").await;
+    let (theirs, _) = add_photo("p2").await;
+
+    let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", theirs.id)), Some(&store)).await.unwrap();
+    assert!(texts(&r).contains("not yours"), "{}", texts(&r));
+    assert!(PhotoRepo::get(&pool, "p2", &theirs.id).await.unwrap().is_some());
+
+    let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", mine.id)), Some(&store)).await.unwrap();
+    assert!(edited_menu(&r, 77));
+    assert!(PhotoRepo::get(&pool, "p1", &mine.id).await.unwrap().is_none());
+    assert!(!mine_path.exists(), "the photo file is removed too");
+}
+
+#[tokio::test]
+async fn an_assigned_questionnaire_push_carries_a_start_button_that_asks_the_first_question() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
+    link(&pool, "p1", 100).await;
+    crate::questionnaires::repo::ensure_builtin(&pool).await.unwrap();
+    let assigned = crate::questionnaires::commands::assign(&pool, "p1", "mini_ipip", None).await.unwrap();
+    let rows = repo::outbox_for_profile(&pool, "p1", 10).await.unwrap();
+    let push = rows.iter().find(|r| r.kind == "questionnaire_assigned").expect("the push is queued");
+    let kb = push.keyboard.as_ref().expect("the push has a Start button");
+    let token = format!("q:start:{}", assigned.response.id);
+    assert!(kb.iter().flatten().any(|b| b.callback_data == token), "{kb:?}");
+
+    let r = press(&pool, 100, &token).await;
+    assert!(texts(&r).contains("Question 1"), "{}", texts(&r));
+}
+
+#[tokio::test]
+async fn erasing_a_profile_queues_a_farewell_that_is_sent_once_and_removed() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
+    link(&pool, "p1", 100).await;
+    let store = PhotoStore::new(std::env::temp_dir().join(format!("mm_erase_{}", uuid::Uuid::new_v4())));
+    crate::mm::erase::erase_profile(&pool, &store, "p1").await.unwrap();
+    assert!(MmRepository::get_profile(&pool, "p1").await.unwrap().is_none());
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_candidate_farewells").fetch_one(&pool).await.unwrap();
+    assert_eq!(queued, 1);
+
+    let api = MockApi::default();
+    assert_eq!(send_farewells(&pool, &api).await.unwrap(), 1);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_candidate_farewells").fetch_one(&pool).await.unwrap();
+    assert_eq!(left, 0);
+    let sent = api.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 100);
+    assert!(sent[0].1.contains("deleted") || sent[0].1.contains("حذف"), "{}", sent[0].1);
 }

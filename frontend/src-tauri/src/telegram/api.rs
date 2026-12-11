@@ -339,10 +339,12 @@ impl TelegramApi for HttpTelegramApi {
 
     async fn set_commands(&self) -> Result<(), TgError> {
         let commands = json!([
+            {"command": "menu", "description": "Open the menu"},
             {"command": "profile", "description": "See your profile"},
             {"command": "edit", "description": "Complete or change your profile"},
             {"command": "preferences", "description": "What you are looking for"},
             {"command": "matches", "description": "Your introductions"},
+            {"command": "questionnaires", "description": "Questionnaires from your matchmaker"},
             {"command": "status", "description": "Where things stand"},
             {"command": "settings", "description": "Notifications and privacy"},
             {"command": "help", "description": "How this works"}

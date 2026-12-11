@@ -111,10 +111,11 @@ pub async fn requests_list(pool: &SqlitePool, loc: Locale) -> (String, Keyboard)
     for (id, profile_id, kind, _created_at) in &rows {
         let name = name_of(pool, profile_id).await;
         text.push_str(&format!("• {} — {}\n", esc(&name), esc(kind)));
-        keyboard.push(vec![button(
-            loc.pick("Resolve", "حل شد"),
-            format!("ib:dr:{id}"),
-        )]);
+        keyboard.push(vec![if kind == "deletion" {
+            button(loc.pick("Delete data", "حذف داده‌ها"), format!("ib:drd:{id}"))
+        } else {
+            button(loc.pick("Resolve", "حل شد"), format!("ib:dr:{id}"))
+        }]);
     }
     keyboard.push(vec![button(loc.pick("Back to inbox", "بازگشت به صندوق"), "ib:home")]);
     (text, keyboard)
@@ -296,6 +297,41 @@ pub async fn resolve_request(pool: &SqlitePool, id: i64, chat_id: i64, loc: Loca
     vec![Reply::with_keyboard(chat_id, text, keyboard)]
 }
 
+/// The confirm step for a delete-my-data request: erasing is irreversible, so it asks once.
+pub fn delete_data_confirm(id: i64, loc: Locale) -> (String, Keyboard) {
+    let text = match loc {
+        Locale::En => "Delete this person's data? This removes the profile, photos, messages and every related record. It cannot be undone.".to_string(),
+        Locale::Fa => "داده‌های این فرد حذف شود؟ این کار پروفایل، عکس‌ها، پیام‌ها و همهٔ رکوردهای مرتبط را پاک می‌کند و برگشت‌پذیر نیست.".to_string(),
+    };
+    let keyboard = vec![
+        vec![button(loc.pick("Delete data", "حذف داده‌ها"), format!("ib:drok:{id}"))],
+        vec![button(loc.pick("Cancel", "لغو"), "ib:r")],
+    ];
+    (text, keyboard)
+}
+
+/// Erase the profile behind a delete-my-data request, then mark the request done. The audit records the request id
+/// only; the profile is already gone, so no value can be written.
+pub async fn delete_data(pool: &SqlitePool, ctx: &crate::telegram::worker::Ctx, id: i64, chat_id: i64, loc: Locale) -> Vec<Reply> {
+    let row: Option<(String, String, String)> = sqlx::query_as("SELECT profile_id, kind, status FROM mm_data_requests WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    let Some((profile_id, kind, status)) = row else { return vec![Reply::text(chat_id, stale_button(loc))] };
+    if kind != "deletion" || status != "open" {
+        return vec![Reply::text(chat_id, stale_button(loc))];
+    }
+    if let Err(error) = crate::mm::erase::erase_profile(pool, &ctx.store, &profile_id).await {
+        return vec![Reply::text(chat_id, failed(loc, &error))];
+    }
+    let _ = tg_repo::resolve_request(pool, id).await;
+    MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_data_erased", "request", &id.to_string(), None, chat_id).await;
+    let (text, keyboard) = requests_list(pool, loc).await;
+    vec![Reply::with_keyboard(chat_id, text, keyboard)]
+}
+
 pub async fn create_invite(pool: &SqlitePool, item_id: i64, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let row: Option<String> = sqlx::query_scalar("SELECT profile_id FROM mm_invite_needed WHERE id = ? AND resolved_at IS NULL")
         .bind(item_id)
@@ -304,22 +340,35 @@ pub async fn create_invite(pool: &SqlitePool, item_id: i64, chat_id: i64, loc: L
         .ok()
         .flatten();
     let Some(profile_id) = row else { return vec![Reply::text(chat_id, stale_button(loc))] };
-    match tg_repo::create_invite(pool, &profile_id).await {
+    invite_message(pool, &profile_id, chat_id, loc).await
+}
+
+/// Create an invite for one profile and show it once, in a message that is deleted after ten minutes. The link is
+/// built from the bot username so it opens the candidate bot directly; without a username the code and `/start`
+/// are shown instead.
+pub(crate) async fn invite_message(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
+    match tg_repo::create_invite(pool, profile_id).await {
         Ok(invite) => {
-            MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_invite_created", "profile", &profile_id, None, chat_id).await;
-            let text = match loc {
-                Locale::En => format!(
-                    "<b>Invite</b>\nhttps://t.me/?start={}\nCode: <code>{}</code>\nExpires: {}",
-                    invite.code, invite.code, invite.expires_at
-                ),
-                Locale::Fa => format!(
-                    "<b>دعوت‌نامه</b>\nhttps://t.me/?start={}\nکد: <code>{}</code>\nانقضا: {}",
-                    invite.code, invite.code, invite.expires_at
-                ),
-            };
+            MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_invite_created", "profile", profile_id, None, chat_id).await;
+            let bot = tg_repo::get_meta(pool, "telegram_bot_username").await.ok().flatten();
+            let link = bot.map(|b| format!("https://t.me/{b}?start={}", invite.code));
+            let text = invite_text(loc, link.as_deref(), &invite.code, &invite.expires_at);
             vec![Reply::Ephemeral { chat_id, text, delete_after_secs: 600 }]
         }
         Err(error) => vec![Reply::text(chat_id, failed(loc, &error.to_string()))],
+    }
+}
+
+/// The invite message body. With a bot username it is a tappable link; without one it is the code plus the `/start`
+/// command the person can send.
+fn invite_text(loc: Locale, link: Option<&str>, code: &str, expires_at: &str) -> String {
+    let target = match link {
+        Some(link) => format!("<a href=\"{}\">{}</a>", esc(link), esc(link)),
+        None => format!("<code>{}</code>", esc(code)),
+    };
+    match loc {
+        Locale::En => format!("<b>Invite</b>\n{target}\nCode: <code>{}</code>\nExpires: {}", esc(code), esc(expires_at)),
+        Locale::Fa => format!("<b>دعوت‌نامه</b>\n{target}\nکد: <code>{}</code>\nانقضا: {}", esc(code), esc(expires_at)),
     }
 }
 

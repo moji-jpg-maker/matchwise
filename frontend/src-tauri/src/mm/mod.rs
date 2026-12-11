@@ -3,6 +3,7 @@ pub mod autonomy;
 pub mod autonomy_commands;
 pub mod autonomy_repo;
 pub mod commands;
+pub mod erase;
 pub mod export_commands;
 pub mod export_repo;
 pub mod exposure_commands;

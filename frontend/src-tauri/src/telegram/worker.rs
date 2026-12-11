@@ -4,9 +4,11 @@
 use super::api::{perform, BotInfo, TelegramApi, TgError};
 use super::engine;
 use super::notify;
+use super::render;
 use super::repo;
 use super::types::{Reply, Update};
 use crate::mm::photo_repo::{self, PhotoRepo, PhotoStore, MAX_PHOTO_BYTES};
+use matchmaking_core::Locale;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -18,6 +20,9 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_ATTEMPTS: i64 = 5;
 /// How often the worker tries to fetch one photo before marking it `failed`, so a broken file does not retry forever.
 pub const MAX_PHOTO_ATTEMPTS: i64 = 3;
+/// How many times a farewell is tried before its row is dropped. It carries no profile data, so a failed one is
+/// simply abandoned rather than kept forever.
+pub const MAX_FAREWELL_ATTEMPTS: i64 = 3;
 /// Photos fetched per poll round. Keeps a backlog from holding up the next batch of messages.
 const PHOTOS_PER_ROUND: i64 = 10;
 
@@ -281,6 +286,45 @@ pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn Teleg
     Ok(stats)
 }
 
+/// Send the queued farewells ("your data has been deleted"). They are separate from the outbox because the profile
+/// they belong to has already been erased. A row is deleted once it is sent, when the chat has blocked the bot, or
+/// after [`MAX_FAREWELL_ATTEMPTS`] failures.
+pub async fn send_farewells(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<usize, String> {
+    let rows: Vec<(i64, i64, String, i64)> =
+        sqlx::query_as("SELECT id, chat_id, locale, attempts FROM mm_candidate_farewells ORDER BY id LIMIT 20")
+            .fetch_all(pool)
+            .await
+            .map_err(err)?;
+    let mut sent = 0;
+    for (id, chat_id, locale, attempts) in rows {
+        let loc = Locale::parse_or_default(&locale);
+        match api.send_message(chat_id, &render::farewell_text(loc), None).await {
+            Ok(_) => {
+                sqlx::query("DELETE FROM mm_candidate_farewells WHERE id = ?").bind(id).execute(pool).await.map_err(err)?;
+                sent += 1;
+            }
+            Err(TgError::Unauthorized) => return Err(TgError::Unauthorized.to_string()),
+            // The chat is gone or blocked the bot: nothing more can be delivered.
+            Err(TgError::Forbidden) | Err(TgError::BadRequest(_)) => {
+                sqlx::query("DELETE FROM mm_candidate_farewells WHERE id = ?").bind(id).execute(pool).await.map_err(err)?;
+            }
+            Err(TgError::RateLimited { .. }) => break,
+            Err(_) => {
+                if attempts + 1 >= MAX_FAREWELL_ATTEMPTS {
+                    sqlx::query("DELETE FROM mm_candidate_farewells WHERE id = ?").bind(id).execute(pool).await.map_err(err)?;
+                } else {
+                    sqlx::query("UPDATE mm_candidate_farewells SET attempts = attempts + 1 WHERE id = ?")
+                        .bind(id)
+                        .execute(pool)
+                        .await
+                        .map_err(err)?;
+                }
+            }
+        }
+    }
+    Ok(sent)
+}
+
 enum PhotoOutcome {
     Sent,
     Waiting,
@@ -377,7 +421,7 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     } else {
         match super::admin::intercept(pool, &update, ctx).await {
             Some(replies) => Ok(replies),
-            None => engine::handle_update(pool, update).await,
+            None => engine::handle_update_with_store(pool, update, Some(&ctx.store)).await,
         }
     };
     let replies = match handled {
@@ -771,6 +815,12 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoSt
                 break;
             }
             Err(e) => touch(&status, |s| s.last_error = Some(e)),
+        }
+        // A farewell is the one message sent after a person's data is erased; it carries no profile data.
+        if bot == repo::Bot::Candidate {
+            if let Err(e) = send_farewells(&pool, api.as_ref()).await {
+                log::warn!("farewell delivery failed: {e}");
+            }
         }
         // Reminders and tidy-up are the candidate bot's job; running them on both bots would double-queue them.
         if bot == repo::Bot::Candidate && ticks % 300 == 0 {

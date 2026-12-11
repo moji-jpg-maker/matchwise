@@ -7,7 +7,7 @@ use matchmaking_core::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use tauri::State;
+use tauri::{Manager, State};
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -405,12 +405,12 @@ pub(crate) async fn delete_profile(
     id: String,
     locale: Option<String>,
 ) -> Result<(), String> {
-    let n = MmRepository::delete_profile(pool, &id).await.map_err(err)?;
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let store = super::photo_repo::PhotoStore::new(super::photo_repo::photos_dir(&dir));
+    let n = super::erase::erase_profile(pool, &store, &id).await?;
     if n == 0 {
         return Err(profile_not_found(locale_of(&locale)));
     }
-    // The rows are gone with the profile; the files are not, so remove the folder too.
-    super::photo_commands::delete_profile_photos(app, pool, &id).await?;
     MmRepository::audit(pool, "delete", "profile", &id, None).await;
     Ok(())
 }

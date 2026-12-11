@@ -6,11 +6,12 @@
 //! writes `queued` rows directly.
 
 use chrono::Utc;
+use matchmaking_core::Value;
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
 
 use super::segment::{normalize_text, sha256_hex, Bundle, SourceKind};
-use crate::mm::repository::ORG;
+use crate::mm::repository::{MmRepository, ORG};
 
 fn now() -> String {
     Utc::now().to_rfc3339()
@@ -659,6 +660,22 @@ pub async fn phone_match(pool: &SqlitePool, profile_id: &str, phone: &str) -> Re
         }
     }
     Ok(None)
+}
+
+/// Raise a `phone` duplicate flag when this profile's phone number already belongs to another active profile.
+/// Returns whether a flag was raised. The profiles stay active; the operator resolves the pair from the Inbox.
+pub async fn flag_phone_duplicate(pool: &SqlitePool, profile_id: &str) -> Result<bool, String> {
+    let Some(stored) = MmRepository::get_profile(pool, profile_id).await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let Some(Value::Text(phone)) = stored.profile.get("phone") else { return Ok(false) };
+    match phone_match(pool, profile_id, phone).await? {
+        Some(other) => {
+            insert_flag(pool, profile_id, &other, "phone").await?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// The `bad` helper is kept for callers that want a typed error.

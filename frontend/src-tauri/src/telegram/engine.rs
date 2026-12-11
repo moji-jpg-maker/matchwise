@@ -35,8 +35,14 @@ const MAX_TEXT_CHARS: usize = 2000;
 const MAX_PREFERENCES: usize = 100;
 
 pub async fn handle_update(pool: &SqlitePool, update: Update) -> R {
+    handle_update_with_store(pool, update, None).await
+}
+
+/// The same as [`handle_update`], with the photo store available so a candidate can remove one of their photos
+/// (the row and the file). The worker passes its store; tests that do not touch photos can use [`handle_update`].
+pub async fn handle_update_with_store(pool: &SqlitePool, update: Update, store: Option<&crate::mm::photo_repo::PhotoStore>) -> R {
     if let Some(cb) = update.callback_query {
-        return handle_callback(pool, cb).await;
+        return handle_callback(pool, cb, store).await;
     }
     if let Some(msg) = update.message {
         return handle_message(pool, msg).await;
@@ -59,7 +65,7 @@ fn num(loc: Locale, value: impl std::fmt::Display) -> String {
     localize_digits(loc, &value.to_string())
 }
 
-fn greeting_name(profile: &Profile, loc: Locale) -> String {
+pub(super) fn greeting_name(profile: &Profile, loc: Locale) -> String {
     first_name_opt(profile, true).unwrap_or_else(|| loc.pick("there", "دوست عزیز").to_string())
 }
 
@@ -68,7 +74,7 @@ fn is_skip_word(text: &str) -> bool {
     word.eq_ignore_ascii_case("skip") || word == "رد"
 }
 
-fn language_keyboard() -> Keyboard {
+pub(super) fn language_keyboard() -> Keyboard {
     vec![vec![button("English", "lang:en"), button("فارسی", "lang:fa")]]
 }
 
@@ -122,17 +128,17 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
         // only its first answers — the refusal branches included, since a two-photo album from an unlinked chat
         // should not get two invitations.
         let speak = repo::first_of_album(chat_id, msg.media_group_id.as_deref());
-        let reply = match existing {
-            None => Reply::text(chat_id, render::unlinked_text(loc)),
-            Some(link) if !link.consented => consent_prompt(chat_id, loc),
+        let replies = match existing {
+            None => vec![Reply::text(chat_id, render::unlinked_text(loc))],
+            Some(link) if !link.consented => unconsented(pool, &link, loc).await?,
             Some(link) => return photo_message(pool, &link, &msg, loc, speak).await,
         };
-        return Ok(if speak { vec![reply] } else { vec![] });
+        return Ok(if speak { replies } else { vec![] });
     }
     if let Some(contact) = msg.contact.as_ref() {
         return match existing {
             None => Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))]),
-            Some(link) if !link.consented => Ok(vec![consent_prompt(chat_id, loc)]),
+            Some(link) if !link.consented => unconsented(pool, &link, loc).await,
             Some(link) => contact_message(pool, &link, contact).await,
         };
     }
@@ -335,6 +341,19 @@ async fn unlinked(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Optio
 
 async fn awaiting_consent(pool: &SqlitePool, link: &Link, text: &str) -> R {
     let chat_id = link.chat_id;
+    // A registration in progress owns this chat's consent: a duplicate `/start` (or any other text) resumes the
+    // wizard instead of drifting back to the generic notice.
+    if super::registration::active(pool, chat_id).await.map_err(err)? {
+        if let Some((cmd, _)) = parse_command(text) {
+            if cmd == "stop" || cmd == "unlink" {
+                return super::registration::stop(pool, link).await;
+            }
+            if cmd == "language" {
+                return Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]);
+            }
+        }
+        return super::registration::resume(pool, link).await;
+    }
     if let Some((cmd, _)) = parse_command(text) {
         if cmd == "stop" || cmd == "unlink" {
             repo::delete_link(pool, &link.profile_id).await.map_err(err)?;
@@ -347,7 +366,17 @@ async fn awaiting_consent(pool: &SqlitePool, link: &Link, text: &str) -> R {
     Ok(vec![consent_prompt(chat_id, link.locale)])
 }
 
-async fn load_profile(pool: &SqlitePool, id: &str) -> Result<StoredProfile, String> {
+/// The reply to a photo or contact from a chat that has not consented: resume an in-progress registration, else show
+/// the generic notice.
+async fn unconsented(pool: &SqlitePool, link: &Link, loc: Locale) -> R {
+    if super::registration::active(pool, link.chat_id).await.map_err(err)? {
+        super::registration::resume(pool, link).await
+    } else {
+        Ok(vec![consent_prompt(link.chat_id, loc)])
+    }
+}
+
+pub(super) async fn load_profile(pool: &SqlitePool, id: &str) -> Result<StoredProfile, String> {
     MmRepository::get_profile(pool, id).await.map_err(err)?.ok_or_else(|| "Profile not found".to_string())
 }
 
@@ -379,13 +408,13 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
     let loc = link.locale;
     match cmd {
         "start" => {
-            // A registration in progress keeps its place; anything else gets the ordinary welcome.
+            // A registration in progress keeps its place; a linked, consented chat gets the home menu.
             if super::registration::active(pool, chat_id).await.map_err(err)? {
                 return super::registration::resume(pool, link).await;
             }
-            let p = load_profile(pool, &link.profile_id).await?;
-            Ok(vec![Reply::text(chat_id, render::welcome_text(loc, &greeting_name(&p.profile, loc)))])
+            super::home::open(pool, link, None).await
         }
+        "menu" => super::home::open(pool, link, None).await,
         "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
         "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]),
         "cancel" => {
@@ -494,7 +523,7 @@ async fn other_name(pool: &SqlitePool, other_id: &str, loc: Locale) -> Result<St
     Ok(first_name_for(&p.profile, repo::show_first_name(pool).await.map_err(err)?, loc))
 }
 
-async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
+pub(super) async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
     let loc = link.locale;
     let ms = visible_matches(pool, &link.profile_id).await?;
     if ms.is_empty() {
@@ -604,7 +633,7 @@ async fn show_status(pool: &SqlitePool, link: &Link) -> R {
 
 // ------------------------------------------------------------------ questionnaires
 
-async fn show_questionnaires(pool: &SqlitePool, link: &Link) -> R {
+pub(super) async fn show_questionnaires(pool: &SqlitePool, link: &Link) -> R {
     let loc = link.locale;
     let open = qrepo::open_responses(pool, &link.profile_id).await.map_err(err)?;
     if open.is_empty() {
@@ -960,7 +989,7 @@ pub(super) async fn maybe_start_children(pool: &SqlitePool, link: &Link, reg: &F
     Ok(Some(start_child_editor(pool, link, reg, flow, queue.to_vec()).await?))
 }
 
-async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
+pub(super) async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = load_profile(pool, &link.profile_id).await?;
     // A registration in progress keeps its guided wizard; anything else gets the six-section picker.
@@ -1299,15 +1328,15 @@ fn with_message_id(replies: Vec<Reply>, chat_id: i64, message_id: Option<i64>) -
         .collect()
 }
 
-fn toast(id: &str, text: &str) -> Reply {
+pub(super) fn toast(id: &str, text: &str) -> Reply {
     Reply::AnswerCallback { id: id.to_string(), text: Some(text.to_string()) }
 }
 
-fn done(id: &str) -> Reply {
+pub(super) fn done(id: &str) -> Reply {
     Reply::AnswerCallback { id: id.to_string(), text: None }
 }
 
-async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
+async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&crate::mm::photo_repo::PhotoStore>) -> R {
     let (chat_id, message_id) = match &cb.message {
         Some(m) => (m.chat.id, Some(m.message_id)),
         None => (cb.from.id, None),
@@ -1335,6 +1364,14 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
     if verb == "lang" {
         let Some(chosen) = Locale::parse(rest) else { return Ok(vec![toast(&cb.id, invalid)]) };
         repo::set_language(pool, &link.profile_id, chosen).await.map_err(err)?;
+        // A registration in progress stays in charge: resume it in the newly chosen language, never the generic
+        // consent notice.
+        if !link.consented && super::registration::active(pool, chat_id).await.map_err(err)? {
+            let fresh = Link { locale: chosen, ..link.clone() };
+            let mut out = vec![done(&cb.id)];
+            out.extend(super::registration::resume(pool, &fresh).await?);
+            return Ok(out);
+        }
         out.push(done(&cb.id));
         out.extend(clear(None));
         out.push(Reply::text(chat_id, render::language_changed_text(chosen)));
@@ -1345,6 +1382,10 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
     }
 
     if verb == "consent" {
+        // The generic notice must never move a self-registration's consent: that is the wizard's own button.
+        if super::registration::active(pool, chat_id).await.map_err(err)? {
+            return Ok(vec![toast(&cb.id, &render::registration_button_stale_text(loc))]);
+        }
         if link.consented {
             return Ok(vec![toast(&cb.id, loc.pick("Already answered.", "قبلاً پاسخ داده شده است."))]);
         }
@@ -1355,7 +1396,26 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
             MmRepository::audit(pool, "telegram_consent", "profile", &link.profile_id, Some(&format!("v{}", repo::CONSENT_VERSION))).await;
             crate::mm::invite::release(pool, &link.profile_id).await.map_err(err)?;
             let p = load_profile(pool, &link.profile_id).await?;
-            out.push(Reply::text(chat_id, render::welcome_text(loc, &greeting_name(&p.profile, loc))));
+            let reg = MmRepository::registry(pool).await.map_err(err)?;
+            let ctx = completion_ctx(pool, &link.profile_id).await?;
+            let report = p.profile.completion_report(&reg, &ctx);
+            let mut missing: Vec<String> = vec![];
+            for issue in &report.issues {
+                if !missing.contains(&issue.field) {
+                    missing.push(issue.field.clone());
+                }
+            }
+            match render::claim_review_text(loc, &p.profile, &reg, &missing) {
+                Some(text) => out.push(Reply::with_keyboard(
+                    chat_id,
+                    text,
+                    vec![vec![
+                        button(render::claim_review_button(loc), "claim:ok"),
+                        button(render::claim_edit_button(loc), "claim:edit"),
+                    ]],
+                )),
+                None => out.push(Reply::text(chat_id, render::welcome_text(loc, &greeting_name(&p.profile, loc)))),
+            }
         } else {
             repo::delete_link(pool, &link.profile_id).await.map_err(err)?;
             out.push(Reply::text(chat_id, render::consent_declined_text(loc)));
@@ -1513,6 +1573,27 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery) -> R {
             }
             Ok(out)
         }
+        "claim" => match rest {
+            "ok" => {
+                // Confirming a claim review records that the person checked it; provenance stays AI/rule so the
+                // values remain undoable, and nothing the person did not edit becomes theirs.
+                MmRepository::audit_as(pool, matchmaking_core::autonomy::Actor::Candidate, "claim_reviewed", "profile", &link.profile_id, None).await;
+                out.push(done(&cb.id));
+                out.extend(clear(None));
+                out.push(Reply::text(chat_id, render::claim_confirmed_text(loc)));
+                Ok(out)
+            }
+            "edit" => {
+                let reg = MmRepository::registry(pool).await.map_err(err)?;
+                out.push(done(&cb.id));
+                out.extend(clear(None));
+                out.extend(super::registration::section_menu(pool, &link, &reg, vec![]).await?);
+                Ok(out)
+            }
+            _ => Ok(vec![toast(&cb.id, invalid)]),
+        },
+        "home" => super::home::callback(pool, &link, &cb.id, rest, message_id, store).await,
+        "ph" => super::home::photo_callback(pool, &link, &cb.id, rest, message_id, store).await,
         "q" => questionnaire_callback(pool, &link, &cb.id, rest, message_id).await,
         "edit" => Ok(with_message_id(edit_callback(pool, &link, &cb.id, rest, out).await?, chat_id, message_id)),
         "pref" => Ok(with_message_id(pref_callback(pool, &link, &cb.id, rest, out).await?, chat_id, message_id)),

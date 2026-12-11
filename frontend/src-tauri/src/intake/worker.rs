@@ -289,15 +289,7 @@ async fn download_photo(api: &dyn TelegramApi, file_id: &str) -> Result<Vec<u8>,
 
 /// Flag a phone number that already belongs to another active profile. Both stay active.
 async fn flag_duplicates(pool: &SqlitePool, profile_id: &str) -> Result<bool, String> {
-    let Some(stored) = MmRepository::get_profile(pool, profile_id).await.map_err(|e| e.to_string())? else { return Ok(false) };
-    let Some(Value::Text(phone)) = stored.profile.get("phone") else { return Ok(false) };
-    match repo::phone_match(pool, profile_id, phone).await? {
-        Some(other) => {
-            repo::insert_flag(pool, profile_id, &other, "phone").await?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+    repo::flag_phone_duplicate(pool, profile_id).await
 }
 
 pub(crate) async fn handle_failure(deps: &WorkerDeps, row: &QueueRow, error: &str) {

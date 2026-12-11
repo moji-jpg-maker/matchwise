@@ -246,6 +246,27 @@ async fn the_home_menu_edits_in_place_and_callback_data_fits() {
 }
 
 #[tokio::test]
+async fn tapping_profiles_from_the_home_menu_opens_the_list() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+
+    let replies = handle_update(&pool, &tap(1, 1, "home:open:profiles"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Profiles"), "{}", texts(&replies));
+    assert!(callbacks(&replies).iter().any(|data| data == "pr:open:p1"), "{:?}", callbacks(&replies));
+
+    // With no profiles at all the screen still answers instead of staying silent.
+    let empty = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&empty, 1).await;
+    let replies = handle_update(&empty, &tap(1, 1, "home:open:profiles"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Profiles"), "{}", texts(&replies));
+}
+
+#[tokio::test]
 async fn language_setting_survives_a_restart() {
     let pool = test_pool().await;
     let api = Arc::new(FakeApi::default());
@@ -1720,4 +1741,158 @@ async fn an_owner_can_open_every_settings_advanced_and_agent_screen() {
         let replies = handle_update(&pool, &tap(2, 1, data), &ctx).await.unwrap();
         assert!(!texts(&replies).contains("failed"), "{data}: {}", texts(&replies));
     }
+}
+
+// ------------------------------------------------------------------ M14 phase 6: claiming and deletion
+
+async fn scalar(pool: &SqlitePool, sql: &str, binds: &[&str]) -> i64 {
+    let mut query = sqlx::query_scalar::<_, i64>(sql);
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    query.fetch_one(pool).await.unwrap()
+}
+
+/// A profile with a linked chat, one stored photo, an intake note, a queue row, a duplicate flag and an inbox event.
+async fn seed_erasable(pool: &SqlitePool, ctx: &Ctx, id: &str) -> PathBuf {
+    seed_profile(
+        pool,
+        id,
+        &[
+            ("full_name", Value::Text("Sara".into()), Provenance::User),
+            ("phone", Value::Text("+989121234567".into()), Provenance::User),
+        ],
+    )
+    .await;
+    link_profile(pool, id, 100).await;
+
+    let file = ctx.store.save(id, b"jpeg-bytes", "image/jpeg").unwrap();
+    let path = ctx.store.path_for(id, &file.stored_name).unwrap();
+    let row = crate::mm::photo_repo::PhotoRow {
+        id: format!("ph-{id}"),
+        profile_id: id.into(),
+        stored_name: Some(file.stored_name.clone()),
+        original_name: None,
+        mime: "image/jpeg".into(),
+        size_bytes: 10,
+        sha256: None,
+        position: 0,
+        source: "upload".into(),
+        status: "ready".into(),
+        telegram_file_id: None,
+        download_attempts: 0,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    crate::mm::photo_repo::PhotoRepo::append(pool, &row).await.unwrap();
+
+    sqlx::query("INSERT INTO mm_intake_notes (profile_id, org_id, batch_id, note_text, label, created_at) VALUES (?, 'default', 'b1', 'raw text', 'entry', '2026-01-01T00:00:00Z')")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mm_intake_queue (org_id, source_kind, source_key, status, profile_id, first_at, last_at, created_at, updated_at) VALUES ('default', 'forward', ?, 'done', ?, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
+        .bind(format!("key-{id}"))
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    crate::intake::repo::insert_flag(pool, id, "other", "phone").await.unwrap();
+    crate::mm::inbox::record(pool, "duplicate", id, None).await.unwrap();
+    path
+}
+
+#[tokio::test]
+async fn the_link_view_offers_create_invite_only_when_the_profile_has_no_link() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+
+    let unlinked = handle_update(&pool, &tap(1, 1, "pr:link:p1"), &ctx).await.unwrap();
+    assert!(
+        callbacks(&unlinked).iter().any(|data| data == "pr:inv:p1"),
+        "an unlinked profile can get an invite: {:?}",
+        callbacks(&unlinked)
+    );
+
+    link_profile(&pool, "p1", 100).await;
+    let linked = handle_update(&pool, &tap(2, 1, "pr:link:p1"), &ctx).await.unwrap();
+    assert!(!callbacks(&linked).iter().any(|data| data == "pr:inv:p1"), "a linked profile needs no invite");
+}
+
+#[tokio::test]
+async fn resolving_a_delete_request_erases_the_person_and_queues_a_farewell() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    let id = "erase1";
+    let path = seed_erasable(&pool, &ctx, id).await;
+    let request: i64 = sqlx::query("INSERT INTO mm_data_requests (profile_id, kind, status, created_at) VALUES (?, 'deletion', 'open', '2026-01-01T00:00:00Z')")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+    let confirm = handle_update(&pool, &tap(1, 1, &format!("ib:drd:{request}")), &ctx).await.unwrap();
+    assert!(
+        callbacks(&confirm).iter().any(|data| data == &format!("ib:drok:{request}")),
+        "erasing asks once: {:?}",
+        callbacks(&confirm)
+    );
+
+    let done = handle_update(&pool, &tap(2, 1, &format!("ib:drok:{request}")), &ctx).await.unwrap();
+    assert!(!texts(&done).contains("failed"), "{}", texts(&done));
+
+    assert!(MmRepository::get_profile(&pool, id).await.unwrap().is_none(), "the profile is gone");
+    assert!(!path.exists(), "the photo file is removed");
+    assert!(!path.parent().unwrap().exists(), "the photo folder is removed");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_notes WHERE profile_id = ?", &[id]).await, 0);
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue WHERE profile_id = ?", &[id]).await, 0);
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_staff_inbox_events WHERE profile_id = ?", &[id]).await, 0);
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM mm_duplicate_flags WHERE profile_id = ? OR other_profile_id = ?", &[id, id]).await,
+        0
+    );
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_profile_photos WHERE profile_id = ?", &[id]).await, 0);
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_data_requests WHERE profile_id = ?", &[id]).await, 0);
+    let farewells: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_candidate_farewells WHERE chat_id = 100").fetch_one(&pool).await.unwrap();
+    assert_eq!(farewells, 1, "one farewell is queued for the linked chat");
+
+    let audit: (String, Option<String>) =
+        sqlx::query_as("SELECT actor, detail FROM mm_audit_log WHERE action = 'staff_data_erased' AND entity_id = ?")
+            .bind(request.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit.0, "matchmaker");
+    assert!(audit.1.is_none(), "the audit records no values");
+}
+
+#[tokio::test]
+async fn deleting_a_profile_card_erases_photos_queue_rows_and_matches() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    let id = "erase2";
+    let path = seed_erasable(&pool, &ctx, id).await;
+    let rule = rule_set(&pool).await;
+    seed_person(&pool, "erase2b", "Ali").await;
+    let match_id = seed_match(&pool, &rule, id, "erase2b", MatchStatus::Approved, card_json(true, 60.0)).await;
+
+    let replies = handle_update(&pool, &tap(1, 1, &format!("pr:delok:{id}")), &ctx).await.unwrap();
+    assert!(!texts(&replies).contains("failed"), "{}", texts(&replies));
+
+    assert!(MmRepository::get_profile(&pool, id).await.unwrap().is_none());
+    assert!(!path.parent().unwrap().exists(), "the photo folder is removed");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue WHERE profile_id = ?", &[id]).await, 0);
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM mm_matches WHERE profile_a = ? OR profile_b = ?", &[id, id]).await,
+        0
+    );
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_match_events WHERE match_id = ?", &[&match_id]).await, 0);
+    assert!(MmRepository::get_profile(&pool, "erase2b").await.unwrap().is_some(), "the other person is untouched");
 }

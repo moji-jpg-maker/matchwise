@@ -621,6 +621,13 @@ async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
 
     let registry = MmRepository::registry(pool).await.unwrap();
     for (key, value) in registration_answers() {
+        // Each test chat needs its own phone: a shared one would raise the phone-duplicate flag, and the engine
+        // never pairs two flagged profiles, so the scripted match would never be created.
+        let value = if key == "phone" {
+            Value::Text(format!("09123456{chat:03}"))
+        } else {
+            value
+        };
         // The wizard is long now; keep the per-minute anti-abuse window from tripping in an instant test run.
         sqlx::query("DELETE FROM mm_registration_events WHERE chat_id = ? AND kind = 'message'").bind(chat).execute(pool).await.unwrap();
         let def = registry.get(key).unwrap().clone();

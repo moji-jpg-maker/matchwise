@@ -12,6 +12,7 @@ pub mod commands;
 pub mod engine;
 pub(crate) mod fields;
 pub(crate) mod follow_up;
+pub(crate) mod home;
 pub mod notify;
 pub mod render;
 pub(crate) mod registration;

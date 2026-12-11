@@ -1,6 +1,6 @@
 //! Message texts (Telegram HTML), rendered in the recipient's language. Everything user-supplied goes through [`esc`].
 
-use matchmaking_core::{display_value_in, localize_digits, FieldRegistry, IntroCard, Locale, MatchStatus, Profile};
+use matchmaking_core::{display_entry_in, display_value_in, localize_digits, FieldRegistry, IntroCard, Locale, MatchStatus, Profile, Provenance};
 
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -216,6 +216,16 @@ pub fn registration_paused_text(locale: Locale) -> String {
         .to_string()
 }
 
+/// The hourly new-chat cap: a temporary rush, not the daily quota.
+pub fn registration_busy_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Many people are registering right now, please try again in an hour.",
+            "همین حالا افراد زیادی در حال ثبت‌نام هستند، لطفاً یک ساعت دیگر دوباره تلاش کنید.",
+        )
+        .to_string()
+}
+
 pub fn too_many_messages_text(locale: Locale) -> String {
     locale
         .pick(
@@ -240,8 +250,136 @@ pub fn registration_button_stale_text(locale: Locale) -> String {
         .to_string()
 }
 
-pub fn registration_photo_skipped_text(locale: Locale) -> String {
-    locale.pick("No problem. Your profile is saved.", "مشکلی نیست. پروفایل شما ذخیره شد.").to_string()
+/// A tap on a registration button after the registration is already complete.
+pub fn registration_already_complete_text(locale: Locale) -> String {
+    locale.pick("Your registration is already complete.", "ثبت‌نام شما از قبل کامل شده است.").to_string()
+}
+
+// ------------------------------------------------------------------ claiming an imported profile
+
+pub fn claim_review_button(locale: Locale) -> &'static str {
+    locale.pick("All correct", "همه درست است")
+}
+
+pub fn claim_edit_button(locale: Locale) -> &'static str {
+    locale.pick("Edit", "ویرایش")
+}
+
+pub fn claim_confirmed_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Thank you. Your matchmaker can now see your profile.",
+            "ممنون. مشاور شما اکنون پروفایل شما را می‌بیند.",
+        )
+        .to_string()
+}
+
+/// The review shown after a person consents to a profile their matchmaker filled in from an intake. It lists only
+/// fields the AI or the local rules supplied; a field the person or matchmaker typed is not shown here. `None`
+/// means there is nothing an AI or rule filled in, so the plain welcome is used instead.
+pub fn claim_review_text(locale: Locale, profile: &Profile, registry: &FieldRegistry, missing: &[String]) -> Option<String> {
+    let mut lines = vec![];
+    for def in registry.defs() {
+        let Some(entry) = profile.fields.get(&def.key) else { continue };
+        if !matches!(entry.source, Provenance::AiInferred | Provenance::RuleExtracted) {
+            continue;
+        }
+        if matchmaking_core::NEVER_SHARED.contains(&def.key.as_str())
+            || def.key.starts_with("big5_")
+            || (def.sensitive && matches!(def.kind, matchmaking_core::FieldKind::Number))
+        {
+            continue;
+        }
+        let label = esc(def.label_for(locale));
+        if matches!(def.kind, matchmaking_core::FieldKind::Records(_)) {
+            lines.push(format!("{label}: {}", locale.pick("saved", "ذخیره شد")));
+            continue;
+        }
+        if let Some(t) = display_entry_in(registry, &def.key, entry, locale) {
+            lines.push(format!("{label}: {}", user_text(locale, &t)));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "<b>{}</b>\n{}\n\n",
+        locale.pick("Please check your details", "لطفاً اطلاعات خود را بررسی کنید"),
+        locale.pick(
+            "Your matchmaker filled these in from what you sent. Check them and correct anything that is wrong.",
+            "مشاور شما این موارد را از آنچه فرستادید پر کرده است. آن‌ها را بررسی کنید و هر چیزی را که نادرست است اصلاح کنید.",
+        ),
+    );
+    for line in lines {
+        out.push_str(&format!("• {line}\n"));
+    }
+    if !missing.is_empty() {
+        let labels: Vec<String> = missing.iter().filter_map(|k| registry.get(k).map(|d| esc(d.label_for(locale)))).collect();
+        let separator = locale.pick(", ", "، ");
+        out.push_str(&match locale {
+            Locale::En => format!("\n{}: {}\n", "Still needed", labels.join(separator)),
+            Locale::Fa => format!("\n{}: {}\n", "هنوز لازم است", labels.join(separator)),
+        });
+    }
+    Some(out)
+}
+
+// ------------------------------------------------------------------ candidate home menu
+
+pub fn home_menu_text(locale: Locale, name: &str) -> String {
+    match locale {
+        Locale::En => format!("<b>Menu</b>\nHello, {}. What would you like to do?", esc(name)),
+        Locale::Fa => format!("<b>منو</b>\nسلام {}. چه کاری می‌خواهید انجام دهید؟", user_text(locale, name)),
+    }
+}
+
+pub fn home_profile_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "<b>My profile</b>\nSee what is saved, edit it, or manage your photos.",
+            "<b>پروفایل من</b>\nآنچه ذخیره شده را ببینید، ویرایش کنید یا عکس‌هایتان را مدیریت کنید.",
+        )
+        .to_string()
+}
+
+pub fn home_photos_text(locale: Locale, count: usize) -> String {
+    match locale {
+        Locale::En => format!(
+            "<b>Your photos</b> ({count})\nSend a photo here to add one. Tap Remove under a photo to delete it.",
+        ),
+        Locale::Fa => format!(
+            "<b>عکس‌های شما</b> ({})\nبرای افزودن، یک عکس همین‌جا بفرستید. برای حذف، زیر هر عکس «حذف» را بزنید.",
+            localize_digits(locale, &count.to_string())
+        ),
+    }
+}
+
+pub fn home_message_prompt_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Write your message and I will pass it to your matchmaker. Send /cancel to stop.",
+            "پیام خود را بنویسید تا برای مشاورتان بفرستم. برای توقف /cancel را بفرستید.",
+        )
+        .to_string()
+}
+
+pub fn home_delete_confirm_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Ask your matchmaker to delete all your data? They will confirm once it is done.",
+            "از مشاورتان بخواهید همه داده‌های شما را حذف کند؟ پس از انجام، تأیید خواهد کرد.",
+        )
+        .to_string()
+}
+
+/// The one message sent after a person's data has been erased. It holds no profile data.
+pub fn farewell_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Your data has been deleted. Thank you for using Matchwise.",
+            "داده‌های شما حذف شد. از اینکه از Matchwise استفاده کردید سپاسگزاریم.",
+        )
+        .to_string()
 }
 
 pub fn help_text(locale: Locale) -> String {

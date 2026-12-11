@@ -193,13 +193,14 @@ pub(crate) fn delete_confirm(profile_id: &str, loc: Locale) -> (String, Keyboard
     (text, keyboard)
 }
 
-pub(crate) async fn delete_profile(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
-    match MmRepository::delete_profile(pool, profile_id).await {
-        Ok(_) => {
+pub(crate) async fn delete_profile(pool: &SqlitePool, ctx: &Ctx, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
+    match crate::mm::erase::erase_profile(pool, &ctx.store, profile_id).await {
+        Ok(n) if n > 0 => {
             MmRepository::audit_as_staff(pool, Actor::Operator, "staff_delete_profile", "profile", profile_id, None, chat_id).await;
             let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc).await;
             vec![Reply::with_keyboard(chat_id, text, keyboard)]
         }
+        Ok(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
         Err(e) => vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
     }
 }
@@ -348,7 +349,10 @@ pub(crate) async fn link_view(pool: &SqlitePool, profile_id: &str, chat_id: i64,
             ));
             keyboard.push(vec![button(loc.pick("Unlink", "قطع اتصال"), format!("pr:unlink:{profile_id}"))]);
         }
-        None => text.push_str(loc.pick("Not linked to a Telegram chat.", "به هیچ گفتگوی تلگرامی متصل نیست.")),
+        None => {
+            text.push_str(loc.pick("Not linked to a Telegram chat.", "به هیچ گفتگوی تلگرامی متصل نیست."));
+            keyboard.push(vec![button(loc.pick("Create invite", "ایجاد دعوت‌نامه"), format!("pr:inv:{profile_id}"))]);
+        }
     }
     keyboard.push(vec![button(loc.pick("Back to card", "بازگشت به کارت"), format!("pr:open:{profile_id}"))]);
     vec![Reply::with_keyboard(chat_id, text, keyboard)]
@@ -362,6 +366,11 @@ pub(crate) async fn unlink(pool: &SqlitePool, profile_id: &str, chat_id: i64, lo
         }
         Err(e) => vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
     }
+}
+
+/// The "Create invite" button on a profile card: a fresh invite, shown once in a message deleted after ten minutes.
+pub(crate) async fn create_invite(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
+    super::inbox::invite_message(pool, profile_id, chat_id, loc).await
 }
 
 // ------------------------------------------------------------------ undo agent values
@@ -534,7 +543,7 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
             let (text, keyboard) = delete_confirm(profile_id, loc);
             vec![Reply::with_keyboard(chat_id, text, keyboard)]
         }
-        ["pr", "delok", profile_id] => delete_profile(pool, profile_id, chat_id, loc).await,
+        ["pr", "delok", profile_id] => delete_profile(pool, ctx, profile_id, chat_id, loc).await,
         ["pr", "ph", profile_id] => photos(pool, profile_id, chat_id, loc).await,
         ["pr", "pha", profile_id] => start_photo_add(pool, profile_id, chat_id, loc).await,
         ["pr", "phd", token] => delete_photo(pool, ctx, token, chat_id, loc).await,
@@ -542,6 +551,7 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
         ["pr", "prefd", token] => delete_preference(pool, token, chat_id, loc).await,
         ["pr", "link", profile_id] => link_view(pool, profile_id, chat_id, loc).await,
         ["pr", "unlink", profile_id] => unlink(pool, profile_id, chat_id, loc).await,
+        ["pr", "inv", profile_id] => create_invite(pool, profile_id, chat_id, loc).await,
         ["pr", "undo", profile_id] => undo_list(pool, profile_id, chat_id, loc).await,
         ["pr", "undoa", id] => match id.parse::<i64>() {
             Ok(id) => undo_action(pool, id, chat_id, loc).await,

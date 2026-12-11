@@ -214,7 +214,11 @@ pub(crate) async fn assign(pool: &SqlitePool, profile_id: &str, instrument_key: 
     if let Some(link) = notify::reachable_link(pool, profile_id).await? {
         let localized = inst.instrument.clone().localized(link.locale);
         let text = crate::telegram::render::questionnaire_assigned_text(link.locale, &localized.name);
-        tg_repo::enqueue(pool, profile_id, "questionnaire_assigned", &text, None, None).await.map_err(err)?;
+        let keyboard = vec![vec![crate::telegram::types::button(
+            link.locale.pick("Start", "شروع"),
+            format!("q:start:{id}"),
+        )]];
+        tg_repo::enqueue(pool, profile_id, "questionnaire_assigned", &text, Some(&keyboard), None).await.map_err(err)?;
         notified = true;
     }
     let r = repo::get_response(pool, id).await.map_err(err)?.ok_or(locale.pick("Response vanished", "پاسخ ناپدید شد"))?;
