@@ -29,17 +29,30 @@ pub struct ImportReport {
 
 /// Parse and segment the export directory's `result.json`.
 pub fn read_export(export_dir: &Path) -> Result<(Vec<Bundle>, usize, usize, usize), String> {
+    read_export_with_window(export_dir, None)
+}
+
+/// Like [`read_export`], with the `[intake].bundle_window_secs` value supplied by the caller.
+pub fn read_export_with_window(export_dir: &Path, bundle_window_secs: Option<i64>) -> Result<(Vec<Bundle>, usize, usize, usize), String> {
     let path = export_dir.join("result.json");
     let json = std::fs::read_to_string(&path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
     let export = parse_export(&json, export_dir)?;
-    let cfg = SegmentConfig::new(SourceKind::Export, 0).with_channel(export.channel_id);
+    let mut cfg = SegmentConfig::new(SourceKind::Export, 0).with_channel(export.channel_id);
+    if let Some(window) = bundle_window_secs {
+        cfg.bundle_window_secs = window;
+    }
     let bundles = segment(&export.units, &cfg);
     Ok((bundles, export.units.len(), export.skipped_service, export.skipped_missing))
 }
 
 /// Import the export into the queue. With `dry_run`, nothing is written.
 pub async fn import_channel(pool: &SqlitePool, export_dir: &Path, dry_run: bool) -> Result<ImportReport, String> {
-    let (bundles, messages, skipped_service, skipped_missing) = read_export(export_dir)?;
+    import_channel_with(pool, export_dir, dry_run, None).await
+}
+
+/// Like [`import_channel`], with the `[intake].bundle_window_secs` value supplied by the caller.
+pub async fn import_channel_with(pool: &SqlitePool, export_dir: &Path, dry_run: bool, bundle_window_secs: Option<i64>) -> Result<ImportReport, String> {
+    let (bundles, messages, skipped_service, skipped_missing) = read_export_with_window(export_dir, bundle_window_secs)?;
     let mut report = ImportReport {
         messages,
         bundles: bundles.len(),
@@ -129,7 +142,7 @@ pub fn run_cli(config_path: Option<&Path>, export_dir: PathBuf, dry_run: bool) -
                 return 1;
             }
         };
-        let result = import_channel(manager.pool(), &export_dir, dry_run).await;
+        let result = import_channel_with(manager.pool(), &export_dir, dry_run, Some(config.intake.bundle_window_secs)).await;
         let _ = manager.cleanup().await;
         match result {
             Ok(report) => {

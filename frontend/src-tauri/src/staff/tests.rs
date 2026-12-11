@@ -200,12 +200,7 @@ async fn a_reload_adds_and_removes_members_without_a_restart() {
     let mut env = BTreeMap::new();
     env.insert("MATCHWISE_STAFF_TOKEN".to_string(), "123456789:AAH6yq3nb2gS9l0vXW1pQ7rT4uY8zK".to_string());
     let cfg = crate::runtime::config::RuntimeConfig::default();
-    let reload = ReloadContext {
-        config: Arc::new(Mutex::new(cfg)),
-        config_path: Some(path.clone() as PathBuf),
-        token: None,
-        env,
-    };
+    let reload = ReloadContext::new(Arc::new(Mutex::new(cfg)), Some(path.clone() as PathBuf), None, env);
     let rt = Arc::new(StaffRuntime::new(api.clone(), vec![owner(1)], Some(reload)));
     let ctx = ctx_with(rt.clone());
     // Render the reload confirmation in English for a stable assertion.
@@ -475,12 +470,7 @@ fn runtime_with_intake(members: Vec<Member>, enabled: bool) -> (Arc<StaffRuntime
     let api = Arc::new(FakeApi::default());
     let mut config = crate::runtime::config::RuntimeConfig::default();
     config.intake.enabled = enabled;
-    let reload = ReloadContext {
-        config: Arc::new(Mutex::new(config)),
-        config_path: None,
-        token: None,
-        env: BTreeMap::new(),
-    };
+    let reload = ReloadContext::new(Arc::new(Mutex::new(config)), None, None, BTreeMap::new());
     let rt = Arc::new(StaffRuntime::new(api.clone(), members, Some(reload)));
     (rt, api)
 }
@@ -1249,4 +1239,485 @@ async fn scale_twenty_thousand_profiles() {
     assert!(!candidates.is_empty());
     assert!(scoring.as_secs_f64() < 10.0, "scoring took {scoring:?}");
     assert!(page.as_secs_f64() < 1.0, "a staff matches page took {page:?}");
+}
+
+// ------------------------------------------------------------------ phase 5: settings, key, overrides, advanced config, export, questionnaires
+
+fn reload_context(dir: &tempfile::TempDir) -> (PathBuf, BTreeMap<String, String>, ReloadContext) {
+    let path = dir.path().join("matchwise.toml");
+    std::fs::write(
+        &path,
+        "[server]\ndata_dir = \"/tmp/mm-p5\"\n[ai]\nprovider=\"none\"\nbase_url=\"http://127.0.0.1:1\"\n[[staff.members]]\nchat_id = 1\nrole = \"owner\"\n",
+    )
+    .unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("MATCHWISE_STAFF_TOKEN".into(), "123456789:AAH6yq3nb2gS9l0vXW1pQ7rT4uY8zK".into());
+    let reload = ReloadContext::new(
+        Arc::new(Mutex::new(crate::runtime::config::RuntimeConfig::default())),
+        Some(path.clone()),
+        None,
+        env.clone(),
+    );
+    (path, env, reload)
+}
+
+async fn insert_proposed_step(pool: &SqlitePool, run_id: i64) -> i64 {
+    sqlx::query(
+        "INSERT INTO mm_agent_steps (run_id, turn, action, status, observation, actor, created_at) VALUES (?, 1, ?, 'proposed', '{}', 'agent', ?)",
+    )
+    .bind(run_id)
+    .bind(r#"{"tool":"finish","args":{}}"#)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+async fn insert_scheduled_step(pool: &SqlitePool, run_id: i64) -> i64 {
+    sqlx::query(
+        "INSERT INTO mm_agent_steps (run_id, turn, action, status, observation, actor, created_at) VALUES (?, 2, ?, 'scheduled', '{}', 'agent', ?)",
+    )
+    .bind(run_id)
+    .bind(r#"{"tool":"finish","args":{}}"#)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+#[tokio::test]
+async fn the_api_key_message_is_deleted_and_never_echoed() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    handle_update(&pool, &tap(1, 1, "st:ai:key"), &ctx).await.unwrap();
+    let secret = "sk-live-TOPSECRET-1234567890";
+    let replies = handle_update(&pool, &msg(2, 1, secret), &ctx).await.unwrap();
+    // The message carrying the key is deleted before any reply.
+    assert!(api.deleted.lock().unwrap().iter().any(|(c, m)| *c == 1 && *m == 10), "deleted: {:?}", api.deleted.lock().unwrap());
+    // The key is stored in the database and resolves from there.
+    assert_eq!(crate::ai::settings::load_db_key(&pool).await.unwrap().as_deref(), Some(secret));
+    assert_eq!(crate::ai::settings::resolve_key(&pool).await.unwrap().map(|(k, s)| (k, s)), Some((secret.to_string(), "database")));
+    // No reply, audit row or staff state holds the key.
+    assert!(api.sent.lock().unwrap().iter().all(|(_, t)| !t.contains(secret)));
+    let state: Option<String> = sqlx::query_scalar("SELECT state FROM mm_staff_state WHERE chat_id = 1").fetch_optional(&pool).await.unwrap().flatten();
+    assert!(state.as_deref().map_or(true, |s| !s.contains(secret)), "{state:?}");
+    let audit: Vec<(String, Option<String>)> = sqlx::query_as("SELECT action, detail FROM mm_audit_log").fetch_all(&pool).await.unwrap();
+    assert!(audit.iter().all(|(_, d)| d.as_deref().map_or(true, |d| !d.contains(secret))));
+    assert!(audit.iter().any(|(a, _)| a == "ai_key_saved"));
+    assert!(texts(&replies).contains("Key saved"), "{}", texts(&replies));
+}
+
+#[tokio::test]
+async fn a_test_connection_error_that_contains_the_key_is_redacted() {
+    let redacted = crate::staff::settings::redact_key("provider rejected sk-secret-42", Some("sk-secret-42"));
+    assert!(!redacted.contains("sk-secret-42"), "{redacted}");
+    assert!(redacted.contains("•••"), "{redacted}");
+    assert_eq!(crate::staff::settings::redact_key("plain", None), "plain");
+}
+
+#[tokio::test]
+async fn a_matchmaker_is_refused_every_settings_and_owner_agent_callback() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![matchmaker(2)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 2).await;
+    let denied = crate::staff::render::not_permitted(Locale::En);
+    for data in [
+        "st:home",
+        "st:ai",
+        "st:intake",
+        "st:adv",
+        "cf:ok",
+        "ag:pause",
+        "ag:resume",
+        "ag:lvl",
+        "ag:setlvl:l2",
+        "ag:bud",
+        "ag:bud:model_calls_per_day",
+    ] {
+        let replies = handle_update(&pool, &tap(1, 2, data), &ctx).await.unwrap();
+        assert!(texts(&replies).contains(&denied), "not refused: {data} -> {}", texts(&replies));
+    }
+    let overrides: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_settings_overrides").fetch_one(&pool).await.unwrap();
+    assert_eq!(overrides, 0);
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_audit_log").fetch_one(&pool).await.unwrap();
+    assert_eq!(audits, 0);
+}
+
+#[tokio::test]
+async fn effective_merges_bot_overrides_over_the_file() {
+    let pool = test_pool().await;
+    let mut file = crate::runtime::config::RuntimeConfig::default();
+    file.intake.concurrency = 2;
+    crate::runtime::overrides::set(&pool, "intake.concurrency", &json!(6), None).await.unwrap();
+    let effective = crate::runtime::overrides::effective(&file, &pool).await.unwrap();
+    assert_eq!(effective.intake.concurrency, 6);
+}
+
+#[tokio::test]
+async fn a_bot_override_survives_a_reload_and_reset_restores_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, env, reload) = reload_context(&dir);
+    let pool = test_pool().await;
+    let rt = Arc::new(StaffRuntime::new(Arc::new(FakeApi::default()), vec![owner(1)], Some(reload)));
+    crate::runtime::overrides::set(&pool, "intake.concurrency", &json!(5), Some(1)).await.unwrap();
+    let outcome = crate::runtime::headless::reload_config(
+        &pool,
+        rt.reload().unwrap().config.as_ref(),
+        Some(&path),
+        None,
+        &env,
+        "test",
+        Some(1),
+        Some(rt.as_ref()),
+    )
+    .await;
+    assert!(outcome.is_ok(), "reload failed");
+    assert_eq!(rt.reload().unwrap().config.lock().unwrap().intake.concurrency, 5, "the override survives a reload");
+    // Reset to file removes the intake override and puts the default back.
+    let config = crate::staff::settings::reset_intake(&pool, rt.as_ref(), 1).await.unwrap();
+    assert_eq!(config.intake.concurrency, 2);
+    let row: Option<String> = sqlx::query_scalar("SELECT value FROM mm_settings_overrides WHERE key='intake.concurrency'").fetch_optional(&pool).await.unwrap();
+    assert!(row.is_none(), "reset removed the override: {row:?}");
+}
+
+#[tokio::test]
+async fn an_invalid_override_is_rolled_back_with_its_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_path, _env, reload) = reload_context(&dir);
+    let pool = test_pool().await;
+    let rt = Arc::new(StaffRuntime::new(Arc::new(FakeApi::default()), vec![owner(1)], Some(reload)));
+    // Intake ranges are only checked when intake is on, so switch it on first.
+    crate::runtime::overrides::set(&pool, "intake.enabled", &json!(true), Some(1)).await.unwrap();
+    let error = crate::staff::settings::save_override(&pool, rt.as_ref(), 1, "intake.concurrency", json!(99)).await;
+    let message = error.expect_err("an out-of-range override is refused");
+    assert!(message.contains("concurrency"), "{message}");
+    let row: Option<String> = sqlx::query_scalar("SELECT value FROM mm_settings_overrides WHERE key='intake.concurrency'").fetch_optional(&pool).await.unwrap();
+    assert!(row.is_none(), "the invalid override was rolled back: {row:?}");
+    assert_eq!(rt.reload().unwrap().config.lock().unwrap().intake.concurrency, 2, "the running config is unchanged");
+}
+
+#[tokio::test]
+async fn an_intake_change_restarts_the_worker_and_turning_it_off_stops_it() {
+    let pool = test_pool().await;
+    let api = Arc::new(FakeApi::default());
+    let reload = ReloadContext::new(Arc::new(Mutex::new(crate::runtime::config::RuntimeConfig::default())), None, None, BTreeMap::new());
+    let rt = Arc::new(StaffRuntime::new(api.clone(), vec![owner(1)], Some(reload)));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_builder = seen.clone();
+    let pool_builder = pool.clone();
+    let api_builder: Arc<dyn TelegramApi> = api.clone();
+    rt.set_intake_deps(Arc::new(move |config: &crate::runtime::config::RuntimeConfig| {
+        seen_builder.lock().unwrap().push(config.intake.concurrency);
+        let alerter = Arc::new(crate::telegram::alerts::Alerter::new(
+            pool_builder.clone(),
+            api_builder.clone(),
+            vec![1],
+            false,
+            std::time::Duration::from_secs(3600),
+        ));
+        Arc::new(crate::intake::worker::WorkerDeps {
+            pool: pool_builder.clone(),
+            store: crate::mm::photo_repo::PhotoStore::new(std::env::temp_dir().join("mm_restart_test")),
+            staff_api: Some(api_builder.clone()),
+            alerter,
+            config: crate::intake::worker::IntakeWorkerConfig {
+                concurrency: config.intake.concurrency,
+                model_calls_per_day: config.intake.model_calls_per_day,
+                max_attempts: config.intake.max_attempts,
+                tick: std::time::Duration::from_secs(5),
+                quiet_secs: config.intake.quiet_secs,
+            },
+        })
+    }));
+    let mut on = crate::runtime::config::RuntimeConfig::default();
+    on.intake.enabled = true;
+    on.intake.concurrency = 3;
+    rt.restart_intake(&on).await;
+    assert!(rt.reload().unwrap().intake.is_running().await, "turning intake on starts the worker");
+    assert_eq!(*seen.lock().unwrap(), vec![3]);
+    let mut off = on.clone();
+    off.intake.enabled = false;
+    rt.restart_intake(&off).await;
+    assert!(!rt.reload().unwrap().intake.is_running().await, "turning intake off stops the worker");
+}
+
+#[tokio::test]
+async fn a_rule_set_download_round_trips_through_an_upload_as_a_new_version() {
+    let pool = test_pool().await;
+    let id = rule_set(&pool).await;
+    let replies = crate::staff::advanced::download_rule_set(&pool, 1, &id, Locale::En).await;
+    let bytes = replies
+        .iter()
+        .find_map(|r| match r {
+            Reply::Document { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a document");
+    let confirm = crate::staff::advanced::handle_bytes(&pool, 1, Locale::En, "rs", &bytes).await;
+    let token = confirm
+        .iter()
+        .find_map(|r| match r {
+            Reply::Send { keyboard: Some(kb), .. } => kb
+                .iter()
+                .flatten()
+                .find_map(|b| b.callback_data.strip_prefix("st:adv:upok:").map(str::to_string)),
+            _ => None,
+        })
+        .expect("a confirm token");
+    let out = crate::staff::advanced::confirm_upload(&pool, 1, &token, Locale::En).await;
+    assert!(texts(&out).contains("Saved"), "{}", texts(&out));
+    let latest = crate::mm::rules_commands::get_rule_set(&pool, &id, None).await.unwrap();
+    assert_eq!(latest.current_version, 2, "a new version is created");
+    let first = crate::mm::rules_commands::get_rule_set(&pool, &id, Some(1)).await.unwrap();
+    assert_eq!(first.version, 1, "the earlier version is still readable");
+    assert_eq!(latest.version, 2, "the latest version is the new one");
+}
+
+#[tokio::test]
+async fn invalid_uploads_save_nothing() {
+    let pool = test_pool().await;
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_rule_sets").fetch_one(&pool).await.unwrap();
+    // Bad JSON.
+    let bad = crate::staff::advanced::handle_bytes(&pool, 1, Locale::En, "rs", b"not json").await;
+    assert!(texts(&bad).contains("Not saved"), "{}", texts(&bad));
+    // Non-UTF-8.
+    let binary = crate::staff::advanced::handle_bytes(&pool, 1, Locale::En, "rs", &[0xff, 0xfe, 0x00]).await;
+    assert!(texts(&binary).to_uppercase().contains("UTF-8"), "{}", texts(&binary));
+    // Too big.
+    let big = vec![b' '; 1024 * 1024 + 1];
+    let too_big = crate::staff::advanced::handle_bytes(&pool, 1, Locale::En, "rs", &big).await;
+    assert!(texts(&too_big).contains("1 MB"), "{}", texts(&too_big));
+    // Failed validation (a scoring config with an out-of-range threshold).
+    let invalid = json!({"name": "bad", "definition": {"mixed_threshold": 200.0, "strong_threshold": 75.0}});
+    let failed = crate::staff::advanced::handle_bytes(&pool, 1, Locale::En, "sc", invalid.to_string().as_bytes()).await;
+    assert!(texts(&failed).contains("Not saved"), "{}", texts(&failed));
+    // A built-in field key is refused.
+    let fields = crate::staff::advanced::download_fields(&pool, 1, Locale::En).await;
+    let field_bytes = fields
+        .iter()
+        .find_map(|r| match r {
+            Reply::Document { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("fields document");
+    let refused = crate::staff::advanced::handle_bytes(&pool, 1, Locale::En, "f", &field_bytes).await;
+    assert!(texts(&refused).contains("built-in"), "{}", texts(&refused));
+    // An expired upload handle saves nothing.
+    sqlx::query("INSERT INTO mm_staff_handles (token, kind, target_id, chat_id, created_at) VALUES ('upexpired', 'upload', '{}', 1, '2000-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired = crate::staff::advanced::confirm_upload(&pool, 1, "upexpired", Locale::En).await;
+    assert!(texts(&expired).to_lowercase().contains("expired"), "{}", texts(&expired));
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_rule_sets").fetch_one(&pool).await.unwrap();
+    assert_eq!(before, after, "no invalid upload wrote a rule set");
+}
+
+#[tokio::test]
+async fn a_proposal_is_rejected_through_decide_proposal_and_a_stale_one_is_refused() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+    let run_id = crate::agent::repo::start(&pool, "p1", None, Some("manual")).await.unwrap();
+    let step_id = insert_proposed_step(&pool, run_id).await;
+    let list = handle_update(&pool, &tap(1, 1, "ag:props"), &ctx).await.unwrap();
+    let reject = find_button(&list, "ag:pr:").expect("a reject button");
+    let out = handle_update(&pool, &tap(2, 1, &reject), &ctx).await.unwrap();
+    assert!(!texts(&out).contains("failed"), "{}", texts(&out));
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_agent_steps WHERE id = ?").bind(step_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "rejected");
+    let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_audit_log WHERE action = 'agent_proposal_decided'").fetch_one(&pool).await.unwrap();
+    assert_eq!(audit, 1);
+    // The same token is now stale and changes nothing.
+    let stale = handle_update(&pool, &tap(3, 1, &reject), &ctx).await.unwrap();
+    assert!(texts(&stale).contains(&crate::staff::render::stale_button(Locale::En)), "{}", texts(&stale));
+    let status_after: String = sqlx::query_scalar("SELECT status FROM mm_agent_steps WHERE id = ?").bind(step_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status_after, "rejected");
+}
+
+#[tokio::test]
+async fn veto_moves_a_scheduled_step_to_vetoed() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+    let run_id = crate::agent::repo::start(&pool, "p1", None, Some("manual")).await.unwrap();
+    let step_id = insert_scheduled_step(&pool, run_id).await;
+    let out = handle_update(&pool, &tap(1, 1, &format!("ag:veto:{step_id}")), &ctx).await.unwrap();
+    assert!(!texts(&out).contains("failed"), "{}", texts(&out));
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_agent_steps WHERE id = ?").bind(step_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "vetoed");
+}
+
+#[tokio::test]
+async fn undo_all_intake_restores_settled_values_and_skips_changed_ones() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_profile(
+        &pool,
+        "p1",
+        &[
+            ("full_name", Value::Text("Sara".into()), Provenance::User),
+            ("city", Value::Text("Tehran".into()), Provenance::AiInferred),
+            ("age", Value::Num(30.0), Provenance::User),
+        ],
+    )
+    .await;
+    let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    let city = serde_json::to_value(stored.profile.fields.get("city").unwrap()).unwrap();
+    let age = serde_json::to_value(stored.profile.fields.get("age").unwrap()).unwrap();
+    crate::mm::autonomy_repo::AutonomyRepo::insert_action(&pool, "p1", "city", "field", None, &city, None, "system", None).await.unwrap();
+    crate::mm::autonomy_repo::AutonomyRepo::insert_action(&pool, "p1", "age", "field", None, &age, None, "system", None).await.unwrap();
+    // A person changes age after the intake applied it, so that one is skipped.
+    let mut profile = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    profile.profile.set("age", Value::Num(31.0), Provenance::User);
+    MmRepository::update_profile_data(&pool, &profile.profile).await.unwrap();
+    let out = handle_update(&pool, &tap(1, 1, "ag:undoall:p1"), &ctx).await.unwrap();
+    let text = texts(&out);
+    assert!(text.contains("Restored 1") && text.contains("1 skipped"), "{text}");
+    let after = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    assert!(after.profile.get("city").is_none(), "the intake value was removed");
+    assert_eq!(after.profile.get("age"), Some(&Value::Num(31.0)), "the later edit is kept");
+}
+
+#[tokio::test]
+async fn the_outcomes_export_matches_the_columns_and_carries_no_personal_data() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![matchmaker(2)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 2).await;
+    seed_person(&pool, "pa", "Mina Secretname").await;
+    seed_person(&pool, "pb", "Reza").await;
+    let rule = rule_set(&pool).await;
+    seed_match(&pool, &rule, "pa", "pb", MatchStatus::Approved, card_json(true, 70.0)).await;
+    // Nothing is sent before the warning is confirmed.
+    let warn = handle_update(&pool, &tap(1, 2, "ex:warn"), &ctx).await.unwrap();
+    assert!(warn.iter().all(|r| !matches!(r, Reply::Document { .. })), "no file before confirm");
+    let out = handle_update(&pool, &tap(2, 2, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let csv = out
+        .iter()
+        .find_map(|r| match r {
+            Reply::Document { bytes, filename, .. } if filename.ends_with(".csv") => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a csv file");
+    let expected = crate::mm::export_commands::build_export(&pool).await.unwrap().columns;
+    let text = String::from_utf8(csv).unwrap();
+    assert_eq!(text.lines().next().unwrap(), expected.join(","), "header matches ExportDoc.columns");
+    let json = out
+        .iter()
+        .find_map(|r| match r {
+            Reply::Document { bytes, filename, .. } if filename.ends_with(".json") => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a json file");
+    let json_text = String::from_utf8(json).unwrap();
+    assert!(!json_text.contains("Secretname") && !json_text.contains("Mina") && !json_text.contains("Reza"), "no names: {json_text}");
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_audit_log WHERE action = 'staff_export' AND detail = 'outcomes'").fetch_one(&pool).await.unwrap();
+    assert_eq!(audits, 1);
+}
+
+#[tokio::test]
+async fn assigning_a_questionnaire_notifies_and_a_duplicate_is_refused_and_scores_are_ephemeral() {
+    let pool = test_pool().await;
+    crate::questionnaires::repo::ensure_builtin(&pool).await.unwrap();
+    let (rt, _api) = runtime(vec![matchmaker(2)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 2).await;
+    seed_person(&pool, "p1", "Sara").await;
+    link_profile(&pool, "p1", 555).await;
+    let list = handle_update(&pool, &tap(1, 2, "qn:as:p1"), &ctx).await.unwrap();
+    let assign = find_button(&list, "qn:a:").expect("an assign button");
+    let out = handle_update(&pool, &tap(2, 2, &assign), &ctx).await.unwrap();
+    assert!(texts(&out).contains("Assigned"), "{}", texts(&out));
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_outbox WHERE profile_id = 'p1' AND kind = 'questionnaire_assigned'").fetch_one(&pool).await.unwrap();
+    assert_eq!(queued, 1, "the candidate is notified");
+    // Assigning the same open instrument again is refused.
+    let dup = handle_update(&pool, &tap(3, 2, &assign), &ctx).await.unwrap();
+    let dup_text = texts(&dup).to_lowercase();
+    assert!(dup_text.contains("open") || dup_text.contains("already"), "{}", texts(&dup));
+    // Answer every item so scores exist, then view them.
+    let response_id: i64 = sqlx::query_scalar("SELECT id FROM mm_questionnaire_responses WHERE profile_id = 'p1'").fetch_one(&pool).await.unwrap();
+    let instrument = crate::questionnaires::repo::get_instrument(&pool, "mini_ipip", None).await.unwrap().unwrap().instrument;
+    for item in &instrument.items {
+        crate::questionnaires::service::record_answer(&pool, response_id, &item.id, 4).await.unwrap();
+    }
+    let scores = handle_update(&pool, &tap(4, 2, &format!("qn:s:{response_id}")), &ctx).await.unwrap();
+    assert!(scores.iter().any(|r| matches!(r, Reply::Ephemeral { delete_after_secs: 600, .. })), "scores are ephemeral: {scores:?}");
+    let audited: Vec<Option<String>> = sqlx::query_scalar("SELECT detail FROM mm_audit_log WHERE action = 'staff_view_responses'").fetch_all(&pool).await.unwrap();
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0].as_deref(), Some(response_id.to_string().as_str()), "the audit holds the id, never the values");
+}
+
+#[tokio::test]
+async fn the_consent_confirm_text_carries_live_counts_and_withdrawing_closes_the_gate() {
+    let pool = test_pool().await;
+    seed_person(&pool, "p1", "Sara").await;
+    seed_person(&pool, "p2", "Reza").await;
+    crate::ai::settings::store_db_key(&pool, "sk-test-123").await.unwrap();
+    crate::ai::settings::save_config(
+        &pool,
+        &crate::ai::settings::AiConfig {
+            provider: "openai_compatible".into(),
+            model: "gpt-4.1-mini".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            local_include_sensitive: true,
+        },
+    )
+    .await
+    .unwrap();
+    let mut config = crate::runtime::config::RuntimeConfig::default();
+    config.ai.provider = "openai_compatible".into();
+    let (text, _keyboard) = crate::staff::settings::consent_screen(&pool, &config, Locale::En).await;
+    assert!(text.contains("all 2 profiles and 0 queued posts"), "{text}");
+    assert!(text.contains("openai_compatible"), "{text}");
+    // Give consent: the gate opens (key present, consent given).
+    crate::staff::settings::set_consent(&pool, 1, true, Locale::En).await;
+    assert_eq!(crate::mm::autonomy::ai_gate(&pool).await.unwrap(), matchmaking_core::autonomy::AiGate::Open);
+    // Withdraw: the gate is no longer open.
+    crate::staff::settings::set_consent(&pool, 1, false, Locale::En).await;
+    assert_ne!(crate::mm::autonomy::ai_gate(&pool).await.unwrap(), matchmaking_core::autonomy::AiGate::Open);
+}
+
+#[tokio::test]
+async fn an_owner_can_open_every_settings_advanced_and_agent_screen() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    for data in [
+        "st:home",
+        "st:ai",
+        "st:ai:prov",
+        "st:ai:model",
+        "st:consent",
+        "st:presets",
+        "st:sharing",
+        "st:reg",
+        "st:block",
+        "st:intake",
+        "st:adv",
+        "st:adv:rs",
+        "st:adv:sc",
+        "st:adv:q",
+        "st:adv:f",
+        "st:adv:up",
+    ] {
+        let replies = handle_update(&pool, &tap(1, 1, data), &ctx).await.unwrap();
+        assert!(!texts(&replies).contains("failed"), "{data}: {}", texts(&replies));
+    }
+    for data in ["ag:runs:0", "ag:sched:0", "ag:props", "ag:lvl", "ag:bud"] {
+        let replies = handle_update(&pool, &tap(2, 1, data), &ctx).await.unwrap();
+        assert!(!texts(&replies).contains("failed"), "{data}: {}", texts(&replies));
+    }
 }

@@ -23,7 +23,7 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 pub async fn ai_gate(pool: &SqlitePool) -> Result<AiGate, String> {
     let config = settings::load_config(pool).await?;
     let consent = settings::load_consent(pool).await?;
-    let has_key = settings::load_key().ok().flatten().is_some();
+    let has_key = settings::resolve_key(pool).await.ok().flatten().is_some();
     Ok(match settings::gate_block(&config, consent.as_ref(), has_key) {
         None => AiGate::Open,
         Some(GateBlock::Off | GateBlock::Invalid) => AiGate::Closed,

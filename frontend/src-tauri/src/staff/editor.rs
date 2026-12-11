@@ -367,21 +367,7 @@ pub(crate) async fn unlink(pool: &SqlitePool, profile_id: &str, chat_id: i64, lo
 // ------------------------------------------------------------------ undo agent values
 
 pub(crate) async fn undo_list(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
-    let actions = AutonomyRepo::active_actions(pool, profile_id).await.unwrap_or_default();
-    let mut text = match loc {
-        Locale::En => "<b>Agent-applied values</b>\n".to_string(),
-        Locale::Fa => "<b>مقادیر اعمال‌شده توسط عامل</b>\n".to_string(),
-    };
-    let mut keyboard: Keyboard = Vec::new();
-    for action in &actions {
-        text.push_str(&format!("• {} ({})\n", esc(&action.field), esc(&action.actor)));
-        keyboard.push(vec![button(loc.pick("Undo", "برگرداندن"), format!("pr:undoa:{}", action.id))]);
-    }
-    if actions.is_empty() {
-        text.push_str(loc.pick("Nothing to undo.", "چیزی برای برگرداندن نیست."));
-    }
-    keyboard.push(vec![button(loc.pick("Back to card", "بازگشت به کارت"), format!("pr:open:{profile_id}"))]);
-    vec![Reply::with_keyboard(chat_id, text, keyboard)]
+    super::agent::undo_list(pool, profile_id, chat_id, loc).await
 }
 
 pub(crate) async fn undo_action(pool: &SqlitePool, action_id: i64, chat_id: i64, loc: Locale) -> Vec<Reply> {
@@ -499,6 +485,26 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
         "inbox_reply" | "inbox_request_info" => match msg.text.as_deref() {
             Some(text) => super::inbox::handle_text(pool, chat_id, loc, st, text).await,
             None => vec![Reply::text(chat_id, loc.pick("Send the text, or /cancel.", "متن را بفرستید، یا /cancel را بزنید.").to_string())],
+        },
+        "adv_upload" => match msg.document {
+            Some(_) => super::advanced::handle_document(pool, ctx, chat_id, loc, st, msg).await,
+            None => vec![Reply::text(
+                chat_id,
+                loc.pick("Send a .json file, or /cancel.", "یک فایل .json بفرستید یا /cancel را بزنید.").to_string(),
+            )],
+        },
+        _ if super::settings::is_settings_flow(st) => match msg.text.as_deref() {
+            Some(text) => match ctx.staff.as_ref() {
+                Some(staff) => match super::settings::handle_text(pool, staff, ctx, chat_id, loc, st, msg, text).await {
+                    Some(replies) => replies,
+                    None => {
+                        let _ = super::state::clear_state(pool, chat_id).await;
+                        vec![Reply::text(chat_id, super::render::cancelled(loc))]
+                    }
+                },
+                None => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+            },
+            None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],
         },
         _ => {
             let _ = super::state::clear_state(pool, chat_id).await;

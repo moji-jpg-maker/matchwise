@@ -141,6 +141,13 @@ impl SegmentConfig {
         self.channel_id = Some(channel_id);
         self
     }
+
+    /// Override the two collection windows from `[intake]`.
+    pub fn with_windows(mut self, bundle_window_secs: i64, bundle_quiet_secs: i64) -> Self {
+        self.bundle_window_secs = bundle_window_secs;
+        self.bundle_quiet_secs = bundle_quiet_secs;
+        self
+    }
 }
 
 /// Normalize a Telegram channel/supergroup id to the `-100…` form. A bare export id is positive; a live id already

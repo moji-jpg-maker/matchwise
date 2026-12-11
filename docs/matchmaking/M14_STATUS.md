@@ -243,3 +243,91 @@ sends nothing; consent release resolves the item and enqueues the scheduler for 
 2. On staging, approve a match between a forwarded (unlinked) profile and a linked one.
 3. Confirm the invite-needed push, create the invite, claim it from a test account, and confirm the introduction
    reaches both sides.
+
+## Phase 5 — Agent, settings, advanced config, export and questionnaires
+
+**Built:**
+
+- **Service extraction.** Rule sets (`list/get/save/archive`), scoring configs (`list/get/save/archive`), the
+  questionnaire commands (`q_list_instruments`, `q_save_instrument`, `q_archive_instrument`, `q_profile_responses`,
+  `q_assign`), `ai_save_settings`, `ai_set_cloud_consent`, `ai_test_connection`, `mm_exposure_summary` and
+  `mm_ranking_readiness` gained pool-taking bodies; the Tauri commands are thin wrappers. `agent::repo` gained
+  `runs_page` and `scheduled_page` for paged oversight.
+- **Settings overrides.** One additive migration (`20261214000000_add_staff_settings.sql`): `mm_settings_overrides`
+  (`key` primary key, JSON `value`, `updated_at`, `staff_chat_id`) and `mm_secrets` (`name`, `value`, `updated_at`).
+  `runtime::overrides::effective(file, pool)` merges a fixed key set on top of `matchwise.toml`: `ai.provider`,
+  `ai.model`, `ai.base_url`; `autonomy.level`, the nine `autonomy.*` budgets and `autonomy.daily_spend_cap_usd`;
+  `telegram.open_registration` and `telegram.max_registrations_per_day`; and `intake.enabled`, `channels`,
+  `concurrency`, `model_calls_per_day`, `max_attempts`, `bundle_window_secs` and `quiet_secs`. The merge runs at
+  daemon boot (before `apply_config`), in `reload_config`, and on every bot save, so **a bot override wins over the
+  file and survives a reload**. A save writes the row, rebuilds the effective config, validates it, applies it and
+  updates the config cell; a failed validation rolls the row back and shows the errors.
+- **New `[intake]` windows.** `bundle_window_secs` (default 120, 10–3600) drives the channel collector and the import;
+  `quiet_secs` (default 20, 5–600) drives the forwarded-bundle `close_quiet`; `concurrency` is validated 1–8.
+- **Intake reload.** `ReloadContext` carries the `IntakeRuntime` and an installed deps builder. After a reload or save
+  that changes any `intake.*` value the worker is stopped and, when intake is enabled, started with the new config, so
+  turning intake on starts it and turning it off stops it without a service restart.
+- **AI key in the database.** `mm_secrets.ai_api_key` holds the key in the encrypted database. Async
+  `ai::settings::resolve_key(pool)` checks the database first, then `MATCHWISE_AI_API_KEY`, then the OS keyring;
+  clearing the database row falls back to the env var. `RuntimeConfig::validate` takes `stored_ai_key`, so a cloud
+  provider with only a stored key is valid.
+- **Key flow.** `set_api_key` deletes the incoming message with `delete_message` before any validation, checks the
+  key shape, stores it, audits `ai_key_saved` as Operator with no detail and replies "Key saved." The key (or any
+  part) is never echoed in a reply, audit row, staff state or log. A separate confirm button clears it (`ai_key_removed`),
+  and test-connection errors pass through a redactor that replaces the key with `•••`.
+- **Settings kept only in the database.** The blocklist (`telegram_blocked_chats`), the sharing fields
+  (`set_intro_settings`), extraction presets and cloud consent are written directly, with no file value.
+- **Doctor.** Lists the override key names (never values) and the AI key source (`database`/`environment`/`credential
+  store`).
+- **Staff screens.** New modules `staff/agent.rs`, `staff/settings.rs`, `staff/advanced.rs`, `staff/export.rs` and
+  `staff/questionnaires.rs`; `Area::Agent` is built for both roles and `Area::Settings` for owners only. Callbacks use
+  the `ag:`, `st:`, `cf:`, `ex:` and `qn:` prefixes (each within 64 bytes); long ids travel in `mm_staff_handles`.
+  - **Agent (both roles).** Runs (8/page) with status, trigger and stop reason, and a detail of each trace's turn,
+    tool, status and field key (never observation contents); pending proposals with full name, Approve and Reject
+    through `agent::commands::decide_proposal` (a non-pending proposal gets a stale toast); scheduled steps with Veto
+    through `ops::veto_from`; "Run agent" on the profile card through `run_now`; and an undo list that labels each value
+    Intake (`system`) or Agent and adds "Undo all intake values", reporting how many were restored and how many were
+    skipped because they changed later. **Owner extras:** pause/resume (`ops::pause_from`/`resume_from`), an L0–L4
+    picker and a budgets editor (each budget is a numeric flow writing an `autonomy.*` override).
+  - **Settings (owners only, refused at the area gate and the callback gate).** AI provider → model (list or typed) →
+    optional base URL, then key/clear/test; cloud consent with the live "all N profiles and M queued posts will be
+    sent to <provider>" counts, Confirm (`save_consent(include_sensitive=false)`) and Withdraw; extraction presets
+    (list/create with a paged field checklist/delete); introduction sharing (accepted fields plus show-first-name);
+    registration open/close and daily cap; the blocklist with Unblock and add-by-chat-id; and intake (enabled,
+    channels, budget, concurrency, attempts, both windows, "Reset to file"), each value labelled file or bot.
+  - **Advanced config (owners only).** Rule sets, scoring configs and instruments list (archived toggle), archive or
+    restore, and download as `.json`; fields list and download as a plain `FieldDef` array. Downloads use
+    `{kind, id?, name, description?, scoring_config_id?, definition}`. Upload picks a kind, takes a `.json` file (≤1 MB,
+    UTF-8), parses and validates it with `validate_ruleset_for`/`validate_scoring_config`/`validate_instrument_for`/
+    `validate_field_def` plus the same name-taken checks, then shows a summary ("new version N+1" or "new") and holds
+    the payload for 30 minutes. Confirm calls the existing save service (an immutable new version; fields are upserted);
+    built-in field keys are refused. An invalid or expired upload saves nothing and shows up to five issues.
+  - **Export (both roles).** A warning that the file passes through Telegram's servers, with Confirm. Outcomes are sent
+    as `.csv` and `.json`; exposure and ranking readiness as `.json`. Audited `staff_export` with detail
+    `outcomes|exposure|readiness`, plus the existing `matchmaking_export` audit from `build_export`.
+  - **Questionnaires (both roles, from the profile card).** Assign a non-archived instrument through the extracted
+    assign service (the candidate notification still fires); the responses list shows status, progress and dates, and
+    subscale scores are sent as a ten-minute ephemeral message audited `staff_view_responses` with no values.
+- **Audit.** Every staff mutation calls `audit_as_staff`: settings, level, budget, key, consent and config changes as
+  Operator; agent, export and questionnaire actions as Matchmaker. Detail is a fixed token or a key name, never a value.
+
+**Verified (unit/integration):** the key message is deleted before any reply and no reply, audit row, staff state or
+log holds the key; a test-connection error containing the key is redacted; a matchmaker is refused every `st:`, `cf:`
+and owner `ag:` callback and nothing changes; a bot override survives `reload_config`, "Reset to file" restores the
+file value, an invalid override is rolled back with its errors, and `effective` applies overrides at boot; changing
+intake restarts the worker with the new config and toggling intake on/off starts/stops it; a rule-set download
+round-trips through an upload as version N+1 with the earlier version unchanged, and bad JSON, a failed validation, a
+built-in field key, an oversized file, non-UTF-8 and an expired handle all save nothing; a proposal is rejected through
+`decide_proposal` and a stale one changes nothing; veto moves a scheduled step to `vetoed`; "Undo all intake values"
+restores settled values and skips fields changed since; the outcomes CSV header equals `ExportDoc.columns` and the
+files carry no names, phones or notes, with nothing sent before the warning is confirmed; assigning a questionnaire
+notifies the candidate, a duplicate open instrument is refused, and the scores view is ephemeral with an audit that
+holds only the response id; the consent text carries the live counts and withdrawing closes the AI gate; every new
+callback token is at most 64 bytes; and an owner can open every settings, advanced and agent screen.
+
+**Rollout:**
+
+1. Deploy with `packaging/deploy.sh`.
+2. On staging, set the key from the bot and confirm the message disappears, then run Test connection.
+3. Change the intake concurrency and confirm `/intake` shows it without a restart.
+4. Upload a modified rule set, export outcomes, and assign a questionnaire.

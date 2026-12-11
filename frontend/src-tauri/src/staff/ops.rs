@@ -85,7 +85,7 @@ pub async fn doctor_text(locale: Locale) -> Result<String, String> {
     let report = crate::runtime::doctor::run(&options).await;
     let mut out = render::doctor_title(locale);
     for check in &report.checks {
-        if matches!(check.name, "config" | "database" | "disk") {
+        if matches!(check.name, "config" | "database" | "disk" | "settings") {
             out.push_str(&format!("\n{} — {}", render::esc(check.name), check.status.label()));
         }
     }

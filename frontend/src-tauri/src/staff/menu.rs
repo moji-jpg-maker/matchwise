@@ -23,7 +23,9 @@ pub fn home_keyboard(locale: Locale, role: Role) -> Keyboard {
         .into_iter()
         .map(|area| button(render::area_label(locale, area), format!("home:open:{}", area.as_str())))
         .collect();
-    buttons.chunks(2).map(|row| row.to_vec()).collect()
+    let mut rows: Keyboard = buttons.chunks(2).map(|row| row.to_vec()).collect();
+    rows.push(vec![button(locale.pick("Export", "خروجی"), "ex:warn")]);
+    rows
 }
 
 /// The owner's `/ops` menu.

@@ -343,6 +343,11 @@ pub async fn card(pool: &SqlitePool, profile_id: &str, chat_id: i64, locale: Loc
         button(locale.pick("Find matches", "یافتن تطبیق"), format!("fm:start:{profile_id}")),
         button(locale.pick("Matches", "تطبیق‌ها"), format!("mt:pf:{profile_id}")),
     ]);
+    buttons.push(vec![
+        button(locale.pick("Run agent", "اجرای عامل"), format!("ag:runnow:{profile_id}")),
+        button(locale.pick("Questionnaires", "پرسشنامه‌ها"), format!("qn:as:{profile_id}")),
+        button(locale.pick("Responses", "پاسخ‌ها"), format!("qn:r:{profile_id}")),
+    ]);
     // Oversight actions: edit, photos, preferences, the Telegram link, undo, the intake note, status and delete.
     buttons.push(vec![
         button(locale.pick("Edit", "ویرایش"), format!("pr:edit:{profile_id}")),

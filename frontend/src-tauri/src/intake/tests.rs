@@ -306,12 +306,7 @@ fn ctx_with_channels(channels: Vec<i64>) -> Ctx {
     let mut config = crate::runtime::config::RuntimeConfig::default();
     config.intake.enabled = true;
     config.intake.channels = channels;
-    let reload = ReloadContext {
-        config: Arc::new(Mutex::new(config)),
-        config_path: None,
-        token: None,
-        env: BTreeMap::new(),
-    };
+    let reload = ReloadContext::new(Arc::new(Mutex::new(config)), None, None, BTreeMap::new());
     let staff = Arc::new(StaffRuntime::new(Arc::new(NoApi), vec![], Some(reload)));
     Ctx {
         status: Default::default(),

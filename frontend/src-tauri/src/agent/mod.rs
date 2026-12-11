@@ -28,7 +28,7 @@ pub(crate) async fn ensure_open(pool: &SqlitePool, session: &Session<'_>) -> Res
     let mode = settings::check_gate_for(
         &config,
         consent.as_ref(),
-        settings::load_key().ok().flatten().is_some(),
+        settings::resolve_key(pool).await.ok().flatten().is_some(),
         session.locale,
     )?;
     if policy.paused

@@ -12,6 +12,7 @@ pub mod headless;
 pub mod metrics;
 pub mod monitor;
 pub mod ops;
+pub mod overrides;
 pub mod provision;
 pub mod recovery;
 pub mod spend;

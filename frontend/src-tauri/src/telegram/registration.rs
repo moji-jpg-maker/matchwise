@@ -79,6 +79,11 @@ async fn blocked(pool: &SqlitePool) -> Result<Vec<i64>, String> {
         .unwrap_or_default())
 }
 
+/// The blocked chat ids, for the staff settings screen.
+pub async fn blocked_chats(pool: &SqlitePool) -> Result<Vec<i64>, String> {
+    blocked(pool).await
+}
+
 pub async fn block_chat(pool: &SqlitePool, chat_id: i64) -> Result<(), String> {
     let mut list = blocked(pool).await?;
     if !list.contains(&chat_id) {

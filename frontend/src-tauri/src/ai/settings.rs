@@ -154,6 +154,51 @@ pub async fn clear_consent(pool: &SqlitePool) -> Result<(), String> {
 const KEYRING_SERVICE: &str = "com.matchwise.desktop";
 const KEYRING_ACCOUNT: &str = "ai-api-key";
 const KEY_ENV: &str = "MATCHWISE_AI_API_KEY";
+const DB_KEY_NAME: &str = "ai_api_key";
+
+/// The AI key stored in the encrypted database, if any. It takes precedence over the environment and the keyring.
+pub async fn load_db_key(pool: &SqlitePool) -> Result<Option<String>, String> {
+    let value: Option<String> = sqlx::query_scalar("SELECT value FROM mm_secrets WHERE name = ?")
+        .bind(DB_KEY_NAME)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(value.filter(|v| !v.trim().is_empty()))
+}
+
+/// Store the AI key in the encrypted database.
+pub async fn store_db_key(pool: &SqlitePool, key: &str) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO mm_secrets (name, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(DB_KEY_NAME)
+    .bind(key)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Remove the database-held key. The environment variable, if set, becomes the source again.
+pub async fn delete_db_key(pool: &SqlitePool) -> Result<(), String> {
+    sqlx::query("DELETE FROM mm_secrets WHERE name = ?")
+        .bind(DB_KEY_NAME)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Resolve the AI key: the encrypted database first, then the environment, then the OS keyring. The second value
+/// is the source label shown to an operator (`database`, `environment`, `credential store`).
+pub async fn resolve_key(pool: &SqlitePool) -> Result<Option<(String, &'static str)>, String> {
+    if let Some(key) = load_db_key(pool).await? {
+        return Ok(Some((key.trim().to_string(), "database")));
+    }
+    load_key()
+}
 
 pub fn load_key() -> Result<Option<(String, &'static str)>, String> {
     if let Ok(k) = std::env::var(KEY_ENV) {

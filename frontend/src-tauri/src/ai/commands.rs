@@ -30,7 +30,7 @@ pub(crate) async fn prepare(pool: &SqlitePool) -> Result<(AiConfig, Mode, Box<dy
 pub(crate) async fn prepare_for(pool: &SqlitePool, locale: Locale) -> Result<(AiConfig, Mode, Box<dyn LlmBackend>), String> {
     let config = settings::load_config(pool).await?;
     let consent = settings::load_consent(pool).await?;
-    let key = settings::load_key().ok().flatten().map(|(k, _)| k);
+    let key = settings::resolve_key(pool).await.ok().flatten().map(|(k, _)| k);
     let mode = settings::check_gate_for(&config, consent.as_ref(), key.is_some(), locale)?;
     if config.provider == settings::BUILTIN {
         let backend: Box<dyn LlmBackend> = Box::new(BuiltinBackend::new(config.model.trim()));
@@ -88,7 +88,7 @@ fn builtin_models_view(locale: Locale) -> Vec<BuiltinModelView> {
 async fn settings_view(pool: &SqlitePool, locale: Locale) -> Result<AiSettingsView, String> {
     let config = settings::load_config(pool).await?;
     let consent = settings::load_consent(pool).await?;
-    let key = settings::load_key().ok().flatten();
+    let key = settings::resolve_key(pool).await.ok().flatten();
     let gate = settings::check_gate_for(&config, consent.as_ref(), key.is_some(), locale);
     let model_file = models::find_model(&config.model).and_then(|m| super::backend::app_data_dir().map(|d| models::model_file_state(d, m)));
     let (readiness, reason) = models::readiness_for(&ReadinessInput { config: &config, consent: consent.as_ref(), has_key: key.is_some(), model_file }, locale);
@@ -124,8 +124,19 @@ pub async fn ai_save_settings(
     local_include_sensitive: bool,
     locale: Option<String>,
 ) -> Result<AiSettingsView, String> {
+    save_settings(state.db_manager.pool(), provider, model, base_url, local_include_sensitive, locale).await
+}
+
+/// The body of [`ai_save_settings`], over a pool.
+pub(crate) async fn save_settings(
+    pool: &SqlitePool,
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+    local_include_sensitive: bool,
+    locale: Option<String>,
+) -> Result<AiSettingsView, String> {
     let locale = locale_of(locale);
-    let pool = state.db_manager.pool();
     let provider = models::normalize_provider(&provider);
     let base = base_url.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| settings::default_base_url(&provider).to_string());
     let config = AiConfig { provider, model: model.trim().to_string(), base_url: base, local_include_sensitive };
@@ -135,30 +146,50 @@ pub async fn ai_save_settings(
     settings_view(pool, locale).await
 }
 
+/// The shape check shared by the desktop command and the staff-bot key flow. Only the shape: never the value.
+pub(crate) fn valid_key_shape(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 400 && !key.contains(char::is_whitespace)
+}
+
 #[tauri::command]
 pub async fn ai_save_key(state: State<'_, AppState>, key: String, locale: Option<String>) -> Result<AiSettingsView, String> {
+    save_key(state.db_manager.pool(), key, locale).await
+}
+
+/// The body of [`ai_save_key`], over a pool. The key is stored in the encrypted database.
+pub(crate) async fn save_key(pool: &SqlitePool, key: String, locale: Option<String>) -> Result<AiSettingsView, String> {
     let locale = locale_of(locale);
     let key = key.trim().to_string();
-    if key.is_empty() || key.len() > 400 || key.contains(char::is_whitespace) {
+    if !valid_key_shape(&key) {
         return Err(locale.pick("That does not look like an API key", "این شبیه یک کلید API نیست").to_string());
     }
-    settings::store_key(&key)?;
-    MmRepository::audit(state.db_manager.pool(), "ai_key_saved", "settings", "ai", None).await;
-    settings_view(state.db_manager.pool(), locale).await
+    settings::store_db_key(pool, &key).await?;
+    MmRepository::audit(pool, "ai_key_saved", "settings", "ai", None).await;
+    settings_view(pool, locale).await
 }
 
 #[tauri::command]
 pub async fn ai_clear_key(state: State<'_, AppState>, locale: Option<String>) -> Result<AiSettingsView, String> {
+    clear_key(state.db_manager.pool(), locale).await
+}
+
+/// The body of [`ai_clear_key`], over a pool.
+pub(crate) async fn clear_key(pool: &SqlitePool, locale: Option<String>) -> Result<AiSettingsView, String> {
+    settings::delete_db_key(pool).await?;
     settings::delete_key();
-    MmRepository::audit(state.db_manager.pool(), "ai_key_removed", "settings", "ai", None).await;
-    settings_view(state.db_manager.pool(), locale_of(locale)).await
+    MmRepository::audit(pool, "ai_key_removed", "settings", "ai", None).await;
+    settings_view(pool, locale_of(locale)).await
 }
 
 /// Record (or withdraw) the organization's consent to send text to a provider outside this computer.
 #[tauri::command]
 pub async fn ai_set_cloud_consent(state: State<'_, AppState>, accept: bool, include_sensitive: bool, locale: Option<String>) -> Result<AiSettingsView, String> {
+    set_cloud_consent(state.db_manager.pool(), accept, include_sensitive, locale).await
+}
+
+/// The body of [`ai_set_cloud_consent`], over a pool.
+pub(crate) async fn set_cloud_consent(pool: &SqlitePool, accept: bool, include_sensitive: bool, locale: Option<String>) -> Result<AiSettingsView, String> {
     let locale = locale_of(locale);
-    let pool = state.db_manager.pool();
     if accept {
         settings::save_consent(pool, include_sensitive).await?;
         MmRepository::audit(pool, "ai_cloud_consent_given", "settings", "ai", Some(if include_sensitive { "with sensitive fields" } else { "without sensitive fields" })).await;
@@ -178,7 +209,11 @@ pub struct TestResult {
 /// A harmless fixed request to check the address, key and model name.
 #[tauri::command]
 pub async fn ai_test_connection(state: State<'_, AppState>, locale: Option<String>) -> Result<TestResult, String> {
-    let pool = state.db_manager.pool();
+    test_connection(state.db_manager.pool(), locale).await
+}
+
+/// The body of [`ai_test_connection`], over a pool.
+pub(crate) async fn test_connection(pool: &SqlitePool, locale: Option<String>) -> Result<TestResult, String> {
     let (config, mode, backend) = prepare_for(pool, locale_of(locale)).await?;
     let (system, user) = ("Reply with one JSON object.".to_string(), "Return {\"ok\": true}".to_string());
     let res = backend.complete(&system, &user, true).await;
@@ -336,7 +371,7 @@ pub struct PresetFieldView {
     pub sensitive: bool,
 }
 
-async fn presets_view(pool: &SqlitePool, locale: Locale) -> Result<ExtractionPresetsView, String> {
+pub(crate) async fn presets_view(pool: &SqlitePool, locale: Locale) -> Result<ExtractionPresetsView, String> {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let known: Vec<String> = matchmaking_core::FieldRegistry::defs(&reg).map(|def| def.key.clone()).collect();
     let fields = matchmaking_core::FieldRegistry::defs(&reg)

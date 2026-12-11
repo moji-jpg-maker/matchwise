@@ -27,7 +27,11 @@ pub struct InstrumentView {
 
 #[tauri::command]
 pub async fn q_list_instruments(state: State<'_, AppState>, include_archived: Option<bool>, locale: Option<String>) -> Result<Vec<InstrumentView>, String> {
-    let pool = state.db_manager.pool();
+    list_instruments(state.db_manager.pool(), include_archived, locale).await
+}
+
+/// The body of [`q_list_instruments`], over a pool (shared with the staff bot).
+pub(crate) async fn list_instruments(pool: &SqlitePool, include_archived: Option<bool>, locale: Option<String>) -> Result<Vec<InstrumentView>, String> {
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
     repo::ensure_builtin(pool).await.map_err(err)?;
     let rows = repo::list_instruments(pool, include_archived.unwrap_or(false)).await.map_err(err)?;
@@ -45,7 +49,11 @@ pub async fn q_list_instruments(state: State<'_, AppState>, include_archived: Op
 /// and a custom one can never claim to be a validated instrument.
 #[tauri::command]
 pub async fn q_save_instrument(state: State<'_, AppState>, instrument: Instrument, locale: Option<String>) -> Result<InstrumentView, String> {
-    let pool = state.db_manager.pool();
+    save_instrument(state.db_manager.pool(), instrument, locale).await
+}
+
+/// The body of [`q_save_instrument`], over a pool.
+pub(crate) async fn save_instrument(pool: &SqlitePool, instrument: Instrument, locale: Option<String>) -> Result<InstrumentView, String> {
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
     let mut i = instrument;
     i.kind = "custom".into();
@@ -97,12 +105,16 @@ pub async fn q_save_instrument(state: State<'_, AppState>, instrument: Instrumen
 
 #[tauri::command]
 pub async fn q_archive_instrument(state: State<'_, AppState>, key: String, archived: bool, locale: Option<String>) -> Result<(), String> {
+    archive_instrument(state.db_manager.pool(), &key, archived, locale).await
+}
+
+/// The body of [`q_archive_instrument`], over a pool.
+pub(crate) async fn archive_instrument(pool: &SqlitePool, key: &str, archived: bool, locale: Option<String>) -> Result<(), String> {
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
-    let pool = state.db_manager.pool();
-    if repo::set_archived(pool, &key, archived).await.map_err(err)? == 0 {
+    if repo::set_archived(pool, key, archived).await.map_err(err)? == 0 {
         return Err(locale.pick("Questionnaire not found", "پرسشنامه پیدا نشد").into());
     }
-    MmRepository::audit(pool, if archived { "questionnaire_archived" } else { "questionnaire_restored" }, "instrument", &key, None).await;
+    MmRepository::audit(pool, if archived { "questionnaire_archived" } else { "questionnaire_restored" }, "instrument", key, None).await;
     Ok(())
 }
 
@@ -159,10 +171,14 @@ async fn view(pool: &SqlitePool, r: &ResponseRow, locale: Locale) -> Result<Resp
 
 #[tauri::command]
 pub async fn q_profile_responses(state: State<'_, AppState>, profile_id: String, locale: Option<String>) -> Result<Vec<ResponseView>, String> {
+    profile_responses(state.db_manager.pool(), &profile_id, locale).await
+}
+
+/// The body of [`q_profile_responses`], over a pool.
+pub(crate) async fn profile_responses(pool: &SqlitePool, profile_id: &str, locale: Option<String>) -> Result<Vec<ResponseView>, String> {
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
-    let pool = state.db_manager.pool();
     let mut out = vec![];
-    for r in repo::responses_for_profile(pool, &profile_id).await.map_err(err)? {
+    for r in repo::responses_for_profile(pool, profile_id).await.map_err(err)? {
         out.push(view(pool, &r, locale).await?);
     }
     Ok(out)
@@ -178,23 +194,27 @@ pub struct AssignResult {
 /// Give a person a questionnaire to complete (in the app with you, or on Telegram). Latest version of the questionnaire is used.
 #[tauri::command]
 pub async fn q_assign(state: State<'_, AppState>, profile_id: String, instrument_key: String, locale: Option<String>) -> Result<AssignResult, String> {
+    assign(state.db_manager.pool(), &profile_id, &instrument_key, locale).await
+}
+
+/// The body of [`q_assign`], over a pool (shared with the staff bot).
+pub(crate) async fn assign(pool: &SqlitePool, profile_id: &str, instrument_key: &str, locale: Option<String>) -> Result<AssignResult, String> {
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
-    let pool = state.db_manager.pool();
-    MmRepository::get_profile(pool, &profile_id).await.map_err(err)?.ok_or(locale.pick("Profile not found", "پروفایل پیدا نشد"))?;
-    let inst = repo::get_instrument(pool, &instrument_key, None).await.map_err(err)?.ok_or(locale.pick("Questionnaire not found", "پرسشنامه پیدا نشد"))?;
+    MmRepository::get_profile(pool, profile_id).await.map_err(err)?.ok_or(locale.pick("Profile not found", "پروفایل پیدا نشد"))?;
+    let inst = repo::get_instrument(pool, instrument_key, None).await.map_err(err)?.ok_or(locale.pick("Questionnaire not found", "پرسشنامه پیدا نشد"))?;
     if inst.archived {
         return Err(locale.pick("This questionnaire is archived", "این پرسشنامه بایگانی شده است").into());
     }
-    if repo::open_responses(pool, &profile_id).await.map_err(err)?.iter().any(|r| r.instrument_key == instrument_key) {
+    if repo::open_responses(pool, profile_id).await.map_err(err)?.iter().any(|r| r.instrument_key == instrument_key) {
         return Err(locale.pick("This person already has this questionnaire open", "این فرد هم‌اکنون این پرسشنامه را باز دارد").into());
     }
-    let id = repo::assign(pool, &profile_id, &instrument_key, inst.instrument.version).await.map_err(err)?;
-    MmRepository::audit(pool, "questionnaire_assigned", "profile", &profile_id, Some(&instrument_key)).await;
+    let id = repo::assign(pool, profile_id, instrument_key, inst.instrument.version).await.map_err(err)?;
+    MmRepository::audit(pool, "questionnaire_assigned", "profile", profile_id, Some(instrument_key)).await;
     let mut notified = false;
-    if let Some(link) = notify::reachable_link(pool, &profile_id).await? {
+    if let Some(link) = notify::reachable_link(pool, profile_id).await? {
         let localized = inst.instrument.clone().localized(link.locale);
         let text = crate::telegram::render::questionnaire_assigned_text(link.locale, &localized.name);
-        tg_repo::enqueue(pool, &profile_id, "questionnaire_assigned", &text, None, None).await.map_err(err)?;
+        tg_repo::enqueue(pool, profile_id, "questionnaire_assigned", &text, None, None).await.map_err(err)?;
         notified = true;
     }
     let r = repo::get_response(pool, id).await.map_err(err)?.ok_or(locale.pick("Response vanished", "پاسخ ناپدید شد"))?;

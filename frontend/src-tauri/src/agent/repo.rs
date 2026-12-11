@@ -129,6 +129,59 @@ pub async fn runs(pool: &SqlitePool) -> Result<Vec<Run>, String> {
         .collect())
 }
 
+/// One page of runs, newest first, plus the total. Used by the staff bot so a long history is paged.
+pub async fn runs_page(pool: &SqlitePool, offset: i64, limit: i64) -> Result<(Vec<Run>, i64), String> {
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_runs WHERE org_id = ?")
+        .bind(ORG)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    let rows = sqlx::query("SELECT * FROM mm_agent_runs WHERE org_id = ? ORDER BY id DESC LIMIT ? OFFSET ?")
+        .bind(ORG)
+        .bind(limit.max(1))
+        .bind(offset.max(0))
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    let runs = rows
+        .into_iter()
+        .map(|row| Run {
+            id: row.get("id"),
+            profile_id: row.get("profile_id"),
+            batch_id: row.get("batch_id"),
+            status: row.get("status"),
+            trigger: row.get("trigger"),
+            stop_reason: row.get("stop_reason"),
+            actor: row.get("actor"),
+            created_at: row.get("created_at"),
+            finished_at: row.get("finished_at"),
+        })
+        .collect();
+    Ok((runs, total))
+}
+
+/// One page of scheduled (not yet due) steps, newest first, plus the total. A veto acts on the step id.
+pub async fn scheduled_page(pool: &SqlitePool, offset: i64, limit: i64) -> Result<(Vec<Trace>, i64), String> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id = s.run_id WHERE r.org_id = ? AND s.status = 'scheduled'",
+    )
+    .bind(ORG)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let rows = sqlx::query(
+        "SELECT s.* FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id = s.run_id WHERE r.org_id = ? AND s.status = 'scheduled' ORDER BY s.id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(ORG)
+    .bind(limit.max(1))
+    .bind(offset.max(0))
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let traces = rows.into_iter().map(trace).collect::<Result<Vec<_>, _>>()?;
+    Ok((traces, total))
+}
+
 pub async fn traces(
     pool: &SqlitePool,
     run_id: Option<i64>,

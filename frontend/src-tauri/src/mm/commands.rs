@@ -50,6 +50,11 @@ fn validate_field_def(def: &FieldDef, locale: Locale) -> Result<(), String> {
     Ok(())
 }
 
+/// The field-definition validator, shared with the staff bot's advanced-config upload.
+pub(crate) fn validate_field_def_for_staff(def: &FieldDef, locale: Locale) -> Result<(), String> {
+    validate_field_def(def, locale)
+}
+
 fn parse_source(s: Option<&str>, locale: Locale) -> Result<Provenance, String> {
     match s.unwrap_or("matchmaker") {
         "matchmaker" => Ok(Provenance::Matchmaker),

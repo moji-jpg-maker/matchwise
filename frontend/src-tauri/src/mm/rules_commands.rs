@@ -63,7 +63,11 @@ fn view(meta: RuleSetRow, def: RuleSet, versions: Vec<super::repository::Version
 
 #[tauri::command]
 pub async fn mm_list_rule_sets(state: State<'_, AppState>, include_archived: Option<bool>) -> Result<Vec<RuleSetSummary>, String> {
-    let pool = state.db_manager.pool();
+    list_rule_sets(state.db_manager.pool(), include_archived).await
+}
+
+/// The body of [`mm_list_rule_sets`], over a pool (shared with the staff bot).
+pub(crate) async fn list_rule_sets(pool: &sqlx::SqlitePool, include_archived: Option<bool>) -> Result<Vec<RuleSetSummary>, String> {
     MmRepository::ensure_default_rule_set(pool).await.map_err(err)?;
     // Every rule set needs a config to read its scorecards with; this also ports the prior a rule set used to hold.
     ScoringConfigRepo::ensure_scoring_configs(pool).await.map_err(err)?;
@@ -85,7 +89,12 @@ pub async fn mm_list_rule_sets(state: State<'_, AppState>, include_archived: Opt
 
 #[tauri::command]
 pub async fn mm_get_rule_set(state: State<'_, AppState>, id: String, version: Option<u32>) -> Result<RuleSetView, String> {
-    let (meta, def, versions) = MmRepository::get_rule_set(state.db_manager.pool(), &id, version)
+    get_rule_set(state.db_manager.pool(), &id, version).await
+}
+
+/// The body of [`mm_get_rule_set`], over a pool.
+pub(crate) async fn get_rule_set(pool: &sqlx::SqlitePool, id: &str, version: Option<u32>) -> Result<RuleSetView, String> {
+    let (meta, def, versions) = MmRepository::get_rule_set(pool, id, version)
         .await
         .map_err(err)?
         .ok_or("Rule set or version not found")?;
@@ -113,8 +122,22 @@ pub async fn mm_save_rule_set(
     note: Option<String>,
     locale: Option<String>,
 ) -> Result<RuleSetView, String> {
+    save_rule_set(state.db_manager.pool(), id, name, description, definition, scoring_config_id, note, locale).await
+}
+
+/// The body of [`mm_save_rule_set`], over a pool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_rule_set(
+    pool: &sqlx::SqlitePool,
+    id: Option<String>,
+    name: String,
+    description: Option<String>,
+    definition: RuleSet,
+    scoring_config_id: Option<String>,
+    note: Option<String>,
+    locale: Option<String>,
+) -> Result<RuleSetView, String> {
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
-    let pool = state.db_manager.pool();
     let name = name.trim().to_string();
     let description = description.unwrap_or_default();
     let mut definition = definition;
@@ -159,11 +182,15 @@ pub async fn mm_save_rule_set(
 
 #[tauri::command]
 pub async fn mm_archive_rule_set(state: State<'_, AppState>, id: String, archived: bool) -> Result<(), String> {
-    let pool = state.db_manager.pool();
+    archive_rule_set(state.db_manager.pool(), &id, archived).await
+}
+
+/// The body of [`mm_archive_rule_set`], over a pool.
+pub(crate) async fn archive_rule_set(pool: &sqlx::SqlitePool, id: &str, archived: bool) -> Result<(), String> {
     if MmRepository::set_rule_set_archived(pool, &id, archived).await.map_err(err)? == 0 {
         return Err("Rule set not found".into());
     }
-    MmRepository::audit(pool, if archived { "archive_rule_set" } else { "restore_rule_set" }, "rule_set", &id, None).await;
+    MmRepository::audit(pool, if archived { "archive_rule_set" } else { "restore_rule_set" }, "rule_set", id, None).await;
     Ok(())
 }
 

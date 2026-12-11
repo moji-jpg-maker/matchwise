@@ -174,11 +174,23 @@ pub struct Intake {
     /// A separate daily model-call budget for intake extraction runs. 0 disables the cap.
     pub model_calls_per_day: u32,
     pub max_attempts: i64,
+    /// How long a channel/export bundle may keep collecting new posts before it is closed.
+    pub bundle_window_secs: i64,
+    /// How long a forwarded-message bundle waits after the last message before it is closed.
+    pub quiet_secs: i64,
 }
 
 impl Default for Intake {
     fn default() -> Self {
-        Self { enabled: false, channels: Vec::new(), concurrency: 2, model_calls_per_day: 5000, max_attempts: 3 }
+        Self {
+            enabled: false,
+            channels: Vec::new(),
+            concurrency: 2,
+            model_calls_per_day: 5000,
+            max_attempts: 3,
+            bundle_window_secs: 120,
+            quiet_secs: 20,
+        }
     }
 }
 
@@ -508,6 +520,12 @@ impl RuntimeConfig {
     /// Everything `doctor` should report about this configuration. Errors are reasons a daemon must not start;
     /// warnings are things an operator should know before it does.
     pub fn validate(&self, env: &BTreeMap<String, String>) -> Vec<ConfigIssue> {
+        self.validate_with_key(env, false)
+    }
+
+    /// Like [`RuntimeConfig::validate`], but a cloud provider with only a key stored in the encrypted database is
+    /// valid. `doctor` and the daemon pass `true` once the database has been opened.
+    pub fn validate_with_key(&self, env: &BTreeMap<String, String>, stored_ai_key: bool) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
 
         if self.server.data_dir.as_os_str().is_empty() {
@@ -632,7 +650,7 @@ impl RuntimeConfig {
                     ),
                 ));
             }
-            if self.api_key(env).is_none() {
+            if !stored_ai_key && self.api_key(env).is_none() {
                 issues.push(ConfigIssue::error(
                     "ai_key_missing",
                     format!(
@@ -772,11 +790,26 @@ impl RuntimeConfig {
         }
 
         if self.intake.enabled {
-            if self.intake.concurrency == 0 {
-                issues.push(ConfigIssue::error("intake_concurrency_zero", "[intake].concurrency must be at least 1"));
+            if !(1..=8).contains(&self.intake.concurrency) {
+                issues.push(ConfigIssue::error(
+                    "intake_concurrency_range",
+                    "[intake].concurrency must be between 1 and 8",
+                ));
             }
             if self.intake.max_attempts < 1 {
                 issues.push(ConfigIssue::error("intake_attempts_zero", "[intake].max_attempts must be at least 1"));
+            }
+            if !(10..=3600).contains(&self.intake.bundle_window_secs) {
+                issues.push(ConfigIssue::error(
+                    "intake_bundle_window_range",
+                    "[intake].bundle_window_secs must be between 10 and 3600",
+                ));
+            }
+            if !(5..=600).contains(&self.intake.quiet_secs) {
+                issues.push(ConfigIssue::error(
+                    "intake_quiet_range",
+                    "[intake].quiet_secs must be between 5 and 600",
+                ));
             }
             if self.intake.channels.iter().any(|id| *id == 0) {
                 issues.push(ConfigIssue::error("intake_channel_invalid", "[intake].channels must not contain a zero chat id"));

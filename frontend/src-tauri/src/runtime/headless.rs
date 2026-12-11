@@ -313,7 +313,11 @@ pub async fn reload_config(
 ) -> Result<ReloadOutcome, ReloadError> {
     let loaded = config::load(config_path, env);
     let mut errors: Vec<String> = loaded.errors().map(|issue| issue.message.clone()).collect();
-    for issue in loaded.config.validate(env) {
+    let effective = super::overrides::effective(&loaded.config, pool)
+        .await
+        .map_err(|error| ReloadError::Failed(error))?;
+    let stored_key = crate::ai::settings::resolve_key(pool).await.ok().flatten().is_some();
+    for issue in effective.validate_with_key(env, stored_key) {
         if issue.is_error() && !errors.contains(&issue.message) {
             errors.push(issue.message);
         }
@@ -321,7 +325,7 @@ pub async fn reload_config(
     if !errors.is_empty() {
         return Err(ReloadError::Invalid(errors));
     }
-    let new = loaded.config;
+    let new = effective;
     let level = new.level().map_err(|error| ReloadError::Invalid(vec![error]))?;
     let old = config_cell.lock().map(|c| c.clone()).unwrap_or_default();
     if let Err(error) = provision::apply_config(pool, &new, level).await {
@@ -384,12 +388,19 @@ pub async fn reload_config(
     // A reload rereads the staff allowlist too: members added or removed take effect without a restart, and each
     // member's scoped command menu is pushed again.
     let staff_members = staff.map(|_| new.resolved_staff_members(env));
+    let intake_changed = old.intake != new.intake;
     if let Ok(mut stored) = config_cell.lock() {
-        *stored = new;
+        *stored = new.clone();
     }
     if let (Some(staff), Some(members)) = (staff, staff_members) {
         staff.replace_members(members);
         crate::staff::engine::push_scoped_commands(staff).await;
+    }
+    // An intake change restarts the worker in place, so turning intake on or off no longer needs a service restart.
+    if intake_changed {
+        if let Some(staff) = staff {
+            staff.restart_intake(&new).await;
+        }
     }
     let version = crate::mm::autonomy_repo::AutonomyRepo::load_policy(pool)
         .await
@@ -487,13 +498,10 @@ async fn daemon(options: Options) -> i32 {
         }
     };
     let config_path = config::load(options.config.as_deref(), &env).path;
-    let level = match config.level() {
-        Ok(level) => level,
-        Err(error) => {
-            eprintln!("matchwise daemon: {error}");
-            return 78;
-        }
-    };
+    if let Err(error) = config.level() {
+        eprintln!("matchwise daemon: {error}");
+        return 78;
+    }
     let token = match config.telegram_token(&env) {
         Ok(Some(token)) => token,
         _ => {
@@ -527,6 +535,37 @@ async fn daemon(options: Options) -> i32 {
         }
     };
     let pool = manager.pool().clone();
+
+    // Merge the bot-written overrides on top of the file before anything reads the configuration. A reload does the
+    // same, so what the bot saved survives a restart and a reload.
+    let config = match super::overrides::effective(&config, &pool).await {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("matchwise daemon: could not read settings overrides: {error}");
+            let _ = manager.cleanup().await;
+            return 78;
+        }
+    };
+    let stored_key = crate::ai::settings::resolve_key(&pool).await.ok().flatten().is_some();
+    let errors: Vec<String> = config
+        .validate_with_key(&env, stored_key)
+        .into_iter()
+        .filter(|issue| issue.is_error())
+        .map(|issue| issue.message)
+        .collect();
+    if !errors.is_empty() {
+        eprintln!("matchwise daemon: refusing to start:\n  - {}", errors.join("\n  - "));
+        let _ = manager.cleanup().await;
+        return 78;
+    }
+    let level = match config.level() {
+        Ok(level) => level,
+        Err(error) => {
+            eprintln!("matchwise daemon: {error}");
+            let _ = manager.cleanup().await;
+            return 78;
+        }
+    };
 
     if provision::is_cloud(&config) {
         let consented = crate::ai::settings::load_consent(&pool)
@@ -590,18 +629,20 @@ async fn daemon(options: Options) -> i32 {
         .filter(|text| !text.is_empty())
         .map(Arc::new);
     let config_cell = Arc::new(Mutex::new(config.clone()));
+    let intake_runtime = Arc::new(crate::intake::worker::IntakeRuntime::default());
 
     let candidate_api: Arc<dyn TelegramApi> = api.clone();
     // The staff bot is enabled only when its token resolves. Its own reload handle shares the running config.
     let staff = match config.telegram_staff_token(&env) {
         Ok(Some(staff_token)) => {
             let staff_api: Arc<dyn TelegramApi> = Arc::new(HttpTelegramApi::with_base(&config.staff.api_base, &staff_token));
-            let reload = crate::staff::ReloadContext {
-                config: config_cell.clone(),
-                config_path: config_path.clone(),
-                token: admin_token.clone(),
-                env: env.clone(),
-            };
+            let mut reload = crate::staff::ReloadContext::new(
+                config_cell.clone(),
+                config_path.clone(),
+                admin_token.clone(),
+                env.clone(),
+            );
+            reload.intake = intake_runtime.clone();
             let runtime = Arc::new(crate::staff::StaffRuntime::new(staff_api.clone(), config.resolved_staff_members(&env), Some(reload)));
             Some((staff_api, runtime))
         }
@@ -621,6 +662,30 @@ async fn daemon(options: Options) -> i32 {
         alerts_on,
         Duration::from_secs(3600),
     ));
+
+    // Let a bot save or reload restart the intake worker in place. The builder captures the same pool, store, staff
+    // API and alerter the boot path uses.
+    if let Some((_, runtime)) = &staff {
+        let builder_pool = pool.clone();
+        let builder_store = crate::mm::photo_repo::PhotoStore::new(photos.clone());
+        let builder_api: Option<Arc<dyn TelegramApi>> = staff.as_ref().map(|(api, _)| api.clone());
+        let builder_alerter = alerter.clone();
+        runtime.set_intake_deps(Arc::new(move |config: &RuntimeConfig| {
+            Arc::new(crate::intake::worker::WorkerDeps {
+                pool: builder_pool.clone(),
+                store: builder_store.clone(),
+                staff_api: builder_api.clone(),
+                alerter: builder_alerter.clone(),
+                config: crate::intake::worker::IntakeWorkerConfig {
+                    concurrency: config.intake.concurrency,
+                    model_calls_per_day: config.intake.model_calls_per_day,
+                    max_attempts: config.intake.max_attempts,
+                    quiet_secs: config.intake.quiet_secs,
+                    ..Default::default()
+                },
+            })
+        }));
+    }
 
     // With the staff bot on, the candidate bot's admin intercept is disabled (admin_chat_id = 0).
     let candidate_admin = if staff.is_some() { 0 } else { config.telegram.admin_chat_id };
@@ -680,7 +745,6 @@ async fn daemon(options: Options) -> i32 {
 
     // Autonomous intake runs next to the agent when enabled. It shares the staff bot's API for forwarded photos
     // and receipts; the export backlog needs no bot at all.
-    let intake_runtime = Arc::new(crate::intake::worker::IntakeRuntime::default());
     if config.intake.enabled {
         let staff_api: Option<Arc<dyn TelegramApi>> = staff.as_ref().map(|(api, _)| api.clone());
         let deps = Arc::new(crate::intake::worker::WorkerDeps {

@@ -172,9 +172,7 @@ pub async fn run(options: &DoctorOptions) -> Report {
         });
     }
 
-    if let Some(check) = check_database(runtime, &options.env).await {
-        checks.push(check);
-    }
+    checks.extend(check_database(runtime, &options.env).await);
     checks.push(check_disk(&runtime.server.data_dir, options.disk_min_bytes));
     checks.extend(check_staff(runtime, &options.env));
 
@@ -233,27 +231,27 @@ fn valid_key(key: &str) -> bool {
 async fn check_database(
     runtime: &config::RuntimeConfig,
     env: &BTreeMap<String, String>,
-) -> Option<Check> {
+) -> Vec<Check> {
     let path = runtime.database_path();
     if !path.exists() {
-        return Some(Check {
+        return vec![Check {
             name: "database",
             status: Status::Fail,
             detail: format!(
                 "database not found at {}; run `matchwise provision` first",
                 path.display()
             ),
-        });
+        }];
     }
     if crate::database::encryption::is_plaintext_sqlite(&path).unwrap_or(false) {
-        return Some(Check {
+        return vec![Check {
             name: "database",
             status: Status::Fail,
             detail: format!(
                 "{} is still plaintext; start the desktop app or `matchwise provision` once to encrypt it",
                 path.display()
             ),
-        });
+        }];
     }
 
     let supplied = env
@@ -269,11 +267,11 @@ async fn check_database(
         });
     if let Some(key) = &supplied {
         if !valid_key(key) {
-            return Some(Check {
+            return vec![Check {
                 name: "database",
                 status: Status::Fail,
                 detail: format!("{DB_KEY_ENV} must be exactly 64 hexadecimal characters"),
-            });
+            }];
         }
     }
     let key = match supplied
@@ -282,11 +280,11 @@ async fn check_database(
     {
         Ok(key) => key,
         Err(detail) => {
-            return Some(Check {
+            return vec![Check {
                 name: "database",
                 status: Status::Fail,
                 detail,
-            })
+            }]
         }
     };
     let options = sqlx::sqlite::SqliteConnectOptions::new()
@@ -297,11 +295,11 @@ async fn check_database(
     let pool = match sqlx::SqlitePool::connect_with(options).await {
         Ok(pool) => pool,
         Err(error) => {
-            return Some(Check {
+            return vec![Check {
                 name: "database",
                 status: Status::Fail,
                 detail: format!("{} could not be opened: {error}", path.display()),
-            })
+            }]
         }
     };
 
@@ -324,29 +322,50 @@ async fn check_database(
         policy
             .validate()
             .map_err(|error| format!("the stored autonomy policy is invalid: {error}"))?;
-        Ok(format!(
+        let overrides: Vec<String> = sqlx::query_scalar("SELECT key FROM mm_settings_overrides ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+        let key_source = crate::ai::settings::resolve_key(&pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, source)| source)
+            .unwrap_or("none");
+        Ok((format!(
             "{} opens; {migrations} migrations; policy v{} level {:?}{}",
             path.display(),
             policy.version,
             policy.level,
             if policy.paused { " (paused)" } else { "" }
-        ))
+        ), overrides, key_source))
     }
     .await;
     let _ = pool.close().await;
 
-    Some(match result {
-        Ok(detail) => Check {
+    match result {
+        Ok((detail, overrides, key_source)) => vec![
+            Check {
             name: "database",
             status: Status::Ok,
             detail,
-        },
-        Err(detail) => Check {
+            },
+            Check {
+                name: "settings",
+                status: Status::Ok,
+                detail: format!(
+                    "overrides: {}; AI key: {}",
+                    if overrides.is_empty() { "none".to_string() } else { overrides.join(", ") },
+                    key_source
+                ),
+            },
+        ],
+        Err(detail) => vec![Check {
             name: "database",
             status: Status::Fail,
             detail,
-        },
-    })
+        }],
+    }
 }
 
 fn check_disk(data_dir: &Path, minimum: u64) -> Check {

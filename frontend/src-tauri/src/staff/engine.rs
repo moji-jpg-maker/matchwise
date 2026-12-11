@@ -77,7 +77,14 @@ async fn handle_message(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, msg:
                 if has_document {
                     return Ok(super::batch::handle(pool, ctx, chat_id, loc, msg).await);
                 }
-                return crate::intake::live::collect_staff_message(pool, chat_id, msg).await;
+                return crate::intake::live::collect_staff_message_with(
+                    pool,
+                    chat_id,
+                    msg,
+                    Some(staff.intake_bundle_window_secs()),
+                    Some(staff.intake_quiet_secs()),
+                )
+                .await;
             }
             None => return show_home(pool, chat_id, role, loc).await,
         }
@@ -105,6 +112,9 @@ async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_
         "matches" => show_matches(pool, chat_id, loc).await,
         "inbox" => show_inbox(pool, chat_id, loc).await,
         "batch" => start_batch(pool, staff, chat_id, role, loc).await,
+        "agent" => show_agent(pool, chat_id, loc).await,
+        "settings" => show_settings(pool, staff, chat_id, role, loc).await,
+        "export" => show_export(pool, chat_id, loc).await,
         _ => show_home(pool, chat_id, role, loc).await,
     }
 }
@@ -145,6 +155,25 @@ async fn show_matches(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
 
 async fn show_inbox(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
     let (text, keyboard) = super::inbox::screen(pool, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
+}
+
+async fn show_agent(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
+    let (text, keyboard) = super::agent::screen(pool, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
+}
+
+async fn show_settings(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, role: Role, loc: Locale) -> R {
+    if !can(role, Area::Settings) {
+        return Ok(vec![Reply::text(chat_id, render::not_permitted(loc))]);
+    }
+    let config = super::settings::current_config(staff);
+    let (text, keyboard) = super::settings::screen(pool, &config, loc).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
+}
+
+async fn show_export(_pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
+    let (text, keyboard) = super::export::warning(loc);
     Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
 }
 
@@ -287,6 +316,15 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             }
             if area == Area::Inbox {
                 let (text, keyboard) = super::inbox::screen(pool, loc).await;
+                return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
+            }
+            if area == Area::Agent {
+                let (text, keyboard) = super::agent::screen(pool, loc).await;
+                return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
+            }
+            if area == Area::Settings {
+                let config = super::settings::current_config(staff);
+                let (text, keyboard) = super::settings::screen(pool, &config, loc).await;
                 return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
             }
             if !area.built() {
@@ -678,6 +716,157 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             out.extend(super::inbox::open_event(pool, id, chat_id, loc).await);
             Ok(out)
         }
+        ["ag", "runs", page] | ["ag", "sched", page] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let page = page.parse::<usize>().unwrap_or(0);
+            let (text, keyboard) = if parts[1] == "runs" {
+                super::agent::runs(pool, page, loc).await
+            } else {
+                super::agent::scheduled(pool, page, loc).await
+            };
+            let reply = match cb.message.as_ref().map(|m| m.message_id) {
+                Some(id) => Reply::Edit { chat_id, message_id: id, text, keyboard: Some(keyboard) },
+                None => Reply::with_keyboard(chat_id, text, keyboard),
+            };
+            Ok(vec![toast(&cb.id, None), reply])
+        }
+        ["ag", "run", id] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let text = super::agent::run_detail(pool, id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+        }
+        ["ag", "props"] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::agent::proposals(pool, chat_id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ag", action @ ("pa" | "pr"), token] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::agent::decide(pool, token, *action == "pa", chat_id, loc).await);
+            Ok(out)
+        }
+        ["ag", "veto", id] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::agent::veto_step(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ag", "runnow", profile_id] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::agent::run_now(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ag", "undoall", profile_id] => {
+            if !can(role, Area::Agent) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::agent::undo_all_intake(pool, profile_id, chat_id, loc).await);
+            Ok(out)
+        }
+        ["ag", action @ ("pause" | "resume" | "lvl" | "bud")] => {
+            if !can(role, Area::Settings) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            match *action {
+                "pause" => out.extend(super::agent::pause(pool, chat_id, loc).await),
+                "resume" => out.extend(super::agent::resume(pool, chat_id, loc).await),
+                "lvl" => out.push(Reply::with_keyboard(chat_id, loc.pick("Choose a level.", "یک سطح انتخاب کنید.").to_string(), super::agent::level_picker(loc))),
+                _ => {
+                    let config = super::settings::current_config(staff);
+                    let (text, keyboard) = super::agent::budgets(&config, loc);
+                    out.push(Reply::with_keyboard(chat_id, text, keyboard));
+                }
+            }
+            Ok(out)
+        }
+        ["ag", "setlvl", level] => {
+            if !can(role, Area::Settings) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let value = serde_json::Value::String(level.to_string());
+            let mut out = vec![toast(&cb.id, None)];
+            match super::settings::save_override(pool, staff, chat_id, "autonomy.level", value).await {
+                Ok(_) => out.push(Reply::text(chat_id, loc.pick("Level saved.", "سطح ذخیره شد.").to_string())),
+                Err(error) => out.push(Reply::text(chat_id, render::failed(loc, &error))),
+            }
+            Ok(out)
+        }
+        ["ag", "bud", key] => {
+            if !can(role, Area::Settings) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "budget_edit", "key": key}))).await.map_err(err)?;
+            let text = match loc {
+                Locale::En => format!("Send the new value for {key}."),
+                Locale::Fa => format!("مقدار تازه برای {key} را بفرستید."),
+            };
+            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+        }
+        ["st", ..] => {
+            if !can(role, Area::Settings) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            match super::settings::handle_callback(pool, staff, chat_id, loc, &parts).await {
+                Some(replies) => out.extend(replies),
+                None => out.push(Reply::text(chat_id, render::stale_button(loc))),
+            }
+            Ok(out)
+        }
+        ["cf", action] => {
+            if !can(role, Area::Settings) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::settings::set_consent(pool, chat_id, *action == "ok", loc).await);
+            Ok(out)
+        }
+        ["ex", "warn"] => {
+            let (text, keyboard) = super::export::warning(loc);
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ex", "ok", which] => {
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::export::send(pool, chat_id, which, loc).await);
+            Ok(out)
+        }
+        ["qn", "a", token] => {
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::questionnaires::assign(pool, token, chat_id, loc).await);
+            Ok(out)
+        }
+        ["qn", "as", profile_id] => {
+            let (text, keyboard) = super::questionnaires::assign_list(pool, profile_id, chat_id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["qn", "r", profile_id] => {
+            let (text, keyboard) = super::questionnaires::responses(pool, profile_id, chat_id, loc).await;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["qn", "s", id] => {
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(super::questionnaires::scores(pool, id, chat_id, loc).await);
+            Ok(out)
+        }
         _ => {
             let area = match parts.as_slice() {
                 ["pr", "sugv", ..] | ["pr", "suge", ..] => Area::Intake,
@@ -749,6 +938,86 @@ pub fn phase_one_tokens() -> Vec<String> {
     ];
     for action in ["status", "pause", "resume", "spend", "digest", "reload", "doctor"] {
         tokens.push(token(format!("ops:{action}")));
+    }
+    // Phase 5: agent, settings, advanced config, export and questionnaire callbacks.
+    for data in [
+        "ag:runs:0",
+        "ag:sched:0",
+        "ag:run:1234",
+        "ag:props",
+        "ag:pa:abcdef123456",
+        "ag:pr:abcdef123456",
+        "ag:veto:1234",
+        "ag:runnow:0123456789abcdef",
+        "ag:undoall:0123456789abcdef",
+        "ag:pause",
+        "ag:resume",
+        "ag:lvl",
+        "ag:bud",
+        "ag:setlvl:l4",
+        "ag:bud:model_calls_per_day",
+        "st:home",
+        "st:ai",
+        "st:ai:prov",
+        "st:ai:setp:openai",
+        "st:ai:model",
+        "st:ai:setm:0",
+        "st:ai:typem",
+        "st:ai:url",
+        "st:ai:key",
+        "st:ai:keyclear",
+        "st:ai:keyclearok",
+        "st:ai:test",
+        "st:consent",
+        "st:consent:ok",
+        "st:consent:no",
+        "st:presets",
+        "st:preset:new",
+        "st:preset:del:0123456789abcdef",
+        "st:pf:done",
+        "st:pf:0",
+        "st:sharing",
+        "st:share:name",
+        "st:share:0",
+        "st:reg",
+        "st:reg:open",
+        "st:reg:close",
+        "st:reg:cap",
+        "st:block",
+        "st:block:add",
+        "st:block:un:123456789",
+        "st:intake",
+        "st:intake:toggle",
+        "st:intake:reset",
+        "st:intake:concurrency",
+        "st:adv",
+        "st:adv:rs",
+        "st:adv:rs:1",
+        "st:adv:rsd:0123456789abcdef",
+        "st:adv:rsa:0123456789abcdef:1",
+        "st:adv:sc",
+        "st:adv:scd:0123456789abcdef",
+        "st:adv:sca:0123456789abcdef:0",
+        "st:adv:q",
+        "st:adv:qd:0123456789abcdef",
+        "st:adv:qa:0123456789abcdef:1",
+        "st:adv:f",
+        "st:adv:fd",
+        "st:adv:up",
+        "st:adv:up:rs",
+        "st:adv:upok:0123456789abcdef",
+        "cf:ok",
+        "cf:no",
+        "ex:warn",
+        "ex:ok:outcomes",
+        "ex:ok:exposure",
+        "ex:ok:readiness",
+        "qn:a:0123456789abcdef",
+        "qn:as:0123456789abcdef",
+        "qn:r:0123456789abcdef",
+        "qn:s:1234",
+    ] {
+        tokens.push(token(data));
     }
     tokens
 }

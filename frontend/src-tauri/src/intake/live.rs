@@ -130,15 +130,40 @@ async fn accumulate(pool: &SqlitePool, cfg: &SegmentConfig, unit: &Unit, chat_id
 
 /// Collect one message staff forwarded to the staff bot. Returns receipt replies to send or edit.
 pub async fn collect_staff_message(pool: &SqlitePool, chat_id: i64, msg: &Message) -> Result<Vec<Reply>, String> {
+    collect_staff_message_with(pool, chat_id, msg, None, None).await
+}
+
+/// Like [`collect_staff_message`], with the `[intake]` windows supplied by the caller.
+pub async fn collect_staff_message_with(
+    pool: &SqlitePool,
+    chat_id: i64,
+    msg: &Message,
+    bundle_window_secs: Option<i64>,
+    quiet_secs: Option<i64>,
+) -> Result<Vec<Reply>, String> {
     let Some(unit) = unit_of(msg) else { return Ok(vec![]) };
-    let cfg = SegmentConfig::new(SourceKind::Forward, chat_id);
+    let mut cfg = SegmentConfig::new(SourceKind::Forward, chat_id);
+    if let Some(window) = bundle_window_secs {
+        cfg.bundle_window_secs = window;
+    }
+    if let Some(quiet) = quiet_secs {
+        cfg.bundle_quiet_secs = quiet;
+    }
     collect(pool, &cfg, chat_id, &unit).await
 }
 
 /// Collect one post in an allowlisted channel.
 pub async fn collect_channel_post(pool: &SqlitePool, channel_id: i64, msg: &Message) -> Result<Vec<Reply>, String> {
+    collect_channel_post_with(pool, channel_id, msg, None).await
+}
+
+/// Like [`collect_channel_post`], with the `[intake]` bundle window supplied by the caller.
+pub async fn collect_channel_post_with(pool: &SqlitePool, channel_id: i64, msg: &Message, bundle_window_secs: Option<i64>) -> Result<Vec<Reply>, String> {
     let Some(unit) = unit_of(msg) else { return Ok(vec![]) };
-    let cfg = SegmentConfig::new(SourceKind::Channel, channel_id).with_channel(channel_id);
+    let mut cfg = SegmentConfig::new(SourceKind::Channel, channel_id).with_channel(channel_id);
+    if let Some(window) = bundle_window_secs {
+        cfg.bundle_window_secs = window;
+    }
     collect(pool, &cfg, channel_id, &unit).await
 }
 
@@ -155,7 +180,7 @@ pub async fn handle_channel_post(
     if !staff.intake_channels().contains(&msg.chat.id) {
         return Ok(vec![]);
     }
-    collect_channel_post(pool, msg.chat.id, msg).await
+    collect_channel_post_with(pool, msg.chat.id, msg, Some(staff.intake_bundle_window_secs())).await
 }
 
 async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Unit) -> Result<Vec<Reply>, String> {
