@@ -323,7 +323,7 @@ pub async fn presets_screen(pool: &SqlitePool, loc: Locale) -> (String, Keyboard
 
 pub async fn start_preset(pool: &SqlitePool, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "preset_name"}))).await;
-    vec![Reply::text(chat_id, loc.pick("Send a name for the preset.", "یک نام برای پیش‌تنظیم بفرستید.").to_string())]
+    vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send a name for the preset.", "یک نام برای پیش‌تنظیم بفرستید."))]
 }
 
 pub async fn preset_name_text(pool: &SqlitePool, chat_id: i64, loc: Locale, text: &str) -> Vec<Reply> {
@@ -787,15 +787,15 @@ pub async fn handle_callback(
         }
         ["st", "ai", "typem"] => {
             let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "ai_model"}))).await;
-            vec![Reply::text(chat_id, loc.pick("Send the model name.", "نام مدل را بفرستید.").to_string())]
+            vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the model name.", "نام مدل را بفرستید."))]
         }
         ["st", "ai", "url"] => {
             let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "ai_base_url"}))).await;
-            vec![Reply::text(chat_id, loc.pick("Send the base URL.", "نشانی پایه را بفرستید.").to_string())]
+            vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the base URL.", "نشانی پایه را بفرستید."))]
         }
         ["st", "ai", "key"] => {
             let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "set_api_key"}))).await;
-            vec![Reply::text(chat_id, loc.pick("Send the API key. I will delete your message.", "کلید API را بفرستید. پیام شما پاک می‌شود.").to_string())]
+            vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the API key. I will delete your message.", "کلید API را بفرستید. پیام شما پاک می‌شود."))]
         }
         ["st", "ai", "keyclear"] => {
             let text = loc.pick("Clear the stored API key?", "کلید API ذخیره‌شده پاک شود؟").to_string();
@@ -854,7 +854,7 @@ pub async fn handle_callback(
         ["st", "reg", "close"] => set_registration(pool, staff, chat_id, false, loc).await,
         ["st", "reg", "cap"] => {
             let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "reg_cap"}))).await;
-            vec![Reply::text(chat_id, loc.pick("Send the daily registration cap.", "سقف روزانهٔ ثبت‌نام را بفرستید.").to_string())]
+            vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the daily registration cap.", "سقف روزانهٔ ثبت‌نام را بفرستید."))]
         }
         ["st", "block"] => {
             let (text, keyboard) = blocklist_screen(pool, loc).await;
@@ -862,7 +862,7 @@ pub async fn handle_callback(
         }
         ["st", "block", "add"] => {
             let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "block_add"}))).await;
-            vec![Reply::text(chat_id, loc.pick("Send the numeric chat id.", "شناسهٔ عددی گفتگو را بفرستید.").to_string())]
+            vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the numeric chat id.", "شناسهٔ عددی گفتگو را بفرستید."))]
         }
         ["st", "block", "un", id] => match id.parse::<i64>() {
             Ok(id) => unblock(pool, chat_id, id, loc).await,
@@ -880,7 +880,7 @@ pub async fn handle_callback(
                 Locale::En => format!("Send the new value for {key}."),
                 Locale::Fa => format!("مقدار تازه برای {key} را بفرستید."),
             };
-            vec![Reply::text(chat_id, text)]
+            vec![super::render::flow_prompt(chat_id, loc, text)]
         }
         ["st", "adv"] => {
             let (text, keyboard) = super::advanced::screen(loc).await;
@@ -954,7 +954,7 @@ pub async fn handle_callback(
         }
         ["st", "adv", "up", kind] => {
             let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "adv_upload", "kind": kind}))).await;
-            vec![Reply::text(chat_id, loc.pick("Send the .json file.", "فایل .json را بفرستید.").to_string())]
+            vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the .json file.", "فایل .json را بفرستید."))]
         }
         ["st", "adv", "upok", token] => super::advanced::confirm_upload(pool, chat_id, token, loc).await,
         _ => return None,

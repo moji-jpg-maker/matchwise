@@ -63,6 +63,13 @@ async fn name_of(pool: &SqlitePool, id: &str) -> String {
         .unwrap_or_else(|| short(id))
 }
 
+/// «Name A» ↔ «Name B» for naming a match in a prompt.
+async fn pair_label(pool: &SqlitePool, a: &str, b: &str) -> String {
+    let a = esc(&name_of(pool, a).await);
+    let b = esc(&name_of(pool, b).await);
+    format!("«{a}» ↔ «{b}»")
+}
+
 fn interest_label(loc: Locale, interest: Interest) -> String {
     match interest {
         Interest::Unknown => loc.pick("no answer yet", "بدون پاسخ").to_string(),
@@ -385,7 +392,9 @@ pub async fn action(pool: &SqlitePool, token: &str, chat_id: i64, message_id: Op
             if to == MatchStatus::Rejected {
                 let state = json!({"flow":"match_reject","match_id":match_id,"from_status":from_status});
                 let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
-                return vec![Reply::text(chat_id, loc.pick("Send the reason for rejecting this match, or /cancel.", "دلیل رد این تطبیق را بفرستید، یا /cancel را بزنید.").to_string())];
+                let pair = pair_label(pool, &m.profile_a, &m.profile_b).await;
+                let ask = loc.pick("send the reason for rejecting this match", "دلیل رد این تطبیق را بفرستید");
+                return vec![super::render::flow_prompt(chat_id, loc, format!("{pair}: {ask}"))];
             }
             let eligible = MatchRepo::latest_snapshot(pool, &match_id)
                 .await
@@ -396,7 +405,12 @@ pub async fn action(pool: &SqlitePool, token: &str, chat_id: i64, message_id: Op
             if matches!(to, MatchStatus::Recommended | MatchStatus::Approved) && !eligible {
                 let state = json!({"flow":"match_override","match_id":match_id,"from_status":from_status,"to":to.as_str()});
                 let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
-                return vec![Reply::text(chat_id, loc.pick("The rules exclude this pair. Send a short override reason (at least 3 characters), or /cancel.", "قوانین این زوج را کنار گذاشته‌اند. یک دلیل کوتاه برای استثنا (دست‌کم ۳ نویسه) بفرستید، یا /cancel را بزنید.").to_string())];
+                let pair = pair_label(pool, &m.profile_a, &m.profile_b).await;
+                let ask = loc.pick(
+                    "the rules exclude this pair — send a short override reason (at least 3 characters)",
+                    "قوانین این زوج را کنار گذاشته‌اند — یک دلیل کوتاه برای استثنا (دست‌کم ۳ نویسه) بفرستید",
+                );
+                return vec![super::render::flow_prompt(chat_id, loc, format!("{pair}: {ask}"))];
             }
             match transition_match_as(pool, Actor::Matchmaker, &match_id, to, None, None, None, loc).await {
                 Ok(()) => {
@@ -488,7 +502,12 @@ pub async fn handle_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st: &serd
 pub async fn start_hold(pool: &SqlitePool, match_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let state = json!({"flow":"match_hold","match_id":match_id});
     let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
-    vec![Reply::text(chat_id, loc.pick("Send the reason for the hold, or /cancel.", "دلیل انتظار را بفرستید، یا /cancel را بزنید.").to_string())]
+    let pair = match MatchRepo::get(pool, match_id).await.ok().flatten() {
+        Some(m) => pair_label(pool, &m.profile_a, &m.profile_b).await,
+        None => String::new(),
+    };
+    let ask = loc.pick("send the reason for the hold", "دلیل انتظار را بفرستید");
+    vec![super::render::flow_prompt(chat_id, loc, format!("{pair}: {ask}"))]
 }
 
 pub async fn release_hold(pool: &SqlitePool, match_id: &str, chat_id: i64, message_id: Option<i64>, loc: Locale) -> Vec<Reply> {
@@ -514,7 +533,12 @@ pub async fn set_hidden(pool: &SqlitePool, match_id: &str, hidden: bool, chat_id
 pub async fn start_note(pool: &SqlitePool, match_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let state = json!({"flow":"match_note","match_id":match_id});
     let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
-    vec![Reply::text(chat_id, loc.pick("Send the note text, or /cancel.", "متن یادداشت را بفرستید، یا /cancel را بزنید.").to_string())]
+    let pair = match MatchRepo::get(pool, match_id).await.ok().flatten() {
+        Some(m) => pair_label(pool, &m.profile_a, &m.profile_b).await,
+        None => String::new(),
+    };
+    let ask = loc.pick("send the note text", "متن یادداشت را بفرستید");
+    vec![super::render::flow_prompt(chat_id, loc, format!("{pair}: {ask}"))]
 }
 
 pub async fn rescore(pool: &SqlitePool, match_id: &str, chat_id: i64, message_id: Option<i64>, loc: Locale) -> Vec<Reply> {

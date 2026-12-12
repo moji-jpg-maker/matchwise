@@ -33,6 +33,7 @@ struct FakeApi {
     deleted: Mutex<Vec<(i64, i64)>>,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     downloads: Mutex<usize>,
+    fail_edits: Mutex<bool>,
 }
 
 #[async_trait]
@@ -58,6 +59,9 @@ impl TelegramApi for FakeApi {
         Ok(())
     }
     async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, _k: Option<&Keyboard>) -> Result<(), TgError> {
+        if *self.fail_edits.lock().unwrap() {
+            return Err(TgError::BadRequest("message to edit not found".into()));
+        }
         self.edited.lock().unwrap().push((chat_id, message_id, html.to_string()));
         Ok(())
     }
@@ -243,6 +247,22 @@ async fn the_home_menu_edits_in_place_and_callback_data_fits() {
     for token in phase_one_tokens() {
         assert!(token.len() <= MAX_CALLBACK_BYTES, "too long: {token}");
     }
+}
+
+#[tokio::test]
+async fn a_deleted_menu_message_falls_back_to_a_fresh_menu() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(3)]);
+    let ctx = ctx_with(rt);
+    crate::staff::state::set_menu_message(&pool, 3, 55).await.unwrap();
+    *api.fail_edits.lock().unwrap() = true;
+
+    let reply = Reply::Menu { chat_id: 3, message_id: Some(55), text: "menu".into(), keyboard: vec![] };
+    crate::telegram::worker::deliver_reply(&pool, api.as_ref(), &reply, &ctx).await;
+
+    assert_eq!(api.sent.lock().unwrap().len(), 1, "a fresh menu is sent when the stored one is gone");
+    let stored = crate::staff::state::get(&pool, 3).await.unwrap().unwrap();
+    assert_eq!(stored.menu_message_id, Some(101), "the new message id is remembered");
 }
 
 #[tokio::test]
@@ -1895,4 +1915,268 @@ async fn deleting_a_profile_card_erases_photos_queue_rows_and_matches() {
     );
     assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_match_events WHERE match_id = ?", &[&match_id]).await, 0);
     assert!(MmRepository::get_profile(&pool, "erase2b").await.unwrap().is_some(), "the other person is untouched");
+}
+
+// ------------------------------------------------------------------ phase 1: routing, flows and length
+
+fn routed_text(update_id: i64, message_id: i64, chat: i64, text: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {"message_id": message_id, "date": 1000, "from": {"id": chat, "is_bot": false}, "chat": {"id": chat, "type": "private"}, "text": text}
+    }))
+    .unwrap()
+}
+
+fn routed_photo(update_id: i64, message_id: i64, chat: i64, file_id: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {"message_id": message_id, "date": 1000, "from": {"id": chat, "is_bot": false}, "chat": {"id": chat, "type": "private"},
+            "photo": [{"file_id": file_id, "width": 100, "height": 100}]}
+    }))
+    .unwrap()
+}
+
+fn routed_forward(update_id: i64, message_id: i64, chat: i64, text: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {"message_id": message_id, "date": 1000, "from": {"id": chat, "is_bot": false}, "chat": {"id": chat, "type": "private"},
+            "text": text, "forward_origin": {"type": "user", "date": 900}}
+    }))
+    .unwrap()
+}
+
+/// The text of one of the extraction fixtures, so the routing tests use the same template the core tests lock in.
+fn fixture_text(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../matchmaking-core/tests/fixtures/extraction")
+        .join(name);
+    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["text"].as_str().unwrap().to_string()
+}
+
+async fn first_row_photo_count(pool: &SqlitePool) -> usize {
+    let photos: String = sqlx::query_scalar("SELECT photos FROM mm_intake_queue ORDER BY id LIMIT 1").fetch_one(pool).await.unwrap();
+    serde_json::from_str::<Vec<String>>(&photos).unwrap().len()
+}
+
+#[tokio::test]
+async fn typed_text_with_intake_on_searches_and_queues_nothing() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+
+    let replies = handle_update(&pool, &routed_text(1, 10, 1, "Sara"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Profiles"), "typed text runs a search: {}", texts(&replies));
+    assert!(find_button(&replies, "it:add:").is_some(), "the Add-as-new-profile row is offered with intake on");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 0, "no bundle is opened");
+}
+
+#[tokio::test]
+async fn typed_text_with_intake_off_still_searches() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], false);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    let replies = handle_update(&pool, &routed_text(1, 10, 1, "Sara"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Profiles"), "{}", texts(&replies));
+    assert!(find_button(&replies, "it:add:").is_none(), "no Add row when intake is off");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 0);
+}
+
+#[tokio::test]
+async fn template_variants_each_open_exactly_one_bundle() {
+    for name in ["labelled-template-emoji.json", "labelled-template-no-emoji.json", "labelled-template-wrong-emoji.json"] {
+        let pool = test_pool().await;
+        let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+        let ctx = ctx_with(rt);
+        english(&pool, 1).await;
+        let text = fixture_text(name);
+        let replies = handle_update(&pool, &routed_text(1, 10, 1, &text), &ctx).await.unwrap();
+        assert!(replies.iter().any(|r| matches!(r, Reply::Receipt { .. })), "{name} must collect: {replies:?}");
+        assert_eq!(
+            scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue WHERE status='collecting'", &[]).await,
+            1,
+            "{name} opens one bundle",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_photo_before_or_after_the_template_joins_the_same_bundle() {
+    let template = fixture_text("labelled-template-emoji.json");
+
+    // Photo first, then the template: photos-before-text.
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    handle_update(&pool, &routed_photo(1, 20, 1, "ph-before"), &ctx).await.unwrap();
+    handle_update(&pool, &routed_text(2, 21, 1, &template), &ctx).await.unwrap();
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 1, "photo-before joins the template");
+    assert_eq!(first_row_photo_count(&pool).await, 1);
+
+    // Template first, then the photo.
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    handle_update(&pool, &routed_text(1, 22, 1, &template), &ctx).await.unwrap();
+    handle_update(&pool, &routed_photo(2, 23, 1, "ph-after"), &ctx).await.unwrap();
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 1, "the photo joins the template");
+    assert_eq!(first_row_photo_count(&pool).await, 1);
+}
+
+#[tokio::test]
+async fn typed_text_does_not_join_an_open_photo_bundle() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    handle_update(&pool, &routed_photo(1, 30, 1, "ph-1"), &ctx).await.unwrap();
+    let replies = handle_update(&pool, &routed_text(2, 31, 1, "Sara"), &ctx).await.unwrap();
+    assert!(texts(&replies).contains("Profiles"), "typed text runs a search: {}", texts(&replies));
+    let text: String = sqlx::query_scalar("SELECT text FROM mm_intake_queue LIMIT 1").fetch_one(&pool).await.unwrap();
+    assert!(text.trim().is_empty(), "the search did not join the bundle: {text:?}");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 1);
+}
+
+#[tokio::test]
+async fn a_forwarded_short_text_goes_to_intake() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    let replies = handle_update(&pool, &routed_forward(1, 40, 1, "See this profile"), &ctx).await.unwrap();
+    assert!(replies.iter().any(|r| matches!(r, Reply::Receipt { .. })), "{replies:?}");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 1);
+}
+
+#[tokio::test]
+async fn add_as_new_profile_queues_one_bundle_even_when_tapped_twice() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+
+    let replies = handle_update(&pool, &routed_text(1, 50, 1, "Sara the candidate"), &ctx).await.unwrap();
+    let add = find_button(&replies, "it:add:").expect("the Add row");
+    handle_update(&pool, &tap(2, 1, &add), &ctx).await.unwrap();
+    handle_update(&pool, &tap(3, 1, &add), &ctx).await.unwrap();
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue", &[]).await, 1, "exactly one bundle");
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM mm_intake_queue WHERE status='collecting'", &[]).await,
+        1,
+    );
+}
+
+#[tokio::test]
+async fn an_idle_flow_is_cancelled_and_its_text_is_not_delivered() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+    crate::staff::state::set_state(&pool, 1, Some(&json!({"flow": "inbox_reply", "profile_id": "p1"}))).await.unwrap();
+    sqlx::query("UPDATE mm_staff_state SET updated_at=? WHERE chat_id=?")
+        .bind("2020-01-01T00:00:00Z")
+        .bind(1)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let replies = handle_update(&pool, &routed_text(1, 10, 1, "Hello there"), &ctx).await.unwrap();
+    let text = texts(&replies);
+    assert!(text.contains("was cancelled"), "the idle flow is cancelled: {text}");
+    assert!(text.contains("Profiles"), "and the message is routed normally: {text}");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM mm_outbox WHERE profile_id = ?", &["p1"]).await, 0, "nothing reaches the candidate");
+    assert!(
+        crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state).is_none(),
+        "the flow is cleared",
+    );
+}
+
+#[tokio::test]
+async fn flow_cancel_clears_the_flow() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+
+    let replies = handle_update(&pool, &tap(1, 1, "pr:pha:p1"), &ctx).await.unwrap();
+    assert!(find_button(&replies, "flow:cancel").is_some(), "the prompt offers Cancel");
+    assert!(crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state).is_some());
+    handle_update(&pool, &tap(2, 1, "flow:cancel"), &ctx).await.unwrap();
+    assert!(crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state).is_none(), "the flow is cleared");
+}
+
+#[tokio::test]
+async fn flow_prompts_offer_cancel_and_name_their_target() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_person(&pool, "p1", "Sara").await;
+
+    let batch = handle_update(&pool, &msg(1, 1, "/batch"), &ctx).await.unwrap();
+    assert!(find_button(&batch, "flow:cancel").is_some(), "the batch prompt offers Cancel");
+    crate::staff::state::clear_state(&pool, 1).await.unwrap();
+
+    let reply = handle_update(&pool, &tap(2, 1, "ib:rep:p1"), &ctx).await.unwrap();
+    assert!(find_button(&reply, "flow:cancel").is_some(), "the reply prompt offers Cancel");
+    assert!(texts(&reply).contains("Sara"), "the reply prompt names the target: {}", texts(&reply));
+    crate::staff::state::clear_state(&pool, 1).await.unwrap();
+
+    let budget = handle_update(&pool, &tap(3, 1, "ag:bud:model_calls_per_day"), &ctx).await.unwrap();
+    assert!(find_button(&budget, "flow:cancel").is_some(), "the budget prompt offers Cancel");
+}
+
+#[test]
+fn the_generic_error_follows_the_locale() {
+    assert!(crate::telegram::render::generic_error(Locale::Fa).contains("مشکل"));
+    assert!(crate::telegram::render::generic_error(Locale::En).contains("Sorry"));
+}
+
+#[test]
+fn fit_html_cuts_at_a_newline_and_keeps_tags_balanced() {
+    let line = "<b>نام:</b> مقدار\n";
+    let long = line.repeat(600);
+    let out = crate::telegram::render::fit_html(&long, crate::telegram::render::MAX_MESSAGE_CHARS);
+    assert!(out.chars().count() <= 4096, "delivered {} chars", out.chars().count());
+    assert!(out.contains("… (+"), "the truncation is marked");
+    for line in out.lines() {
+        assert_eq!(line.matches("<b>").count(), line.matches("</b>").count(), "{line}");
+    }
+}
+
+#[test]
+fn rendered_lines_open_and_close_tags_on_the_same_line() {
+    for text in [
+        crate::staff::render::home_title(Locale::En),
+        crate::staff::render::home_title(Locale::Fa),
+        crate::staff::render::help(Locale::Fa),
+        crate::staff::render::welcome(Locale::Fa),
+    ] {
+        for line in text.lines() {
+            assert_eq!(line.matches("<b>").count(), line.matches("</b>").count(), "{line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_long_card_is_trimmed_before_it_is_sent() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    let text = "<b>سرفصل</b> مقدار\n".repeat(600);
+    crate::telegram::worker::deliver_reply(&pool, api.as_ref(), &Reply::text(1, text), &ctx).await;
+    let sent = api.sent.lock().unwrap().clone();
+    let last = &sent.last().unwrap().1;
+    assert!(last.chars().count() <= 4096, "delivered {} chars", last.chars().count());
+    assert!(last.contains("… (+"), "the trim is marked: {last}");
 }

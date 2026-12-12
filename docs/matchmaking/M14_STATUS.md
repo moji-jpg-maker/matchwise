@@ -57,11 +57,21 @@ edits in place.
   export. `source_key` is unique so the same post never enters twice whether it arrives live, forwarded or exported;
   `text_hash` is the normalized text so the same person pasted twice is marked `duplicate`. `mm_duplicate_flags`
   records a phone number that already belongs to another profile; both profiles stay active.
-- **Grouping.** `intake/segment.rs` is a pure function shared by all three sources. A captioned album is one unit; a
-  text-bearing unit starts a bundle unless the open bundle has photos but no text yet (photos-before-text); a
-  photo-only unit joins inside the window while there are fewer than ten photos. Text is capped at 64 KB and photos
-  at ten, and the extras are reported. Channel/export bundles close on a 120 s post-date window, live forwards on
-  20 s of quiet. A bundle with no text becomes `orphan`.
+- **Grouping.** `intake/segment.rs` is a pure function used by the export, document and forward-fixture paths (the
+  live collectors in `live.rs` still fold messages one at a time; see the limitation below). Every text-bearing unit
+  is one person; a captioned album is one unit and keeps its own photos. Each run of photo-only units between two
+  people is resolved by evidence, never by "whoever is open": a unit goes to the only person in reach (120 s of post
+  date for channel/export, a 20 s quiet gap for forwards, measured on original post dates); a unit in reach of both
+  is cut at the run's clearly largest gap (at least 3 s and twice the runner-up); where no gap stands out the
+  channel's own layout (photos before or after the profile, inferred from the clear runs and trusted only when one
+  layout explains 90% of at least 5 of them) decides; anything else stays unplaced and becomes an `orphan` photo
+  bundle. An album is never split. Text is capped at 64 KB and photos at ten, and the extras are reported
+  (`dropped_photos`). A bundle with no text becomes `orphan`. `import-channel --dry-run` prints how every photo was
+  placed (by reach, by gap, by layout, unplaced) so the thresholds can be checked on the 200-post sample.
+- **Known limitation (live path).** `live.rs` accumulates one message at a time and still joins a photo to the open
+  row when it is inside the window, so a live channel or forward stream that posts photos *before* the profile text
+  can attach those photos to the previous profile. The export path does not have this problem. Fixing it needs the
+  collector to keep its units and re-segment when a row closes.
 - **Source keys.** Channel content, its forwards and the export share `ch:<-100…id>:<first message id>`; the export's
   bare channel id is normalized to the `-100` form. Other forwards use `fw:<chat>:<message id>`.
 - **Live sources.** While no editor flow is open, a non-command text/photo/image-document from an allowlisted staff
@@ -96,7 +106,10 @@ edits in place.
   mutation is audited with `audit_as_staff`; long ids travel in `mm_staff_handles` so callbacks stay under 64 bytes.
 
 **Verified (unit/integration):** the segmenter fixtures (captioned album, text-then-photos, photos-then-text,
-back-to-back profiles, orphan, >10 photos, the 64 KB cap, export albums by timestamp); the export parser (string and
+back-to-back profiles, orphan, >10 photos, the 64 KB cap, export albums by timestamp, photos-before not taken by the
+previous profile, a run cut at its largest gap, albums never split, ambiguous runs left unplaced, an inferred layout
+applied and a split layout not trusted, forward runs measured on original post dates) and a photos-before export
+through the importer; the export parser (string and
 entity-array text, photo/file, missing file, service message, channel-id normalization); import idempotency and a
 dry run that writes nothing; dedup (a forward of an exported post, the same text, a phone match that flags the pair);
 live accumulation (quiet-window close, receipt edits, non-allowlisted channel ignored, allowlisted post queued, and

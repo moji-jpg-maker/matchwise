@@ -104,6 +104,36 @@ async fn a_dry_run_writes_nothing() {
     assert_eq!(queued_total(&pool).await, 0, "the dry run writes nothing");
 }
 
+#[tokio::test]
+async fn photos_posted_before_their_profile_stay_with_it_through_the_importer() {
+    let pool = test_pool().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Sara, then Reza's photo 50 s later, then Reza 2 s after the photo. Greedy joining gave the photo to Sara.
+    write_export(
+        dir.path(),
+        r#"{
+            "id": 1234567890,
+            "messages": [
+                {"id": 1, "type": "message", "date_unixtime": "1000", "text": "Sara, 30, Tehran"},
+                {"id": 2, "type": "message", "date_unixtime": "1050", "photo": "photos/a.jpg"},
+                {"id": 3, "type": "message", "date_unixtime": "1052", "text": "Reza, 40, Shiraz"}
+            ]
+        }"#,
+    );
+
+    let report = import_channel(&pool, dir.path(), false).await.unwrap();
+    assert_eq!(report.bundles, 2);
+    assert_eq!(report.orphans, 0);
+    assert_eq!(report.association.by_gap, 1, "the photo was placed by the gap before it");
+    assert_eq!(report.association.unplaced, 0);
+
+    let sara = repo::find_by_source_key(&pool, "ch:-1001234567890:1").await.unwrap().unwrap();
+    let reza = repo::find_by_source_key(&pool, "ch:-1001234567890:2").await.unwrap().unwrap();
+    assert!(sara.photos.is_empty(), "Sara must not receive Reza's photo");
+    assert_eq!(reza.photos.len(), 1);
+    assert!(reza.text.starts_with("Reza"));
+}
+
 // ------------------------------------------------------------------ dedup
 
 #[tokio::test]

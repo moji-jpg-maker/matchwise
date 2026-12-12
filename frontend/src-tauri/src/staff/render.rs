@@ -3,6 +3,8 @@
 
 use matchmaking_core::Locale;
 
+use crate::telegram::types::{button, Reply};
+
 use super::access::Area;
 
 pub fn esc(s: &str) -> String {
@@ -155,5 +157,61 @@ pub fn failed(locale: Locale, error: &str) -> String {
     match locale {
         Locale::En => format!("Failed: {}", esc(error)),
         Locale::Fa => format!("ناموفق: {}", esc(error)),
+    }
+}
+
+/// The Cancel button every open flow prompt carries so a half-finished flow is never left behind.
+pub fn cancel_button(locale: Locale) -> crate::telegram::types::InlineButton {
+    button(locale.pick("✖ Cancel", "✖ لغو"), "flow:cancel")
+}
+
+/// A typed-flow prompt: a message that asks for input, with one Cancel button.
+pub fn flow_prompt(chat_id: i64, locale: Locale, text: impl Into<String>) -> Reply {
+    Reply::Send { chat_id, text: text.into(), keyboard: Some(vec![vec![cancel_button(locale)]]) }
+}
+
+/// Append the Cancel button to a prompt that already carries an inline keyboard.
+pub fn with_cancel(reply: Reply, locale: Locale) -> Reply {
+    match reply {
+        Reply::Send { chat_id, text, mut keyboard } => {
+            keyboard.get_or_insert_with(Vec::new).push(vec![cancel_button(locale)]);
+            Reply::Send { chat_id, text, keyboard }
+        }
+        other => other,
+    }
+}
+
+/// A short, localized label for an open flow, used when an idle one is cancelled.
+pub fn flow_label(locale: Locale, flow: &str) -> String {
+    let (en, fa) = match flow {
+        "inbox_reply" => ("replying to a candidate", "پاسخ به یک داوطلب"),
+        "inbox_request_info" => ("asking a candidate for information", "درخواست اطلاعات از یک داوطلب"),
+        "match_reject" => ("rejecting a match", "رد یک تطبیق"),
+        "match_override" => ("overriding a match", "استثنا در یک تطبیق"),
+        "match_hold" => ("putting a match on hold", "نگه‌داشتن یک تطبیق"),
+        "match_note" => ("adding a match note", "افزودن یادداشت تطبیق"),
+        "profile_edit" => ("editing a profile", "ویرایش یک پروفایل"),
+        "profile_photo_add" => ("adding a photo", "افزودن یک عکس"),
+        "leftover_edit" => ("editing a suggestion", "ویرایش یک پیشنهاد"),
+        "batch_upload" => ("uploading a file", "بارگذاری یک فایل"),
+        "adv_upload" => ("uploading a configuration file", "بارگذاری یک فایل تنظیمات"),
+        "set_api_key" => ("setting the API key", "تنظیم کلید API"),
+        "ai_base_url" => ("setting the base URL", "تنظیم نشانی پایه"),
+        "ai_model" => ("setting the model", "تنظیم مدل"),
+        "reg_cap" => ("setting the registration cap", "تنظیم سقف ثبت‌نام"),
+        "block_add" => ("adding a blocked chat", "افزودن یک گفتگوی مسدود"),
+        "intake_edit" => ("editing an intake setting", "ویرایش یک تنظیم ورودی"),
+        "budget_edit" => ("editing a budget", "ویرایش یک بودجه"),
+        "preset_name" => ("naming a preset", "نام‌گذاری یک پیش‌تنظیم"),
+        _ => ("a previous action", "یک کار پیشین"),
+    };
+    locale.pick(en, fa).to_string()
+}
+
+/// The notice shown when a flow was idle long enough to be cleared.
+pub fn flow_expired(locale: Locale, label: &str) -> String {
+    match locale {
+        Locale::En => format!("Your earlier “{label}” was cancelled."),
+        Locale::Fa => format!("کار پیشین «{label}» لغو شد."),
     }
 }

@@ -64,7 +64,7 @@ pub use ai::{
     output_constraint, profile_text_for_ai, slim_extraction_prompt, slim_extraction_prompt_for, AiFact, Claim, Contradiction, Extraction, ExtractionConstraint,
     FieldSuggestion, PairAnalysis, PreferenceSuggestion, SuggestionSource,
 };
-pub use extract_rules::{extract_with_rules, RuleExtraction};
+pub use extract_rules::{extract_with_rules, labelled_field_count, RuleExtraction};
 pub use export::{header as export_header, to_csv as rows_to_csv, ExportRow, RANKING_MINIMUM};
 pub use ranking::{classify as classify_outcome, compare, ComparisonRow, OrderingResult, Progress, RankingComparison};
 pub use questionnaire::{

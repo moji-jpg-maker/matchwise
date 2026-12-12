@@ -172,6 +172,17 @@ pub async fn open_collecting(pool: &SqlitePool, source_kind: SourceKind, chat_id
     row.as_ref().map(row_to_queue).transpose().map_err(|e| e.to_string())
 }
 
+/// A queue row with this source key, whatever its status. Keeps a repeated "Add as new profile" idempotent.
+pub async fn find_by_source_key(pool: &SqlitePool, key: &str) -> Result<Option<QueueRow>, String> {
+    let row = sqlx::query(&format!("SELECT {COLS} FROM mm_intake_queue WHERE org_id=? AND source_key=?"))
+        .bind(ORG)
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    row.as_ref().map(row_to_queue).transpose().map_err(|e| e.to_string())
+}
+
 /// Start a new collecting row. Returns its id.
 pub async fn insert_collecting(
     pool: &SqlitePool,

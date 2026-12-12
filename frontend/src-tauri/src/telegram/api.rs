@@ -1,6 +1,7 @@
 //! Talking to Telegram. The bot logic never touches the network: it depends on [`TelegramApi`], which has an
 //! HTTP implementation for production and is trivially replaced in tests.
 
+use super::render::fit_html;
 use super::types::{Keyboard, Reply, Update};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -118,17 +119,21 @@ pub trait TelegramApi: Send + Sync {
 /// Perform one reply. Errors for purely cosmetic actions (a toast, button clean-up) are ignored by the caller.
 pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
     match reply {
-        Reply::Send { chat_id, text, keyboard } => api.send_message(*chat_id, text, keyboard.as_ref()).await.map(|_| ()),
+        Reply::Send { chat_id, text, keyboard } => {
+            api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), keyboard.as_ref()).await.map(|_| ())
+        }
         Reply::RequestContact { chat_id, text, button_text } => api.send_contact_request(*chat_id, text, button_text).await.map(|_| ()),
         Reply::RemoveKeyboard { chat_id, text } => api.send_remove_keyboard(*chat_id, text).await.map(|_| ()),
         Reply::AnswerCallback { id, text } => api.answer_callback(id, text.as_deref()).await,
         Reply::EditMarkup { chat_id, message_id, keyboard } => api.edit_markup(*chat_id, *message_id, keyboard.as_ref()).await,
-        Reply::Edit { chat_id, message_id, text, keyboard } => api.edit_message_text(*chat_id, *message_id, text, keyboard.as_ref()).await,
+        Reply::Edit { chat_id, message_id, text, keyboard } => {
+            api.edit_message_text(*chat_id, *message_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), keyboard.as_ref()).await
+        }
         Reply::Delete { chat_id, message_id } => api.delete_message(*chat_id, *message_id).await,
         Reply::Document { chat_id, bytes, filename, caption } => api.send_document(*chat_id, bytes.clone(), filename, caption).await,
         Reply::Menu { chat_id, message_id, text, keyboard } => match message_id {
-            Some(id) => api.edit_message_text(*chat_id, *id, text, Some(keyboard)).await,
-            None => api.send_message(*chat_id, text, Some(keyboard)).await.map(|_| ()),
+            Some(id) => api.edit_message_text(*chat_id, *id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), Some(keyboard)).await,
+            None => api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), Some(keyboard)).await.map(|_| ()),
         },
         // Photos are resolved by the worker, which has the local store; nothing to do here.
         Reply::SendPhotos { .. } => Ok(()),
@@ -137,7 +142,7 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
         // Batch summaries are delivered by the worker so it can point every row at the message; nothing to do here.
         Reply::BatchReceipt { .. } => Ok(()),
         // Ephemeral messages are delivered by the worker so it can record them for the sweeper.
-        Reply::Ephemeral { chat_id, text, .. } => api.send_message(*chat_id, text, None).await.map(|_| ()),
+        Reply::Ephemeral { chat_id, text, .. } => api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), None).await.map(|_| ()),
     }
 }
 

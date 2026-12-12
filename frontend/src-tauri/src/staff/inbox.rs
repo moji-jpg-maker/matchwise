@@ -194,7 +194,12 @@ pub async fn resolve_thread(pool: &SqlitePool, profile_id: &str, chat_id: i64, l
 pub async fn start_reply(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let state = serde_json::json!({"flow":"inbox_reply","profile_id":profile_id});
     let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
-    vec![Reply::text(chat_id, loc.pick("Send the reply, or /cancel.", "پاسخ را بفرستید، یا /cancel را بزنید.").to_string())]
+    let name = esc(&name_of(pool, profile_id).await);
+    let text = match loc {
+        Locale::En => format!("Reply to «{name}»: send your message"),
+        Locale::Fa => format!("پاسخ به «{name}»: پیام خود را بفرستید"),
+    };
+    vec![super::render::flow_prompt(chat_id, loc, text)]
 }
 
 async fn requestable_fields(pool: &SqlitePool, profile_id: &str) -> Vec<(String, String)> {
@@ -258,7 +263,12 @@ pub async fn start_request_info(pool: &SqlitePool, token: &str, chat_id: i64, lo
     };
     let state = serde_json::json!({"flow":"inbox_request_info","profile_id":profile_id,"field":field});
     let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
-    vec![Reply::text(chat_id, loc.pick("Send the question, or /cancel.", "پرسش را بفرستید، یا /cancel را بزنید.").to_string())]
+    let name = esc(&name_of(pool, profile_id).await);
+    let text = match loc {
+        Locale::En => format!("Ask «{name}» for information: send your question"),
+        Locale::Fa => format!("درخواست اطلاعات از «{name}»: پرسش خود را بفرستید"),
+    };
+    vec![super::render::flow_prompt(chat_id, loc, text)]
 }
 
 pub async fn handle_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st: &serde_json::Value, text: &str) -> Vec<Reply> {
@@ -269,7 +279,13 @@ pub async fn handle_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st: &serd
             Ok(()) => {
                 MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_inbox_reply", "profile", &profile_id, None, chat_id).await;
                 let _ = super::state::clear_state(pool, chat_id).await;
-                vec![Reply::text(chat_id, loc.pick("Reply sent.", "پاسخ فرستاده شد.").to_string())]
+                let name = esc(&name_of(pool, &profile_id).await);
+                let text = match loc {
+                    Locale::En => format!("Sent to «{name}» ✓"),
+                    Locale::Fa => format!("برای «{name}» فرستاده شد ✓"),
+                };
+                let keyboard = vec![vec![button(loc.pick("Back to thread", "بازگشت به گفتگو"), format!("ib:t:{profile_id}"))]];
+                vec![Reply::with_keyboard(chat_id, text, keyboard)]
             }
             Err(error) => vec![Reply::text(chat_id, failed(loc, &error))],
         },

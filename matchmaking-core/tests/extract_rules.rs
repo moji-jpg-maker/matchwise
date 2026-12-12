@@ -277,7 +277,11 @@ fn twenty_thousand_characters_are_read_quickly() {
 #[derive(serde::Deserialize)]
 struct Sample {
     text: String,
+    #[serde(default)]
     expected: BTreeMap<String, serde_json::Value>,
+    /// Marks the fixtures used to exercise [`labelled_field_count`]; they carry no extraction expectations.
+    #[serde(default)]
+    labelled: bool,
 }
 
 #[test]
@@ -290,6 +294,9 @@ fn golden_corpus_precision_and_recall() {
     assert!(files.len() >= 30, "corpus too small: {}", files.len());
     for path in files {
         let sample: Sample = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if sample.labelled {
+            continue;
+        }
         let out = extract_with_rules(&reg, &sample.text, None, &Profile::new("x"));
         expected_total += sample.expected.len();
         for suggestion in out.suggestions {
@@ -314,6 +321,26 @@ fn value_matches(want: &serde_json::Value, got: &serde_json::Value) -> bool {
         (Some(a), Some(b)) => (a - b).abs() < 1e-6,
         _ => false,
     }
+}
+
+#[test]
+fn labelled_field_count_reads_plain_labels_not_emoji_or_decoration() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extraction");
+    let reg = default_registry();
+    let read = |name: &str| -> Sample {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+    };
+    let base = read("labelled-template-emoji.json");
+    let base_count = labelled_field_count(&reg, &base.text);
+    assert!(base_count >= 15, "the template names {base_count} distinct fields");
+    // Emoji, numbering and decoration are thrown away: only the label shape and the cleaned label survive.
+    for name in ["labelled-template-no-emoji.json", "labelled-template-wrong-emoji.json", "labelled-template-numbered.json"] {
+        let sample = read(name);
+        assert_eq!(labelled_field_count(&reg, &sample.text), base_count, "{name} must count the same fields");
+    }
+    // Ordinary text names no labelled field even when it contains a field word.
+    let plain = read("labelled-plain-no-labels.json");
+    assert_eq!(labelled_field_count(&reg, &plain.text), 0, "plain text must not look like a template");
 }
 
 #[test]

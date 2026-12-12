@@ -232,13 +232,41 @@ pub async fn find_query(pool: &SqlitePool, token: &str) -> Option<String> {
         .flatten()
 }
 
-/// Show the search results, creating the handle the page buttons need.
-pub async fn find_screen(pool: &SqlitePool, query: &str, page: usize, chat_id: i64, locale: Locale) -> (String, Keyboard) {
-    let token = find_handle(pool, query, chat_id).await.ok();
-    find(pool, query, page, token.as_deref(), locale).await
+/// Store a typed search text behind a short handle so "Add as new profile" can enqueue it later.
+pub async fn store_intake_text(pool: &SqlitePool, chat_id: i64, message_id: i64, text: &str) -> Result<String, String> {
+    let token = format!("t{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let target = serde_json::json!({"message_id": message_id, "text": text}).to_string();
+    sqlx::query("INSERT INTO mm_staff_handles (token, kind, target_id, chat_id, created_at) VALUES (?, 'intake_text', ?, ?, ?)")
+        .bind(&token)
+        .bind(&target)
+        .bind(chat_id)
+        .bind(Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(token)
 }
 
-pub async fn find(pool: &SqlitePool, query: &str, page: usize, nav_token: Option<&str>, locale: Locale) -> (String, Keyboard) {
+/// The message id and text behind an `intake_text` handle, for the "Add as new profile" tap.
+pub async fn take_intake_text(pool: &SqlitePool, token: &str) -> Option<(i64, String)> {
+    let target: Option<String> = sqlx::query_scalar("SELECT target_id FROM mm_staff_handles WHERE token=? AND kind='intake_text'")
+        .bind(token)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    let value: serde_json::Value = serde_json::from_str(&target?).ok()?;
+    Some((value.get("message_id")?.as_i64()?, value.get("text")?.as_str()?.to_string()))
+}
+
+/// Show the search results, creating the handle the page buttons need. When `add_new` carries an intake handle the
+/// results gain an "Add as new profile" row.
+pub async fn find_screen(pool: &SqlitePool, query: &str, page: usize, chat_id: i64, locale: Locale, add_new: Option<&str>) -> (String, Keyboard) {
+    let token = find_handle(pool, query, chat_id).await.ok();
+    find(pool, query, page, token.as_deref(), locale, add_new).await
+}
+
+pub async fn find(pool: &SqlitePool, query: &str, page: usize, nav_token: Option<&str>, locale: Locale, add_new: Option<&str>) -> (String, Keyboard) {
     let profiles = MmRepository::list_profiles(pool, false).await.unwrap_or_default();
     let hits: Vec<&StoredProfile> = profiles.iter().filter(|p| matches(p, query)).collect();
     let per_page = 8;
@@ -267,6 +295,12 @@ pub async fn find(pool: &SqlitePool, query: &str, page: usize, nav_token: Option
         if !nav.is_empty() {
             rows.push(nav);
         }
+    }
+    if let Some(token) = add_new {
+        rows.push(vec![button(
+            locale.pick("➕ Add as new profile", "➕ افزودن به‌عنوان پروفایل تازه"),
+            format!("it:add:{token}"),
+        )]);
     }
     rows.push(back(locale));
     (text, rows)

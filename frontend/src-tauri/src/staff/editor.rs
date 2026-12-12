@@ -80,7 +80,7 @@ pub(crate) async fn ask_field(pool: &SqlitePool, token: &str, chat_id: i64, loc:
         .await
         .map_err(|e| e.to_string())?;
     let reply = fields::ask_field_opts(chat_id, loc, &def, &[], None, false, false, None, false, &|d| format!("pf:{d}"));
-    Ok(vec![reply])
+    Ok(vec![super::render::with_cancel(reply, loc)])
 }
 
 /// A `pf:` button: a choice, a bool, a multi-choice toggle, "done", "not applicable", or "skip".
@@ -109,7 +109,7 @@ pub(crate) async fn field_callback(pool: &SqlitePool, chat_id: i64, loc: Locale,
                 }
                 let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_edit", "profile_id": profile_id, "field": field, "multi": selected}))).await;
                 let reply = fields::ask_field_opts(chat_id, loc, &def, &selected, None, false, false, None, false, &|d| format!("pf:{d}"));
-                return vec![reply];
+                return vec![super::render::with_cancel(reply, loc)];
             }
             None
         }
@@ -120,7 +120,7 @@ pub(crate) async fn field_callback(pool: &SqlitePool, chat_id: i64, loc: Locale,
         _ => None,
     };
     let Some(value) = value else {
-        return vec![Reply::text(chat_id, loc.pick("Use the buttons, or send /cancel.", "از دکمه‌ها استفاده کنید یا /cancel را بفرستید.").to_string())];
+        return vec![super::render::with_cancel(Reply::text(chat_id, loc.pick("Use the buttons.", "از دکمه‌ها استفاده کنید.").to_string()), loc)];
     };
     save_value(pool, &profile_id, &field, value, chat_id, loc).await
 }
@@ -135,7 +135,10 @@ pub(crate) async fn field_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st:
         return vec![Reply::text(chat_id, super::render::stale_button(loc))];
     };
     let Some(value) = fields::parse_typed(&def, text) else {
-        return vec![fields::ask_field_opts(chat_id, loc, &def, &[], None, false, false, Some(loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()), false, &|d| format!("pf:{d}"))];
+        return vec![super::render::with_cancel(
+            fields::ask_field_opts(chat_id, loc, &def, &[], None, false, false, Some(loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()), false, &|d| format!("pf:{d}")),
+            loc,
+        )];
     };
     save_value(pool, &profile_id, &field, value, chat_id, loc).await
 }
@@ -197,7 +200,7 @@ pub(crate) async fn delete_profile(pool: &SqlitePool, ctx: &Ctx, profile_id: &st
     match crate::mm::erase::erase_profile(pool, &ctx.store, profile_id).await {
         Ok(n) if n > 0 => {
             MmRepository::audit_as_staff(pool, Actor::Operator, "staff_delete_profile", "profile", profile_id, None, chat_id).await;
-            let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc).await;
+            let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc, None).await;
             vec![Reply::with_keyboard(chat_id, text, keyboard)]
         }
         Ok(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
@@ -229,8 +232,8 @@ pub(crate) async fn photos(pool: &SqlitePool, profile_id: &str, chat_id: i64, lo
 
 pub(crate) async fn start_photo_add(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_photo_add", "profile_id": profile_id}))).await;
-    let text = loc.pick("Send the photo you want to add, or /cancel.", "عکسی را که می‌خواهید بیفزایید بفرستید یا /cancel را بزنید.").to_string();
-    vec![Reply::text(chat_id, text)]
+    let text = loc.pick("Send the photo you want to add.", "عکسی را که می‌خواهید بیفزایید بفرستید.").to_string();
+    vec![super::render::flow_prompt(chat_id, loc, text)]
 }
 
 pub(crate) async fn delete_photo(pool: &SqlitePool, ctx: &Ctx, token: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
@@ -431,7 +434,7 @@ pub(crate) async fn start_leftover_edit(pool: &SqlitePool, id: i64, chat_id: i64
         Locale::En => format!("Send the value to store for <b>{}</b>.", esc(&sug.field)),
         Locale::Fa => format!("مقدار ذخیره‌شدنی برای <b>{}</b> را بفرستید.", esc(&sug.field)),
     };
-    vec![Reply::text(chat_id, text)]
+    vec![super::render::flow_prompt(chat_id, loc, text)]
 }
 
 pub(crate) async fn leftover_edit_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st: &serde_json::Value, text: &str) -> Vec<Reply> {
@@ -470,7 +473,7 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
     match flow {
         "profile_edit" => match msg.text.as_deref() {
             Some(text) => field_text(pool, chat_id, loc, st, text).await,
-            None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the value as text.", "مقدار را به‌صورت متن بفرستید."))],
         },
         "profile_photo_add" => add_photo(pool, ctx, chat_id, loc, st, msg).await,
         "batch_upload" => match msg.document {
@@ -478,29 +481,23 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
                 let _ = super::state::clear_state(pool, chat_id).await;
                 super::batch::handle(pool, ctx, chat_id, loc, msg).await
             }
-            None => vec![Reply::text(
-                chat_id,
-                loc.pick("Send a .txt or .json file, or /cancel.", "یک فایل .txt یا .json بفرستید یا /cancel را بزنید.").to_string(),
-            )],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send a .txt or .json file.", "یک فایل .txt یا .json بفرستید."))],
         },
         "leftover_edit" => match msg.text.as_deref() {
             Some(text) => leftover_edit_text(pool, chat_id, loc, st, text).await,
-            None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the value as text.", "مقدار را به‌صورت متن بفرستید."))],
         },
         "match_reject" | "match_override" | "match_hold" | "match_note" => match msg.text.as_deref() {
             Some(text) => super::matches::handle_text(pool, chat_id, loc, st, text).await,
-            None => vec![Reply::text(chat_id, loc.pick("Send the text, or /cancel.", "متن را بفرستید، یا /cancel را بزنید.").to_string())],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the text.", "متن را بفرستید."))],
         },
         "inbox_reply" | "inbox_request_info" => match msg.text.as_deref() {
             Some(text) => super::inbox::handle_text(pool, chat_id, loc, st, text).await,
-            None => vec![Reply::text(chat_id, loc.pick("Send the text, or /cancel.", "متن را بفرستید، یا /cancel را بزنید.").to_string())],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the text.", "متن را بفرستید."))],
         },
         "adv_upload" => match msg.document {
             Some(_) => super::advanced::handle_document(pool, ctx, chat_id, loc, st, msg).await,
-            None => vec![Reply::text(
-                chat_id,
-                loc.pick("Send a .json file, or /cancel.", "یک فایل .json بفرستید یا /cancel را بزنید.").to_string(),
-            )],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send a .json file.", "یک فایل .json بفرستید."))],
         },
         _ if super::settings::is_settings_flow(st) => match msg.text.as_deref() {
             Some(text) => match ctx.staff.as_ref() {
@@ -513,7 +510,7 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
                 },
                 None => vec![Reply::text(chat_id, super::render::stale_button(loc))],
             },
-            None => vec![Reply::text(chat_id, loc.pick("Send the value as text, or /cancel.", "مقدار را به‌صورت متن بفرستید یا /cancel را بزنید.").to_string())],
+            None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the value as text.", "مقدار را به‌صورت متن بفرستید."))],
         },
         _ => {
             let _ = super::state::clear_state(pool, chat_id).await;

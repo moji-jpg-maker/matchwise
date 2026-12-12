@@ -428,7 +428,10 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         Ok(r) => r,
         Err(e) => {
             log::error!("Telegram update failed: {e}");
-            chat.map(|c| vec![Reply::text(c, "Sorry, something went wrong on my side. Please try again in a moment.")]).unwrap_or_default()
+            match chat {
+                Some(c) => vec![Reply::text(c, render::generic_error(error_locale(pool, ctx, c).await))],
+                None => vec![],
+            }
         }
     };
     repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
@@ -438,14 +441,36 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     Ok(())
 }
 
+/// The locale to answer a failed update in, best-effort: the staff chat's stored locale, else the candidate link's,
+/// else Persian.
+async fn error_locale(pool: &SqlitePool, ctx: &Ctx, chat: i64) -> Locale {
+    if ctx.bot == repo::Bot::Staff {
+        if let Ok(loc) = crate::staff::state::locale(pool, chat).await {
+            return loc;
+        }
+    } else if let Ok(Some(link)) = repo::link_by_chat(pool, chat).await {
+        return link.locale;
+    }
+    Locale::Fa
+}
+
 pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
     if let Reply::Menu { chat_id, message_id, text, keyboard } = reply {
+        let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
         if let Some(id) = message_id {
-            if let Err(e) = api.edit_message_text(*chat_id, *id, text, Some(keyboard)).await {
-                log::debug!("could not edit the staff menu: {e}");
+            if let Err(e) = api.edit_message_text(*chat_id, *id, &text, Some(keyboard)).await {
+                // The stored menu may have been deleted, or can no longer be edited. Send a fresh one so the
+                // chat is never left without a response, and remember its id for the next in-place edit.
+                log::debug!("could not edit the staff menu: {e}; sending a new one");
+                match api.send_message(*chat_id, &text, Some(keyboard)).await {
+                    Ok(new_id) => {
+                        let _ = crate::staff::state::set_menu_message(pool, *chat_id, new_id).await;
+                    }
+                    Err(e) => log::warn!("could not send the staff menu: {e}"),
+                }
             }
         } else {
-            match api.send_message(*chat_id, text, Some(keyboard)).await {
+            match api.send_message(*chat_id, &text, Some(keyboard)).await {
                 Ok(id) => {
                     let _ = crate::staff::state::set_menu_message(pool, *chat_id, id).await;
                 }
@@ -480,7 +505,8 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
         return;
     }
     if let Reply::Ephemeral { chat_id, text, delete_after_secs } = reply {
-        match api.send_message(*chat_id, text, None).await {
+        let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
+        match api.send_message(*chat_id, &text, None).await {
             Ok(id) => {
                 let _ = crate::staff::ephemeral::record(pool, *chat_id, id, *delete_after_secs).await;
             }

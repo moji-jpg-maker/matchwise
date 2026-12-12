@@ -9,6 +9,7 @@ use sqlx::SqlitePool;
 
 use super::access::{can, Area, Role};
 use super::{menu, ops, render, state, StaffRuntime};
+use crate::mm::repository::MmRepository;
 use crate::telegram::engine::parse_command;
 use crate::telegram::types::{button, CallbackQuery, Message, Reply, Update};
 use crate::telegram::worker::Ctx;
@@ -68,31 +69,88 @@ async fn handle_message(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, msg:
         .unwrap_or(false);
     let has_image = msg.photo.is_some() || is_image_document;
     let has_document = msg.document.is_some() && !is_image_document;
-    if !is_command && (text.is_some() || has_image || has_document) {
-        // An open editor flow takes the message; otherwise a forwarded message is intake when it is switched on.
-        let active = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.state);
-        match active {
-            Some(st) => return Ok(super::editor::handle_input(pool, ctx, chat_id, loc, &st, msg).await),
-            None if staff.intake_enabled() => {
-                if has_document {
-                    return Ok(super::batch::handle(pool, ctx, chat_id, loc, msg).await);
-                }
-                return crate::intake::live::collect_staff_message_with(
-                    pool,
-                    chat_id,
-                    msg,
-                    Some(staff.intake_bundle_window_secs()),
-                    Some(staff.intake_quiet_secs()),
-                )
-                .await;
+    let forwarded = msg.forward_origin.is_some();
+    if !is_command && (text.is_some() || has_image || has_document || forwarded) {
+        // 1. An open flow takes the message. A flow left idle past its lifetime is cleared and the message is
+        //    routed normally, so a stale reply never captures the next thing a matchmaker types.
+        let stored = state::get(pool, chat_id).await.map_err(err)?;
+        if let Some(active) = stored.as_ref().and_then(|s| s.state.clone()) {
+            if stored.as_ref().is_some_and(|s| s.flow_expired()) {
+                let flow = stored.as_ref().and_then(|s| s.flow()).unwrap_or_default().to_string();
+                state::clear_state(pool, chat_id).await.map_err(err)?;
+                let mut replies = vec![Reply::text(chat_id, render::flow_expired(loc, &render::flow_label(loc, &flow)))];
+                replies.extend(route_payload(pool, staff, ctx, chat_id, role, loc, msg, text, has_image, has_document, forwarded).await?);
+                return Ok(replies);
             }
-            None => return show_home(pool, chat_id, role, loc).await,
+            return Ok(super::editor::handle_input(pool, ctx, chat_id, loc, &active, msg).await);
         }
+        return route_payload(pool, staff, ctx, chat_id, role, loc, msg, text, has_image, has_document, forwarded).await;
     }
     match text {
         Some(text) => route_command(pool, staff, ctx, chat_id, role, loc, text).await,
         None => show_home(pool, chat_id, role, loc).await,
     }
+}
+
+/// Route a non-command staff message once no flow is open. With intake on, a photo, an image or `.txt`/`.json`
+/// document, a forwarded message, or typed text that names at least three recognised fields goes to intake; any
+/// other text runs a profile search instead of silently opening a bundle.
+#[allow(clippy::too_many_arguments)]
+async fn route_payload(
+    pool: &SqlitePool,
+    staff: &StaffRuntime,
+    ctx: &Ctx,
+    chat_id: i64,
+    role: Role,
+    loc: Locale,
+    msg: &Message,
+    text: Option<&str>,
+    has_image: bool,
+    has_document: bool,
+    forwarded: bool,
+) -> R {
+    if staff.intake_enabled() {
+        if has_document {
+            return Ok(super::batch::handle(pool, ctx, chat_id, loc, msg).await);
+        }
+        let is_template = match text {
+            Some(text) => template_fields(pool, text).await >= 3,
+            None => false,
+        };
+        if has_image || forwarded || is_template {
+            return crate::intake::live::collect_staff_message_with(
+                pool,
+                chat_id,
+                msg,
+                Some(staff.intake_bundle_window_secs()),
+                Some(staff.intake_quiet_secs()),
+            )
+            .await;
+        }
+    }
+    match text {
+        Some(text) => search_screen(pool, staff, chat_id, msg.message_id, loc, text).await,
+        None => show_home(pool, chat_id, role, loc).await,
+    }
+}
+
+/// How many distinct fields the text names through labelled lines.
+async fn template_fields(pool: &SqlitePool, text: &str) -> usize {
+    match MmRepository::registry(pool).await {
+        Ok(registry) => matchmaking_core::labelled_field_count(&registry, text),
+        Err(_) => 0,
+    }
+}
+
+/// Run a profile search for typed text, offering "Add as new profile" when intake is on.
+async fn search_screen(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, message_id: i64, loc: Locale, text: &str) -> R {
+    let add_new = if staff.intake_enabled() {
+        super::oversight::store_intake_text(pool, chat_id, message_id, text).await.ok()
+    } else {
+        None
+    };
+    let (text, keyboard) = super::oversight::find_screen(pool, text, 0, chat_id, loc, add_new.as_deref()).await;
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
 }
 
 async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i64, role: Role, loc: Locale, text: &str) -> R {
@@ -127,7 +185,7 @@ async fn start_batch(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, role
         return Ok(vec![Reply::text(chat_id, intake_disabled(loc))]);
     }
     state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "batch_upload"}))).await.map_err(err)?;
-    Ok(vec![Reply::text(chat_id, ask_batch_file(loc))])
+    Ok(vec![render::flow_prompt(chat_id, loc, ask_batch_file(loc))])
 }
 
 fn intake_disabled(loc: Locale) -> String {
@@ -144,7 +202,7 @@ async fn show_intake(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
 }
 
 async fn show_find(pool: &SqlitePool, chat_id: i64, loc: Locale, query: &str) -> R {
-    let (text, keyboard) = super::oversight::find_screen(pool, query, 0, chat_id, loc).await;
+    let (text, keyboard) = super::oversight::find_screen(pool, query, 0, chat_id, loc, None).await;
     Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
 }
 
@@ -307,7 +365,7 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
                 return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, super::oversight::intake_keyboard(loc))]);
             }
             if area == Area::Profiles {
-                let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc).await;
+                let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc, None).await;
                 return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
             }
             if area == Area::Matches {
@@ -343,6 +401,32 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
                 toast(&cb.id, Some(render::language_changed(new))),
                 Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(new), menu::home_keyboard(new, role)),
             ])
+        }
+        ["flow", "cancel"] => {
+            state::clear_state(pool, chat_id).await.map_err(err)?;
+            Ok(vec![toast(&cb.id, Some(render::cancelled(loc)))])
+        }
+        ["it", "add", token] => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let Some((message_id, text)) = super::oversight::take_intake_text(pool, token).await else {
+                return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
+            };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(
+                crate::intake::live::collect_staff_text(
+                    pool,
+                    chat_id,
+                    message_id,
+                    &text,
+                    Some(staff.intake_bundle_window_secs()),
+                    Some(staff.intake_quiet_secs()),
+                )
+                .await
+                .map_err(err)?,
+            );
+            Ok(out)
         }
         ["ops", "veto", run_id] => {
             if !can(role, Area::Ops) {
@@ -427,7 +511,7 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             }
             let page = page.parse::<usize>().unwrap_or(0);
             let query = super::oversight::find_query(pool, token).await.unwrap_or_default();
-            let (text, keyboard) = super::oversight::find(pool, &query, page, Some(token), loc).await;
+            let (text, keyboard) = super::oversight::find(pool, &query, page, Some(token), loc, None).await;
             let reply = match cb.message.as_ref().map(|m| m.message_id) {
                 Some(id) => Reply::Edit { chat_id, message_id: id, text, keyboard: Some(keyboard) },
                 None => Reply::with_keyboard(chat_id, text, keyboard),
@@ -439,7 +523,7 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
             }
             let page = page.parse::<usize>().unwrap_or(0);
-            let (text, keyboard) = super::oversight::find(pool, "", page, None, loc).await;
+            let (text, keyboard) = super::oversight::find(pool, "", page, None, loc, None).await;
             let reply = match cb.message.as_ref().map(|m| m.message_id) {
                 Some(id) => Reply::Edit { chat_id, message_id: id, text, keyboard: Some(keyboard) },
                 None => Reply::with_keyboard(chat_id, text, keyboard),
@@ -835,7 +919,7 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
                 Locale::En => format!("Send the new value for {key}."),
                 Locale::Fa => format!("مقدار تازه برای {key} را بفرستید."),
             };
-            Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
+            Ok(vec![toast(&cb.id, None), render::flow_prompt(chat_id, loc, text)])
         }
         ["st", ..] => {
             if !can(role, Area::Settings) {
@@ -951,6 +1035,8 @@ pub fn phase_one_tokens() -> Vec<String> {
         token("home:open:ops"),
         token("lang:set:fa"),
         token("lang:set:en"),
+        token("flow:cancel"),
+        token("it:add:t0123456789ab"),
         token("ops:veto:1000"),
     ];
     for action in ["status", "pause", "resume", "spend", "digest", "reload", "doctor"] {

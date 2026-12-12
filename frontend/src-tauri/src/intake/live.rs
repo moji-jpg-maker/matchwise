@@ -7,6 +7,8 @@
 use matchmaking_core::Locale;
 use sqlx::SqlitePool;
 
+use chrono::Utc;
+
 use super::receipt;
 use super::repo;
 use super::segment::{source_key_for, ForwardOrigin, OriginKind, SegmentConfig, SourceKind, Unit, MAX_BUNDLE_PHOTOS, MAX_BUNDLE_TEXT_CHARS};
@@ -148,6 +150,49 @@ pub async fn collect_staff_message_with(
     }
     if let Some(quiet) = quiet_secs {
         cfg.bundle_quiet_secs = quiet;
+    }
+    collect(pool, &cfg, chat_id, &unit).await
+}
+
+/// Enqueue typed text a staff member confirmed as a new profile with "Add as new profile". It builds the same
+/// text-only unit `unit_of` would for the original message (no photos, no forward origin). It is idempotent by
+/// source key, so tapping the button twice still queues exactly one bundle.
+pub async fn collect_staff_text(
+    pool: &SqlitePool,
+    chat_id: i64,
+    message_id: i64,
+    text: &str,
+    bundle_window_secs: Option<i64>,
+    quiet_secs: Option<i64>,
+) -> Result<Vec<Reply>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut cfg = SegmentConfig::new(SourceKind::Forward, chat_id);
+    if let Some(window) = bundle_window_secs {
+        cfg.bundle_window_secs = window;
+    }
+    if let Some(quiet) = quiet_secs {
+        cfg.bundle_quiet_secs = quiet;
+    }
+    let unit = Unit {
+        message_id,
+        date: Utc::now().timestamp(),
+        media_group_id: None,
+        text: Some(trimmed.to_string()),
+        photos: Vec::new(),
+        origin: None,
+    };
+    let key = source_key_for(&cfg, &unit);
+    if let Some(existing) = repo::find_by_source_key(pool, &key).await? {
+        return Ok(vec![Reply::Receipt {
+            chat_id,
+            queue_id: existing.id,
+            message_id: existing.receipt_message_id,
+            text: receipt::collecting_text(Locale::En, existing.photos.len()),
+            keyboard: None,
+        }]);
     }
     collect(pool, &cfg, chat_id, &unit).await
 }

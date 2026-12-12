@@ -20,10 +20,32 @@ pub struct StaffState {
     pub locale: Locale,
     pub state: Option<serde_json::Value>,
     pub menu_message_id: Option<i64>,
+    /// When this row last changed. An open flow older than [`FLOW_TTL_SECS`] is treated as abandoned.
+    pub updated_at: Option<String>,
+}
+
+/// How long an open staff flow may sit before the next message cancels it.
+pub const FLOW_TTL_SECS: i64 = 30 * 60;
+
+impl StaffState {
+    /// The flow an open row carries, if any.
+    pub fn flow(&self) -> Option<&str> {
+        self.state.as_ref().and_then(|s| s.get("flow")).and_then(|v| v.as_str())
+    }
+
+    /// Whether the open flow has been idle longer than [`FLOW_TTL_SECS`].
+    pub fn flow_expired(&self) -> bool {
+        if self.state.is_none() {
+            return false;
+        }
+        let Some(at) = self.updated_at.as_deref() else { return false };
+        let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(at) else { return false };
+        Utc::now().signed_duration_since(parsed.with_timezone(&Utc)).num_seconds() > FLOW_TTL_SECS
+    }
 }
 
 pub async fn get(pool: &SqlitePool, chat_id: i64) -> Result<Option<StaffState>, sqlx::Error> {
-    let row = sqlx::query("SELECT chat_id, locale, state, menu_message_id FROM mm_staff_state WHERE chat_id = ?")
+    let row = sqlx::query("SELECT chat_id, locale, state, menu_message_id, updated_at FROM mm_staff_state WHERE chat_id = ?")
         .bind(chat_id)
         .fetch_optional(pool)
         .await?;
@@ -35,6 +57,7 @@ pub async fn get(pool: &SqlitePool, chat_id: i64) -> Result<Option<StaffState>, 
         locale: Locale::parse_or_default(&row.get::<String, _>("locale")),
         state: state.map(|s| serde_json::from_str(&s).map_err(|e| bad(e.to_string()))).transpose()?,
         menu_message_id: row.get("menu_message_id"),
+        updated_at: row.get("updated_at"),
     }))
 }
 

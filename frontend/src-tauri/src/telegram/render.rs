@@ -6,6 +6,38 @@ pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// The one text shown when an update fails for a reason we cannot explain to the person. Persian-first, since both
+/// bots serve Persian speakers by default.
+pub fn generic_error(locale: Locale) -> String {
+    locale
+        .pick(
+            "Sorry, something went wrong on my side. Please try again in a moment.",
+            "متأسفانه مشکلی پیش آمد. لطفاً کمی بعد دوباره تلاش کنید.",
+        )
+        .to_string()
+}
+
+/// Telegram's hard limit is 4096 characters. Cut a little below it, then mark what was dropped.
+pub const MAX_MESSAGE_CHARS: usize = 4000;
+
+/// Keep a message under Telegram's length limit. The body is cut at the last newline before `max` (so a `<b>` tag
+/// that opens and closes on one line is never split) and a marker with the number of dropped lines is appended.
+pub fn fit_html(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let total_lines = text.matches('\n').count() + 1;
+    let window = max.min(chars.len());
+    let head: String = match chars[..window].iter().rposition(|c| *c == '\n') {
+        Some(pos) => chars[..pos].iter().collect(),
+        None => chars[..window].iter().collect(),
+    };
+    let head_lines = head.matches('\n').count() + 1;
+    let dropped = total_lines.saturating_sub(head_lines);
+    format!("{head}\n… (+{dropped} lines)")
+}
+
 pub fn agent_message_text(locale: Locale, text: &str) -> String {
     user_text(locale, text)
 }

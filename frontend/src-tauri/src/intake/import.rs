@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 
 use super::export::parse_export;
 use super::repo;
-use super::segment::{segment, Bundle, SegmentConfig, SourceKind};
+use super::segment::{segment_with_report, AssociationReport, Bundle, PhotoConvention, SegmentConfig, SourceKind};
 use crate::runtime::config;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -25,6 +25,8 @@ pub struct ImportReport {
     pub skipped_service: usize,
     pub skipped_missing: usize,
     pub dry_run: bool,
+    /// How the export's photos were matched to profiles.
+    pub association: AssociationReport,
 }
 
 /// Parse and segment the export directory's `result.json`.
@@ -34,6 +36,15 @@ pub fn read_export(export_dir: &Path) -> Result<(Vec<Bundle>, usize, usize, usiz
 
 /// Like [`read_export`], with the `[intake].bundle_window_secs` value supplied by the caller.
 pub fn read_export_with_window(export_dir: &Path, bundle_window_secs: Option<i64>) -> Result<(Vec<Bundle>, usize, usize, usize), String> {
+    let (bundles, _association, messages, skipped_service, skipped_missing) = read_export_with_report(export_dir, bundle_window_secs)?;
+    Ok((bundles, messages, skipped_service, skipped_missing))
+}
+
+/// Like [`read_export_with_window`], and also report how the photos were associated with profiles.
+pub fn read_export_with_report(
+    export_dir: &Path,
+    bundle_window_secs: Option<i64>,
+) -> Result<(Vec<Bundle>, AssociationReport, usize, usize, usize), String> {
     let path = export_dir.join("result.json");
     let json = std::fs::read_to_string(&path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
     let export = parse_export(&json, export_dir)?;
@@ -41,8 +52,8 @@ pub fn read_export_with_window(export_dir: &Path, bundle_window_secs: Option<i64
     if let Some(window) = bundle_window_secs {
         cfg.bundle_window_secs = window;
     }
-    let bundles = segment(&export.units, &cfg);
-    Ok((bundles, export.units.len(), export.skipped_service, export.skipped_missing))
+    let (bundles, association) = segment_with_report(&export.units, &cfg);
+    Ok((bundles, association, export.units.len(), export.skipped_service, export.skipped_missing))
 }
 
 /// Import the export into the queue. With `dry_run`, nothing is written.
@@ -52,7 +63,7 @@ pub async fn import_channel(pool: &SqlitePool, export_dir: &Path, dry_run: bool)
 
 /// Like [`import_channel`], with the `[intake].bundle_window_secs` value supplied by the caller.
 pub async fn import_channel_with(pool: &SqlitePool, export_dir: &Path, dry_run: bool, bundle_window_secs: Option<i64>) -> Result<ImportReport, String> {
-    let (bundles, messages, skipped_service, skipped_missing) = read_export_with_window(export_dir, bundle_window_secs)?;
+    let (bundles, association, messages, skipped_service, skipped_missing) = read_export_with_report(export_dir, bundle_window_secs)?;
     let mut report = ImportReport {
         messages,
         bundles: bundles.len(),
@@ -60,6 +71,7 @@ pub async fn import_channel_with(pool: &SqlitePool, export_dir: &Path, dry_run: 
         skipped_service,
         skipped_missing,
         dry_run,
+        association,
         ..Default::default()
     };
     if dry_run {
@@ -111,6 +123,16 @@ fn print_report(report: &ImportReport) {
         report.duplicates,
         report.skipped_missing,
         report.skipped_service,
+    );
+    let a = &report.association;
+    let layout = match a.convention {
+        Some(PhotoConvention::Before) => "photos before the profile",
+        Some(PhotoConvention::After) => "photos after the profile",
+        None => "no dominant layout",
+    };
+    println!(
+        "{prefix}photo association over {} photo posts in {} runs: by reach {}, by gap {}, by layout {}, unplaced {} (orphan bundles); clear runs: before {}, after {}, split {}; layout: {layout}",
+        a.photo_units, a.runs, a.by_window, a.by_gap, a.by_convention, a.unplaced, a.clear_before, a.clear_after, a.clear_mixed,
     );
 }
 

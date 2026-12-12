@@ -623,6 +623,21 @@ fn label_index(registry: &FieldRegistry) -> BTreeMap<String, Vec<String>> {
     index
 }
 
+/// How many distinct fields the text names through labelled lines. Used to tell a pasted template apart from
+/// ordinary text before routing a staff message: a label shape is required, values are not, and emoji, bullets,
+/// numbering and bracketed hints are discarded by [`clean_label`]. Nothing here reads a value or a decoration.
+pub fn labelled_field_count(registry: &FieldRegistry, text: &str) -> usize {
+    let folded = fold(text);
+    let index = label_index(registry);
+    let mut fields: BTreeSet<String> = BTreeSet::new();
+    for heading in headings(&folded, &index) {
+        for field in heading.fields {
+            fields.insert(field);
+        }
+    }
+    fields.len()
+}
+
 fn value_from_label(def: &FieldDef, raw: &str) -> Option<Value> {
     let v = raw.trim();
     if v.is_empty() {
