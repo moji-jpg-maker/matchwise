@@ -1,12 +1,13 @@
 //! The one receipt message the staff bot keeps per live bundle, edited in place as the bundle moves from collecting
 //! to queued to created (or failed). Counts and fixed words only: a name is shown only once the profile exists.
 
-use matchmaking_core::Locale;
+use matchmaking_core::{localize_digits, Locale};
 
 use super::document::BatchReport;
 use super::repo::{IntakeCounts, QueueRow};
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::{button, Keyboard};
+use crate::staff::render::{failure, Failure};
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -34,13 +35,16 @@ pub fn collecting_text(locale: Locale, photos: usize, has_text: bool) -> String 
     }
 }
 
-pub fn queued_text(locale: Locale) -> String {
-    locale
-        .pick(
-            "📥 Queued to build the profile. This message updates when it is ready.",
-            "📥 در صف ساخت پروفایل. وقتی آماده شد همین پیام به‌روز می‌شود.",
-        )
-        .to_string()
+pub fn queued_text(locale: Locale, position: Option<i64>) -> String {
+    match (locale, position) {
+        (Locale::En, Some(n)) => format!("📥 Queued to build the profile — #{n} in line. This message updates when it is ready."),
+        (Locale::En, None) => "📥 Queued to build the profile. This message updates when it is ready.".to_string(),
+        (Locale::Fa, Some(n)) => format!(
+            "📥 در صف ساخت پروفایل — نوبت {}. وقتی آماده شد همین پیام به‌روز می‌شود.",
+            localize_digits(locale, &n.to_string())
+        ),
+        (Locale::Fa, None) => "📥 در صف ساخت پروفایل. وقتی آماده شد همین پیام به‌روز می‌شود.".to_string(),
+    }
 }
 
 /// A photo-only bundle that was closed without text: nothing was saved, and the receipt says what to do instead.
@@ -53,12 +57,13 @@ pub fn orphan_text(locale: Locale) -> String {
         .to_string()
 }
 
-/// The text for a row that just closed: the orphan explanation when it has no text, otherwise the queued receipt.
-pub fn closed_text(locale: Locale, row: &QueueRow) -> String {
+/// The text for a row that just closed: the orphan explanation when it has no text, otherwise the queued receipt,
+/// which names the row's place in line when `position` is known.
+pub fn closed_text(locale: Locale, row: &QueueRow, position: Option<i64>) -> String {
     if row.status == "orphan" {
         orphan_text(locale)
     } else {
-        queued_text(locale)
+        queued_text(locale, position)
     }
 }
 
@@ -116,13 +121,15 @@ pub fn created_text(
     (text, vec![vec![open]])
 }
 
-/// A failure receipt. While attempts remain it says it will retry; after the last one it points at the Retry button.
-pub fn failed_text(locale: Locale, reason: &str, final_attempt: bool) -> String {
+/// A failure receipt. The reason is a plain-language category; the raw error goes only to the logs and the row.
+/// While attempts remain it says it will retry; after the last one it offers a Retry button.
+pub fn failed_text(locale: Locale, category: Failure, final_attempt: bool) -> String {
+    let reason = failure(locale, category);
     match (locale, final_attempt) {
-        (Locale::En, false) => format!("⚠️ Intake failed: {}. It will be tried again.", esc(reason)),
-        (Locale::En, true) => format!("⚠️ Intake failed: {}. Try again from Intake › Retry.", esc(reason)),
-        (Locale::Fa, false) => format!("⚠️ ورود ناموفق: {}. دوباره تلاش می‌شود.", esc(reason)),
-        (Locale::Fa, true) => format!("⚠️ ورود ناموفق: {}. از «ورودی‌ها › تلاش دوباره» امتحان کنید.", esc(reason)),
+        (Locale::En, false) => format!("⚠️ Intake failed: {reason} It will be tried again."),
+        (Locale::En, true) => format!("⚠️ Intake failed: {reason} Try again from Intake › Retry."),
+        (Locale::Fa, false) => format!("⚠️ ورود ناموفق: {reason} دوباره تلاش می‌شود."),
+        (Locale::Fa, true) => format!("⚠️ ورود ناموفق: {reason} از «ورودی‌ها › تلاش دوباره» امتحان کنید."),
     }
 }
 
@@ -133,9 +140,10 @@ pub enum BatchView<'a> {
 }
 
 /// The one summary message for a document batch: queued, skipped, dropped and truncated, then how many are done and
-/// failed. Numbers only, never a person's text.
-pub fn batch_text(locale: Locale, view: BatchView<'_>) -> String {
-    let (queued, skipped, dropped, truncated, done, failed) = match view {
+/// failed. The waiting line shows only when processing is actually held (`held`), and a batch with nothing left
+/// open ends with a finished line. Numbers only, never a person's text.
+pub fn batch_text(locale: Locale, view: BatchView<'_>, held: bool) -> String {
+    let (queued, skipped, dropped, truncated, done, failed, open) = match view {
         BatchView::Report(report) => (
             report.queued as i64,
             report.skipped as i64,
@@ -143,22 +151,36 @@ pub fn batch_text(locale: Locale, view: BatchView<'_>) -> String {
             report.truncated as i64,
             0,
             0,
+            report.queued as i64,
         ),
-        BatchView::Counts(counts) => (counts.queued, 0, 0, 0, counts.done, counts.failed),
+        BatchView::Counts(counts) => (counts.queued, 0, 0, 0, counts.done, counts.failed, counts.total_open()),
     };
+    let finished = open == 0 && (done + failed > 0);
     let mut lines = Vec::new();
     match locale {
         Locale::En => {
             lines.push(format!("📄 Batch queued: {queued} new, {skipped} already seen, {dropped} empty, {truncated} truncated."));
-            lines.push(format!("✅ Done: {done} · ⚠️ Failed: {failed}"));
-            lines.push("Processing waits while ops is paused or the AI gate is closed.".to_string());
+            if finished {
+                lines.push(format!("✅ Batch finished: {done} created, {failed} failed."));
+            } else {
+                lines.push(format!("✅ Done: {done} · ⚠️ Failed: {failed}"));
+                if held {
+                    lines.push("⏸ Waiting — processing is paused. This message updates when it resumes.".to_string());
+                }
+            }
         }
         Locale::Fa => {
             lines.push(format!(
                 "📄 دسته در صف: {queued} تازه، {skipped} قبلاً دیده‌شده، {dropped} خالی، {truncated} کوتاه‌شده."
             ));
-            lines.push(format!("✅ انجام‌شده: {done} · ⚠️ ناموفق: {failed}"));
-            lines.push("پردازش تا زمانی که عملیات متوقف است یا دروازهٔ هوش مصنوعی بسته است متوقف می‌ماند.".to_string());
+            if finished {
+                lines.push(format!("✅ دسته تمام شد: {done} ساخته‌شده، {failed} ناموفق."));
+            } else {
+                lines.push(format!("✅ انجام‌شده: {done} · ⚠️ ناموفق: {failed}"));
+                if held {
+                    lines.push("⏸ در انتظار — پردازش متوقف است. با ادامهٔ کار همین پیام به‌روز می‌شود.".to_string());
+                }
+            }
         }
     }
     lines.join("\n")

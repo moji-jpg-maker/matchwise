@@ -305,7 +305,7 @@ async fn a_photo_bundle_with_no_text_closes_as_orphan() {
     repo::close_quiet(&pool, 20, 1030).await.unwrap();
     let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
     assert_eq!(row.status, "orphan", "photos with no text never become a profile");
-    let closed = receipt::closed_text(Locale::Fa, &row);
+    let closed = receipt::closed_text(Locale::Fa, &row, None);
     assert!(closed.contains("ذخیره نشد"), "the orphan receipt says nothing was saved: {closed}");
     assert!(!closed.contains("در صف") && !closed.contains("Queued"), "it is never called queued: {closed}");
     let keyboard = receipt::closed_keyboard(Locale::Fa, &row).expect("the orphan receipt offers a find button");
@@ -367,7 +367,7 @@ async fn a_persian_chat_gets_persian_receipts() {
     repo::close_quiet(&pool, 20, 1030).await.unwrap();
     let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
     assert_eq!(row.status, "queued");
-    assert!(receipt::closed_text(Locale::Fa, &row).contains("در صف ساخت پروفایل"), "the queued receipt is Persian");
+    assert!(receipt::closed_text(Locale::Fa, &row, None).contains("در صف ساخت پروفایل"), "the queued receipt is Persian");
 }
 
 #[test]
@@ -991,5 +991,28 @@ async fn a_document_row_becomes_an_active_profile_without_downloading_a_photo() 
     assert_eq!(stored.status, "active");
     assert_eq!(*api.downloads.lock().unwrap(), 0, "a document row has no photos to download");
     let edits = api.edits.lock().unwrap();
-    assert!(edits.iter().any(|(_, id, text)| *id == 700 && text.contains("Done: 1")), "the shared summary is edited: {edits:?}");
+    assert!(edits.iter().any(|(_, id, text)| *id == 700 && text.contains("finished")), "the shared summary is edited to finished: {edits:?}");
+}
+
+#[test]
+fn the_batch_summary_waits_only_when_held_and_marks_the_end() {
+    let running = repo::IntakeCounts { queued: 2, done: 1, ..Default::default() };
+    let text = receipt::batch_text(Locale::En, receipt::BatchView::Counts(&running), false);
+    assert!(!text.contains("Waiting"), "a running batch does not claim it is held: {text}");
+    assert!(!text.contains("finished"), "{text}");
+    let held = receipt::batch_text(Locale::En, receipt::BatchView::Counts(&running), true);
+    assert!(held.contains("Waiting"), "a held batch says so: {held}");
+    let done = repo::IntakeCounts { done: 4, failed: 1, ..Default::default() };
+    let finished = receipt::batch_text(Locale::En, receipt::BatchView::Counts(&done), true);
+    assert!(finished.contains("finished"), "nothing open ends the batch: {finished}");
+    assert!(!finished.contains("Waiting"), "a finished batch never says it is waiting: {finished}");
+}
+
+#[test]
+fn a_queued_receipt_names_its_place_in_line() {
+    let en = receipt::queued_text(Locale::En, Some(3));
+    assert!(en.contains("#3 in line"), "{en}");
+    let fa = receipt::queued_text(Locale::Fa, Some(3));
+    assert!(fa.contains("نوبت ۳"), "{fa}");
+    assert!(!receipt::queued_text(Locale::En, None).contains("in line"), "position is optional");
 }

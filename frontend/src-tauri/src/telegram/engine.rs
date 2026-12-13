@@ -249,6 +249,9 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
     // with the limit message.
     let already: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_profile_photos WHERE profile_id = ? AND telegram_file_id = ?)")
         .bind(&link.profile_id).bind(&image.file_id).fetch_one(pool).await.map_err(err)?;
+    // Whether this photo is the one that answers for the album: the first photo that is actually kept. An album
+    // that opens with a duplicate still gets its one acknowledgment, on the first new photo.
+    let mut kept = false;
     if !already {
         let photo = PhotoRow {
             id: uuid::Uuid::new_v4().to_string(),
@@ -271,7 +274,8 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
         }
         MmRepository::audit(pool, "telegram_photo", "profile", &link.profile_id, Some("1 photo")).await;
         // The inbox shows one line per album, not one per photo, and only for a photo that was kept.
-        if repo::first_kept_of_album(chat_id, msg.media_group_id.as_deref()) {
+        kept = repo::first_kept_of_album(chat_id, msg.media_group_id.as_deref());
+        if kept {
             repo::add_inbound_message(pool, &link.profile_id, render::photo_inbox_marker(), None).await.map_err(err)?;
         }
     }
@@ -284,7 +288,10 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
             }
         }
     }
-    say(Reply::text(chat_id, render::photo_received_text(loc)))
+    if kept {
+        return Ok(vec![Reply::text(chat_id, render::photo_received_text(loc))]);
+    }
+    Ok(vec![])
 }
 
 fn consent_prompt(chat_id: i64, loc: Locale) -> Reply {

@@ -20,6 +20,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_ATTEMPTS: i64 = 5;
+/// How long a button press waits for its handler before the bot answers "Working…" on its own.
+const EARLY_ANSWER_AFTER: Duration = Duration::from_millis(1500);
+/// Telegram clears a chat action after roughly five seconds, so it is renewed faster than that.
+const CHAT_ACTION_RENEW: Duration = Duration::from_secs(4);
 /// How often the worker tries to fetch one photo before marking it `failed`, so a broken file does not retry forever.
 pub const MAX_PHOTO_ATTEMPTS: i64 = 3;
 /// How many times a farewell is tried before its row is dropped. It carries no profile data, so a failed one is
@@ -430,20 +434,34 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         }
     }
     let chat = update.message.as_ref().map(|m| m.chat.id).or_else(|| update.callback_query.as_ref().map(|c| c.from.id));
-    let handled = if let Some(post) = &update.channel_post {
-        // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
-        if ctx.bot == repo::Bot::Staff {
-            crate::intake::live::handle_channel_post(pool, ctx, post).await
+    // A button press must be answered quickly. Telegram allows only one answer per press and shows the person a
+    // spinner until it arrives, so a handler that is still working after [`EARLY_ANSWER_AFTER`] gets a "Working…"
+    // toast and a renewed chat action, and the handler's own answer is dropped later.
+    let callback_id = update.callback_query.as_ref().map(|c| c.id.clone());
+    let callback_chat = update.callback_query.as_ref().map(|c| c.from.id);
+    let handler = async move {
+        if let Some(post) = &update.channel_post {
+            // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
+            if ctx.bot == repo::Bot::Staff {
+                crate::intake::live::handle_channel_post(pool, ctx, post).await
+            } else {
+                Ok(vec![])
+            }
+        } else if ctx.bot == repo::Bot::Staff {
+            crate::staff::engine::handle_update(pool, &update, ctx).await
         } else {
-            Ok(vec![])
+            match super::admin::intercept(pool, &update, ctx).await {
+                Some(replies) => Ok(replies),
+                None => engine::handle_update_with_store(pool, update, Some(&ctx.store)).await,
+            }
         }
-    } else if ctx.bot == repo::Bot::Staff {
-        crate::staff::engine::handle_update(pool, &update, ctx).await
-    } else {
-        match super::admin::intercept(pool, &update, ctx).await {
-            Some(replies) => Ok(replies),
-            None => engine::handle_update_with_store(pool, update, Some(&ctx.store)).await,
+    };
+    let (handled, early_answered) = match (callback_id.as_ref(), callback_chat) {
+        (Some(callback), Some(chat_id)) => {
+            let working = async { render::working_text(error_locale(pool, ctx, chat_id).await) };
+            answer_early_or_await(api, chat_id, callback, working, handler, ctx.bot, started).await
         }
+        _ => (handler.await, false),
     };
     let replies = match handled {
         Ok(r) => r,
@@ -456,9 +474,13 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         }
     };
     repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
-    let mut first_response = false;
+    let mut first_response = early_answered;
     let mut answered = false;
     for r in &replies {
+        // Telegram accepts only one answer per press; the early "Working…" already spent it.
+        if early_answered && matches!(r, Reply::AnswerCallback { .. }) {
+            continue;
+        }
         let delivered = deliver_reply(pool, api, r, ctx).await;
         if delivered && !first_response {
             first_response = true;
@@ -487,6 +509,48 @@ fn is_person_update(update: &Update) -> bool {
         return callback.message.as_ref().map_or(true, |message| message.chat.kind == "private");
     }
     false
+}
+
+/// Run a handler next to a short timer. When the button press has not been answered after [`EARLY_ANSWER_AFTER`],
+/// answer it "Working…", start a chat action and keep renewing it until the handler finishes. `early_answered` is
+/// true only when the toast actually went out, so the caller can drop the handler's own `AnswerCallback` later.
+///
+/// `working` is a future rather than a string so the (cheap but database-backed) locale lookup runs only when the
+/// timer actually fires; a fast handler never pays for it.
+pub(super) async fn answer_early_or_await<F, W>(
+    api: &dyn TelegramApi,
+    chat_id: i64,
+    callback_id: &str,
+    working: W,
+    handler: F,
+    bot: repo::Bot,
+    started: Instant,
+) -> (F::Output, bool)
+where
+    F: std::future::Future,
+    W: std::future::Future<Output = String>,
+{
+    let mut handler = Box::pin(handler);
+    match tokio::time::timeout(EARLY_ANSWER_AFTER, &mut handler).await {
+        Ok(result) => (result, false),
+        Err(_) => {
+            let early_answered = api.answer_callback(callback_id, Some(&working.await)).await.is_ok();
+            if early_answered {
+                metrics::observe_telegram_first_response(bot.as_str(), started.elapsed().as_secs_f64());
+                metrics::observe_telegram_button_answer(bot.as_str(), started.elapsed().as_secs_f64());
+            }
+            // Telegram shows the chat action for about five seconds, so renew it while the handler runs.
+            let _ = api.send_chat_action(chat_id, "typing").await;
+            loop {
+                match tokio::time::timeout(CHAT_ACTION_RENEW, &mut handler).await {
+                    Ok(result) => return (result, early_answered),
+                    Err(_) => {
+                        let _ = api.send_chat_action(chat_id, "typing").await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// When each `(bot, chat, callback data)` press was last handled. Only presses from the last ten seconds are kept,
@@ -620,11 +684,34 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
             }
         };
     }
+    // A 429 must never stall the update loop. A cosmetic reply (a toast, a button clean-up, a delete) is simply
+    // dropped; anything else retries once with a short wait, then a staff reply goes to the staff outbox with the
+    // delay Telegram asked for and a candidate reply is logged.
+    let cosmetic = matches!(reply, Reply::AnswerCallback { .. } | Reply::EditMarkup { .. } | Reply::Delete { .. });
     let mut result = perform(api, reply).await;
     if let Err(TgError::RateLimited { retry_after_secs }) = result {
         touch(&ctx.status, |s| s.rate_limited += 1);
-        tokio::time::sleep(Duration::from_secs(retry_after_secs.min(30) + 1)).await;
+        if cosmetic {
+            log::debug!("dropped a cosmetic reply that was rate limited");
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(retry_after_secs.min(5))).await;
         result = perform(api, reply).await;
+        if let Err(TgError::RateLimited { retry_after_secs }) = &result {
+            touch(&ctx.status, |s| s.rate_limited += 1);
+            if ctx.bot == repo::Bot::Staff {
+                if let Reply::Send { chat_id, text, keyboard } = reply {
+                    if let Err(e) = repo::enqueue_staff_delayed(pool, *chat_id, "staff_reply", text, keyboard.as_ref(), *retry_after_secs).await {
+                        log::warn!("could not queue a rate-limited staff reply: {e}");
+                    }
+                } else {
+                    log::warn!("could not retry a rate-limited staff reply");
+                }
+            } else {
+                log::warn!("dropped a candidate reply after repeated rate limits");
+            }
+            return false;
+        }
     }
     match result {
         Ok(()) => true,

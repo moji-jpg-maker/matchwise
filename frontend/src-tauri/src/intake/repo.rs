@@ -465,6 +465,22 @@ pub async fn batch_counts(pool: &SqlitePool, key_prefix: &str) -> Result<IntakeC
     Ok(counts)
 }
 
+/// Where this row sits among the queued rows, in the order the worker claims them (1 = next). A row that is not
+/// queued reports the position it would take.
+pub async fn queue_position(pool: &SqlitePool, row: &QueueRow) -> Result<i64, String> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mm_intake_queue
+         WHERE org_id=? AND status='queued' AND (first_at < ? OR (first_at = ? AND id <= ?))",
+    )
+    .bind(ORG)
+    .bind(row.first_at)
+    .bind(row.first_at)
+    .bind(row.id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Counts by status.
 pub async fn counts(pool: &SqlitePool) -> Result<IntakeCounts, String> {
     let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, COUNT(*) FROM mm_intake_queue WHERE org_id=? GROUP BY status")

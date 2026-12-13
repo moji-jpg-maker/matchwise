@@ -286,7 +286,10 @@ pub async fn run_now(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Loc
             };
             vec![Reply::text(chat_id, text)]
         }
-        Err(error) => vec![Reply::text(chat_id, super::render::failed(loc, &error))],
+        Err(error) => {
+            log::warn!("staff run-now failed: {error}");
+            vec![Reply::text(chat_id, super::render::failure(loc, super::render::Failure::classify(&error)))]
+        }
     }
 }
 

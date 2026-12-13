@@ -114,7 +114,8 @@ async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bo
                 for id in closed {
                     if let Ok(Some(row)) = repo::get(&deps.pool, id).await {
                         let locale = receipt_locale(&deps, &row).await;
-                        let text = receipt::closed_text(locale, &row);
+                        let position = repo::queue_position(&deps.pool, &row).await.ok();
+                        let text = receipt::closed_text(locale, &row, position);
                         let keyboard = receipt::closed_keyboard(locale, &row);
                         edit_receipt(&deps, &row, &text, keyboard.as_ref()).await;
                     }
@@ -306,9 +307,10 @@ async fn flag_duplicates(pool: &SqlitePool, profile_id: &str) -> Result<bool, St
 }
 
 pub(crate) async fn handle_failure(deps: &WorkerDeps, row: &QueueRow, error: &str) {
+    log::warn!("intake row {} failed: {error}", row.id);
     let locale = receipt_locale(deps, row).await;
     let final_attempt = row.attempts >= deps.config.max_attempts;
-    let text = receipt::failed_text(locale, error, final_attempt);
+    let text = receipt::failed_text(locale, crate::staff::render::Failure::classify(error), final_attempt);
     if final_attempt {
         let _ = repo::mark_failed(&deps.pool, row.id, error).await;
         edit_receipt(deps, row, &text, None).await;
@@ -338,7 +340,8 @@ async fn edit_receipt(deps: &WorkerDeps, row: &QueueRow, text: &str, keyboard: O
         };
         let Ok(counts) = repo::batch_counts(&deps.pool, &prefix).await else { return };
         let locale = crate::staff::state::locale(&deps.pool, chat_id).await.unwrap_or(Locale::Fa);
-        let summary = receipt::batch_text(locale, receipt::BatchView::Counts(&counts));
+        let held = matches!(block_reason(deps).await, Blocked::Paused | Blocked::GateClosed | Blocked::Budget);
+        let summary = receipt::batch_text(locale, receipt::BatchView::Counts(&counts), held);
         receipt::edit(api.as_ref(), chat_id, message_id, &summary, None).await;
         return;
     }

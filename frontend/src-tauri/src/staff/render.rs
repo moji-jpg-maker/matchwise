@@ -160,6 +160,71 @@ pub fn failed(locale: Locale, error: &str) -> String {
     }
 }
 
+/// A plain-language reason for a failed action. Raw errors belong in the logs and the job row, never in a message a
+/// person reads, so callers map their error to one of these before rendering it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// No model can be reached: turned off, no provider configured, or no key.
+    AiUnavailable,
+    /// A person paused the bot or closed the AI gate.
+    AiPaused,
+    /// The action ran out of time.
+    TimedOut,
+    /// A file could not be read or understood.
+    FileUnreadable,
+    /// Telegram or the network could not be reached.
+    Telegram,
+    /// Anything else; no internal detail is shown.
+    Internal,
+}
+
+/// Map a raw error string to a category. Best-effort and intentionally conservative: an unrecognised error is
+/// reported as an internal error rather than leaking its text.
+impl Failure {
+    pub fn classify(error: &str) -> Failure {
+        let e = error.to_ascii_lowercase();
+        let paused = e.contains("paused")
+            || (e.contains("gate") && e.contains("closed"))
+            || e.contains("budget")
+            || e.contains("model_call_limit");
+        let timeout = e.contains("timed out") || e.contains("timeout") || e.contains("took too long");
+        let unreadable = e.contains("utf-8") || e.contains("not utf") || e.contains("unreadable") || e.contains("could not read");
+        let telegram = e.contains("network") || e.contains("connect") || e.contains("telegram") || e.contains("file is no longer");
+        let unavailable = e.contains("turned off") || e.contains("no provider") || e.contains("api key") || e.contains("unavailable")
+            || e.contains("no model") || e.contains("provider") || e.contains("cloud notice");
+        if paused {
+            Failure::AiPaused
+        } else if timeout {
+            Failure::TimedOut
+        } else if unreadable {
+            Failure::FileUnreadable
+        } else if telegram {
+            Failure::Telegram
+        } else if unavailable {
+            Failure::AiUnavailable
+        } else {
+            Failure::Internal
+        }
+    }
+}
+
+pub fn failure(locale: Locale, category: Failure) -> String {
+    match (locale, category) {
+        (Locale::En, Failure::AiUnavailable) => "The AI model is unavailable right now. Please try again later.".to_string(),
+        (Locale::En, Failure::AiPaused) => "This is waiting — AI is paused by an owner.".to_string(),
+        (Locale::En, Failure::TimedOut) => "This took too long and was stopped. Try again.".to_string(),
+        (Locale::En, Failure::FileUnreadable) => "That file could not be read.".to_string(),
+        (Locale::En, Failure::Telegram) => "Telegram had a problem. Please try again in a moment.".to_string(),
+        (Locale::En, Failure::Internal) => "Something went wrong on my side.".to_string(),
+        (Locale::Fa, Failure::AiUnavailable) => "هوش مصنوعی در دسترس نیست. لطفاً بعداً دوباره تلاش کنید.".to_string(),
+        (Locale::Fa, Failure::AiPaused) => "در انتظار — هوش مصنوعی توسط مدیر متوقف شده است.".to_string(),
+        (Locale::Fa, Failure::TimedOut) => "این کار بیش از حد طول کشید و متوقف شد. دوباره تلاش کنید.".to_string(),
+        (Locale::Fa, Failure::FileUnreadable) => "خواندن آن فایل ممکن نشد.".to_string(),
+        (Locale::Fa, Failure::Telegram) => "تلگرام مشکل داشت. لطفاً کمی بعد دوباره تلاش کنید.".to_string(),
+        (Locale::Fa, Failure::Internal) => "مشکلی از سمت من پیش آمد.".to_string(),
+    }
+}
+
 /// The Cancel button every open flow prompt carries so a half-finished flow is never left behind.
 pub fn cancel_button(locale: Locale) -> crate::telegram::types::InlineButton {
     button(locale.pick("✖ Cancel", "✖ لغو"), "flow:cancel")

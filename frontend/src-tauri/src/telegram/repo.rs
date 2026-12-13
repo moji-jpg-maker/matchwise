@@ -495,6 +495,18 @@ pub async fn enqueue_staff(pool: &SqlitePool, chat_id: i64, kind: &str, text: &s
     Ok(r.last_insert_rowid())
 }
 
+/// Queue a staff message that must not be retried before `delay_secs` have passed. Used when a reply was
+/// rate-limited: it goes to the outbox with the delay Telegram asked for instead of being lost.
+pub async fn enqueue_staff_delayed(pool: &SqlitePool, chat_id: i64, kind: &str, text: &str, keyboard: Option<&Keyboard>, delay_secs: u64) -> Result<i64, sqlx::Error> {
+    let now = now_str();
+    let next = (Utc::now() + Duration::seconds(delay_secs as i64 + 1)).to_rfc3339();
+    let kb = keyboard.map(|k| serde_json::to_string(k)).transpose().map_err(|e| bad(e.to_string()))?;
+    let r = sqlx::query("INSERT INTO mm_outbox (bot, chat_id, kind, text, keyboard, status, attempts, next_attempt_at, created_at, actor) VALUES ('staff', ?, ?, ?, ?, 'pending', 0, ?, ?, 'system')")
+        .bind(chat_id).bind(kind).bind(text).bind(kb).bind(&next).bind(&now)
+        .execute(pool).await?;
+    Ok(r.last_insert_rowid())
+}
+
 pub(crate) async fn enqueue_on_as(connection: &mut sqlx::SqliteConnection, actor: matchmaking_core::autonomy::Actor, profile_id: &str, kind: &str, text: &str, keyboard: Option<&Keyboard>, match_id: Option<&str>) -> Result<i64, sqlx::Error> {
     enqueue_on_as_with_media(connection, actor, profile_id, kind, text, keyboard, match_id, &[]).await
 }

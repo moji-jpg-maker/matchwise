@@ -2345,3 +2345,21 @@ async fn a_long_card_is_trimmed_before_it_is_sent() {
     assert!(last.chars().count() <= 4096, "delivered {} chars", last.chars().count());
     assert!(last.contains("… (+"), "the trim is marked: {last}");
 }
+
+#[test]
+fn failure_categories_are_plain_language_and_never_leak_the_raw_error() {
+    use super::render::{failure, Failure};
+    assert_eq!(Failure::classify("Agent paused or AI configuration changed"), Failure::AiPaused);
+    assert_eq!(Failure::classify("AI gate is closed"), Failure::AiPaused);
+    assert_eq!(Failure::classify("model_call_limit:day"), Failure::AiPaused);
+    assert_eq!(Failure::classify("AI is turned off. Choose a provider on the AI page."), Failure::AiUnavailable);
+    assert_eq!(Failure::classify("network problem: connection reset"), Failure::Telegram);
+    assert_eq!(Failure::classify("that took too long"), Failure::TimedOut);
+    assert_eq!(Failure::classify("the file is not UTF-8 text"), Failure::FileUnreadable);
+    // An unrecognised error is never shown verbatim.
+    let internal = Failure::classify("unexpected token abc123 in the scoring pipeline");
+    assert_eq!(internal, Failure::Internal);
+    let text = failure(Locale::En, internal);
+    assert!(!text.contains("abc123"), "{text}");
+    assert!(text.contains("Something went wrong"), "{text}");
+}

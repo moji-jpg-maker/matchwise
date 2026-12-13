@@ -17,6 +17,12 @@ pub fn generic_error(locale: Locale) -> String {
         .to_string()
 }
 
+/// The toast shown on a button press that has not been answered yet. It tells the person the bot heard them and is
+/// working, so the spinner is never their only feedback.
+pub fn working_text(locale: Locale) -> String {
+    locale.pick("Working…", "در حال انجام…").to_string()
+}
+
 /// Telegram's hard limit is 4096 characters. Cut a little below it, then mark what was dropped.
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 
@@ -158,6 +164,20 @@ pub fn section_title(locale: Locale, index: usize) -> &'static str {
         Locale::Fa => FA,
     };
     list.get(index).copied().unwrap_or(list[5])
+}
+
+/// The line above a registration question. `step` and `total` count only the sections that still apply, so the
+/// person sees where they are without a percentage (which fields apply depends on earlier answers).
+pub fn registration_step_header(locale: Locale, step: usize, total: usize, section: &str) -> String {
+    match locale {
+        Locale::En => format!("<i>Step {} of {} · {}</i>", step, total, esc(section)),
+        Locale::Fa => format!(
+            "<i>گام {} از {} · {}</i>",
+            number(locale, step),
+            number(locale, total),
+            esc(section)
+        ),
+    }
 }
 
 pub fn contact_request_text(locale: Locale) -> String {
@@ -512,7 +532,7 @@ pub fn consent_declined_text(locale: Locale) -> String {
 
 pub fn photo_received_text(locale: Locale) -> String {
     locale
-        .pick("Thank you. Your matchmaker can see the photo now.", "ممنون. مشاور شما اکنون می‌تواند عکس را ببیند.")
+        .pick("Photo received — saving it now.", "عکس دریافت شد — در حال ذخیره‌سازی.")
         .to_string()
 }
 

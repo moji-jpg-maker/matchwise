@@ -8,6 +8,8 @@ use sqlx::SqlitePool;
 use crate::mm::repository::MmRepository;
 use crate::telegram::types::{button, Keyboard, Reply};
 
+use super::render::{failure, Failure};
+
 pub fn warning(loc: Locale) -> (String, Keyboard) {
     let text = match loc {
         Locale::En => "<b>Export</b>\nThe file passes through Telegram's servers. Continue?".to_string(),
@@ -30,21 +32,30 @@ pub async fn send(pool: &SqlitePool, chat_id: i64, which: &str, loc: Locale) -> 
                 let json = serde_json::to_vec_pretty(&doc).unwrap_or_default();
                 out.push(Reply::document(chat_id, json, "outcomes.json".to_string(), loc.pick("Outcomes (JSON)", "نتایج (JSON)").to_string()));
             }
-            Err(error) => return vec![Reply::text(chat_id, super::render::failed(loc, &error))],
+            Err(error) => {
+                log::warn!("export outcomes failed: {error}");
+                return vec![Reply::text(chat_id, failure(loc, Failure::classify(&error)))];
+            }
         },
         "exposure" => match crate::mm::exposure_commands::exposure_summary(pool).await {
             Ok(summary) => {
                 let bytes = serde_json::to_vec_pretty(&summary).unwrap_or_default();
                 out.push(Reply::document(chat_id, bytes, "exposure.json".to_string(), loc.pick("Exposure", "نمایش").to_string()));
             }
-            Err(error) => return vec![Reply::text(chat_id, super::render::failed(loc, &error))],
+            Err(error) => {
+                log::warn!("export exposure failed: {error}");
+                return vec![Reply::text(chat_id, failure(loc, Failure::classify(&error)))];
+            }
         },
         "readiness" => match crate::mm::exposure_commands::ranking_readiness(pool).await {
             Ok(readiness) => {
                 let bytes = serde_json::to_vec_pretty(&readiness).unwrap_or_default();
                 out.push(Reply::document(chat_id, bytes, "readiness.json".to_string(), loc.pick("Ranking readiness", "آمادگی رتبه‌بندی").to_string()));
             }
-            Err(error) => return vec![Reply::text(chat_id, super::render::failed(loc, &error))],
+            Err(error) => {
+                log::warn!("export readiness failed: {error}");
+                return vec![Reply::text(chat_id, failure(loc, Failure::classify(&error)))];
+            }
         },
         _ => return vec![Reply::text(chat_id, super::render::stale_button(loc))],
     }

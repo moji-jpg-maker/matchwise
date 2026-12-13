@@ -603,7 +603,7 @@ async fn a_consented_photo_waits_for_download_and_is_noted_in_the_inbox() {
     link(&pool, "p1", 100).await;
 
     let r = texts(&handle_update(&pool, photo(100, "file-a", None)).await.unwrap());
-    assert!(r.contains("matchmaker can see the photo"), "{r}");
+    assert!(r.contains("saving it now"), "{r}");
     let rows = photo_rows(&pool, "p1").await;
     assert_eq!(rows.len(), 1);
     // the largest size is asked for, and nothing is downloaded yet
@@ -620,7 +620,7 @@ async fn a_consented_photo_waits_for_download_and_is_noted_in_the_inbox() {
 
     // an image sent as a document is a photo too
     let r = texts(&handle_update(&pool, document(100, "portrait.png", "image/png", 4_000)).await.unwrap());
-    assert!(r.contains("matchmaker can see the photo"), "{r}");
+    assert!(r.contains("saving it now"), "{r}");
     let rows = photo_rows(&pool, "p1").await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].2, "image/png");
@@ -674,7 +674,7 @@ async fn an_album_is_answered_and_noted_once() {
     assert_eq!(inbox(&pool, "p1").await, vec!["📷".to_string()]);
     // a different album is answered again
     let r = handle_update(&pool, photo(100, "g2-a", Some("group-2"))).await.unwrap();
-    assert!(texts(&r).contains("matchmaker can see"));
+    assert!(texts(&r).contains("saving it now"));
     assert_eq!(inbox(&pool, "p1").await.len(), 2);
 }
 
@@ -694,14 +694,16 @@ async fn an_album_that_starts_with_a_resend_still_leaves_one_line() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[]).await;
     link(&pool, "p1", 100).await;
-    // the album's first photo is one the profile already has, so nothing is stored for it and it leaves no line
+    // the album's first photo is one the profile already has, so nothing is stored for it, it leaves no line, and
+    // it is not the photo that answers for the album
     handle_update(&pool, photo(100, "old", None)).await.unwrap();
     let r = handle_update(&pool, photo(100, "old", Some("group-3"))).await.unwrap();
-    assert_eq!(r.len(), 1, "the resend still answers for the album");
+    assert!(r.is_empty(), "a resent photo is not the album's answer");
     assert_eq!(inbox(&pool, "p1").await.len(), 1, "and adds no line of its own");
-    // the rest are stored, and the first one kept leaves the album's single line
+    // the first photo kept answers for the album and leaves its single line
     let r = handle_update(&pool, photo(100, "new-b", Some("group-3"))).await.unwrap();
-    assert!(r.is_empty(), "the album already answered");
+    assert_eq!(r.len(), 1, "the first kept photo answers for the album");
+    assert!(texts(&r).contains("saving it now"), "{:?}", texts(&r));
     assert_eq!(inbox(&pool, "p1").await, vec!["📷".to_string(), "📷".to_string()]);
     assert_eq!(photo_rows(&pool, "p1").await.len(), 2);
 }
@@ -733,7 +735,7 @@ async fn the_tenth_photo_is_the_limit() {
     assert_eq!(photo_rows(&pool, "p1").await.len(), 10);
     // resending one that is already there is not the limit again
     let r = texts(&handle_update(&pool, photo(100, "file-0", None)).await.unwrap());
-    assert!(r.contains("matchmaker can see the photo"), "{r}");
+    assert!(!r.contains("which is the limit"), "a resend is never the limit message: {r}");
     assert_eq!(photo_rows(&pool, "p1").await.len(), 10);
 }
 
@@ -3044,13 +3046,14 @@ async fn config_plumbing_writes_registration_settings_and_consent_is_version_thr
 // ------------------------------------------------------------------ guided wizard regressions
 
 #[tokio::test]
-async fn persian_wizard_shows_persian_option_labels_without_progress() {
+async fn persian_wizard_shows_persian_option_labels_and_a_step_header() {
     let pool = test_pool().await;
     registration_through_consent_in(&pool, 100, "fa").await;
     let r = say(&pool, 100, "سارا کریمی").await;
     let text = texts(&r);
     assert!(text.contains("جنسیت"), "the next question is shown: {text}");
-    assert!(!text.contains("·") && !text.contains("هویت"), "no section title or progress line: {text}");
+    assert!(text.contains("گام ۱ از ۶ · هویت"), "the step header is Persian: {text}");
+    assert!(!text.contains('%'), "no percentage is shown: {text}");
     let kb = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"زن") && labels.contains(&"مرد"), "gender options are Persian: {labels:?}");
@@ -3075,7 +3078,8 @@ async fn consent_sends_the_welcome_separately_then_the_first_question() {
     assert_eq!(sends.len(), 2, "welcome and question are separate messages: {sends:?}");
     assert_eq!(sends[0], "بیایید پروفایل شما را بسازیم.\nاگر پروفایلت کامل نباشه کسی را به شما معرفی نمی‌کنیم.");
     assert!(sends[1].contains("نام و نام خانوادگی"), "{}", sends[1]);
-    assert!(!sends[1].contains("·") && !sends[1].contains("هویت"), "no progress line: {}", sends[1]);
+    assert!(sends[1].contains("گام ۱ از ۶ · هویت"), "the question shows where it sits: {}", sends[1]);
+    assert!(!sends[1].contains('%'), "no percentage: {}", sends[1]);
     let kb = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"قبلی"), "{labels:?}");
@@ -3097,7 +3101,8 @@ async fn a_question_shows_only_its_label_and_navigation() {
     let text = texts(&last);
     assert!(text.contains("Health information"), "{text}");
     assert!(!text.contains("✓"), "answers are not echoed: {text}");
-    assert!(!text.contains("·") && !text.contains("Religion and lifestyle"), "no progress line: {text}");
+    assert!(text.contains("Step 5 of 6 · Religion and lifestyle"), "the question shows its section: {text}");
+    assert!(!text.contains('%'), "no percentage: {text}");
     let kb = first_keyboard(&last).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"Back"), "{labels:?}");
@@ -3923,4 +3928,140 @@ async fn erasing_a_profile_queues_a_farewell_that_is_sent_once_and_removed() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, 100);
     assert!(sent[0].1.contains("deleted") || sent[0].1.contains("حذف"), "{}", sent[0].1);
+}
+
+// ------------------------------------------------------------------ phase 1: quick wins
+
+#[derive(Default)]
+struct CaretApi {
+    answers: Mutex<Vec<Option<String>>>,
+    actions: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl TelegramApi for CaretApi {
+    async fn get_me(&self) -> Result<BotInfo, TgError> { Ok(BotInfo { id: 1, username: "caret".into() }) }
+    async fn get_updates(&self, _o: i64, _t: u32) -> Result<Vec<Update>, TgError> { Ok(vec![]) }
+    async fn send_message(&self, _c: i64, _h: &str, _k: Option<&Keyboard>) -> Result<i64, TgError> { Ok(1) }
+    async fn answer_callback(&self, _i: &str, text: Option<&str>) -> Result<(), TgError> {
+        self.answers.lock().unwrap().push(text.map(str::to_string));
+        Ok(())
+    }
+    async fn send_chat_action(&self, _c: i64, action: &str) -> Result<(), TgError> {
+        self.actions.lock().unwrap().push(action.to_string());
+        Ok(())
+    }
+    async fn edit_markup(&self, _c: i64, _m: i64, _k: Option<&Keyboard>) -> Result<(), TgError> { Ok(()) }
+    async fn set_commands(&self) -> Result<(), TgError> { Ok(()) }
+    async fn get_file(&self, _f: &str) -> Result<FileInfo, TgError> { Err(TgError::BadRequest("none".into())) }
+    async fn download_file(&self, _f: &FileInfo) -> Result<Vec<u8>, TgError> { Err(TgError::BadRequest("none".into())) }
+}
+
+#[tokio::test]
+async fn a_slow_button_press_is_answered_early_with_a_chat_action() {
+    let api = CaretApi::default();
+    let handler = async {
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        Ok::<_, String>(vec![Reply::AnswerCallback { id: "cb".into(), text: Some("done".into()) }])
+    };
+    let (replies, early) = super::worker::answer_early_or_await(
+        &api,
+        7,
+        "cb",
+        async { "Working…".to_string() },
+        handler,
+        repo::Bot::Staff,
+        std::time::Instant::now(),
+    )
+    .await;
+    assert!(early, "the slow press is answered early");
+    assert_eq!(api.answers.lock().unwrap().as_slice(), &[Some("Working…".to_string())]);
+    assert_eq!(api.actions.lock().unwrap().len(), 1, "one typing action is started while the handler runs");
+    // The handler's own answer is still reported; the caller drops it because the press was already answered.
+    let own = replies.unwrap();
+    assert!(matches!(own.as_slice(), [Reply::AnswerCallback { .. }]));
+}
+
+#[tokio::test]
+async fn a_fast_button_press_keeps_the_handlers_own_toast() {
+    let api = CaretApi::default();
+    let handler = async { Ok::<_, String>(vec![Reply::AnswerCallback { id: "cb".into(), text: Some("quick".into()) }]) };
+    let (replies, early) = super::worker::answer_early_or_await(
+        &api,
+        7,
+        "cb",
+        async { "Working…".to_string() },
+        handler,
+        repo::Bot::Staff,
+        std::time::Instant::now(),
+    )
+    .await;
+    assert!(!early);
+    assert!(api.answers.lock().unwrap().is_empty(), "the helper never answers a fast handler");
+    assert!(api.actions.lock().unwrap().is_empty());
+    let own = replies.unwrap();
+    assert_eq!(own, vec![Reply::AnswerCallback { id: "cb".into(), text: Some("quick".into()) }]);
+}
+
+#[derive(Default)]
+struct LimitApi;
+
+#[async_trait]
+impl TelegramApi for LimitApi {
+    async fn get_me(&self) -> Result<BotInfo, TgError> { Ok(BotInfo { id: 1, username: "limit".into() }) }
+    async fn get_updates(&self, _o: i64, _t: u32) -> Result<Vec<Update>, TgError> { Ok(vec![]) }
+    async fn send_message(&self, _c: i64, _h: &str, _k: Option<&Keyboard>) -> Result<i64, TgError> {
+        Err(TgError::RateLimited { retry_after_secs: 2 })
+    }
+    async fn answer_callback(&self, _i: &str, _t: Option<&str>) -> Result<(), TgError> {
+        Err(TgError::RateLimited { retry_after_secs: 2 })
+    }
+    async fn edit_markup(&self, _c: i64, _m: i64, _k: Option<&Keyboard>) -> Result<(), TgError> {
+        Err(TgError::RateLimited { retry_after_secs: 2 })
+    }
+    async fn set_commands(&self) -> Result<(), TgError> { Ok(()) }
+    async fn get_file(&self, _f: &str) -> Result<FileInfo, TgError> { Err(TgError::BadRequest("none".into())) }
+    async fn download_file(&self, _f: &FileInfo) -> Result<Vec<u8>, TgError> { Err(TgError::BadRequest("none".into())) }
+}
+
+#[tokio::test]
+async fn a_rate_limited_cosmetic_reply_is_dropped_without_waiting() {
+    let pool = test_pool().await;
+    let api = LimitApi;
+    let c = ctx(0);
+    let start = std::time::Instant::now();
+    let delivered = super::worker::deliver_reply(&pool, &api, &Reply::EditMarkup { chat_id: 9, message_id: 3, keyboard: None }, &c).await;
+    assert!(!delivered);
+    assert!(start.elapsed() < Duration::from_secs(1), "a cosmetic reply is dropped, not slept on");
+}
+
+#[tokio::test]
+async fn a_rate_limited_staff_reply_goes_to_the_outbox() {
+    let pool = test_pool().await;
+    let api = LimitApi;
+    let mut c = ctx(0);
+    c.bot = repo::Bot::Staff;
+    let delivered = super::worker::deliver_reply(&pool, &api, &Reply::text(7, "hello"), &c).await;
+    assert!(!delivered);
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_outbox WHERE chat_id = 7 AND bot = 'staff' AND status = 'pending'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 1, "the staff reply is not lost");
+    assert!(repo::due_bot(&pool, repo::Bot::Staff, 10).await.unwrap().is_empty(), "it is delayed, not sent immediately");
+}
+
+#[tokio::test]
+async fn registration_questions_show_a_step_header_that_counts_only_applicable_sections() {
+    let pool = test_pool().await;
+    registration_through_consent(&pool, 100).await;
+    let mut last = Vec::new();
+    for (index, (key, value)) in required_answers().into_iter().take(9).enumerate() {
+        last = answer(&pool, 100, key, value).await;
+        if index == 0 {
+            assert!(texts(&last).contains("Step 1 of 6 · Identity"), "{}", texts(&last));
+        }
+    }
+    // The next question, after the identity fields, opens the appearance section.
+    assert!(texts(&last).contains("Step 2 of 6 · Appearance"), "{}", texts(&last));
 }

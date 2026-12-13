@@ -84,6 +84,12 @@ pub trait TelegramApi: Send + Sync {
         Ok(())
     }
     async fn answer_callback(&self, id: &str, text: Option<&str>) -> Result<(), TgError>;
+    /// Show a chat action ("typing", "upload_document", …) while work runs. Telegram clears it after a few
+    /// seconds, so callers renew it. Purely cosmetic: a failure is ignored, and test doubles need not implement it.
+    async fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+        let _ = (chat_id, action);
+        Ok(())
+    }
     async fn edit_markup(&self, chat_id: i64, message_id: i64, keyboard: Option<&Keyboard>) -> Result<(), TgError>;
     async fn set_commands(&self) -> Result<(), TgError>;
     /// Replace the whole text (and buttons) of a message the bot sent. Used to edit a menu in place.
@@ -340,6 +346,10 @@ impl TelegramApi for HttpTelegramApi {
             body["text"] = json!(t);
         }
         self.call("answerCallbackQuery", body).await.map(|_| ())
+    }
+
+    async fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+        self.call("sendChatAction", json!({ "chat_id": chat_id, "action": action })).await.map(|_| ())
     }
 
     async fn edit_markup(&self, chat_id: i64, message_id: i64, keyboard: Option<&Keyboard>) -> Result<(), TgError> {

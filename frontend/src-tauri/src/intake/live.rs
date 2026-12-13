@@ -234,11 +234,12 @@ async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Un
     let locale = crate::staff::state::locale(pool, chat_id).await.unwrap_or(Locale::Fa);
     let mut replies = Vec::new();
     if let Some(closed) = outcome.closed {
+        let position = repo::queue_position(pool, &closed).await.ok();
         replies.push(Reply::Receipt {
             chat_id,
             queue_id: closed.id,
             message_id: closed.receipt_message_id,
-            text: receipt::closed_text(locale, &closed),
+            text: receipt::closed_text(locale, &closed, position),
             keyboard: receipt::closed_keyboard(locale, &closed),
         });
     }

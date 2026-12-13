@@ -577,6 +577,38 @@ fn add_button(reply: Reply, text: &str, data: &str) -> Reply {
     }
 }
 
+/// How far into the wizard the person is: the position and count of the sections that still apply, so the header
+/// never implies a fixed total when earlier answers decide which sections ask questions.
+fn step_position(wizard: &Wizard, profile: &Profile) -> (usize, usize) {
+    let applicable: Vec<usize> = (0..wizard.sections.len())
+        .filter(|&index| wizard.sections[index].iter().any(|key| should_ask(profile, key)))
+        .collect();
+    let total = applicable.len().max(1);
+    let step = applicable
+        .iter()
+        .position(|&index| index == wizard.section)
+        .map(|position| position + 1)
+        .unwrap_or(total);
+    (step, total)
+}
+
+/// Put the "Step n of m · Section" header at the very top of a question.
+fn with_header(reply: Reply, header: Option<String>) -> Reply {
+    let Some(header) = header else { return reply };
+    match reply {
+        Reply::Send { chat_id, text, keyboard } => Reply::Send { chat_id, text: format!("{header}\n{text}"), keyboard },
+        Reply::RequestContact { chat_id, text, button_text, extra_button } => {
+            Reply::RequestContact { chat_id, text: format!("{header}\n{text}"), button_text, extra_button }
+        }
+        other => other,
+    }
+}
+
+fn step_header(wizard: &Wizard, profile: &Profile, locale: Locale) -> String {
+    let (step, total) = step_position(wizard, profile);
+    render::registration_step_header(locale, step, total, render::section_title(locale, wizard.section))
+}
+
 pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
@@ -667,7 +699,8 @@ async fn ask_wizard(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wiz
     } else {
         reply
     };
-    out.push(with_note(reply, note));
+    let header = step_header(&wizard, &p.profile, link.locale);
+    out.push(with_header(with_note(reply, note), Some(header)));
     Ok(out)
 }
 
@@ -769,9 +802,10 @@ async fn reprompt_invalid(pool: &SqlitePool, link: &Link, _reg: &FieldRegistry, 
     let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
     let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &def.key).unwrap_or(false);
+    let header = step_header(&wizard, &p.profile, loc);
     Ok(vec![
         Reply::text(link.chat_id, message),
-        ask_field_opts(link.chat_id, loc, def, &[], true, true, None, skip_all, Some(&wizard.rev)),
+        with_header(ask_field_opts(link.chat_id, loc, def, &[], true, true, None, skip_all, Some(&wizard.rev)), Some(header)),
     ])
 }
 

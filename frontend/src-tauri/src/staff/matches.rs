@@ -11,7 +11,7 @@ use matchmaking_core::{can_record_outcome, can_record_responses, Interest, Local
 use serde_json::json;
 use sqlx::SqlitePool;
 
-use super::render::{esc, failed, stale_button};
+use super::render::{esc, failed, failure, stale_button, Failure};
 use crate::mm::match_commands::{
     add_match_note_as, compute_scorecard, record_outcome, rescore_match, set_match_hidden, set_match_hold,
     set_response_inner, transition_match_as, undo_transition,
@@ -592,7 +592,10 @@ pub async fn ai_preview(pool: &SqlitePool, match_id: &str, chat_id: i64, loc: Lo
             );
             vec![Reply::Ephemeral { chat_id, text, delete_after_secs: 600 }]
         }
-        Err(error) => vec![Reply::text(chat_id, failed(loc, &error))],
+        Err(error) => {
+            log::warn!("staff AI analysis failed: {error}");
+            vec![Reply::text(chat_id, failure(loc, Failure::classify(&error)))]
+        }
     }
 }
 
