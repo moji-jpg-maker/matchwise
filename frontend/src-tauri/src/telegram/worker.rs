@@ -8,12 +8,14 @@ use super::render;
 use super::repo;
 use super::types::{Reply, Update};
 use crate::mm::photo_repo::{self, PhotoRepo, PhotoStore, MAX_PHOTO_BYTES};
+use crate::runtime::metrics;
 use matchmaking_core::Locale;
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -417,6 +419,16 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         }
         repo::Claim::Fresh | repo::Claim::Retry => {}
     }
+    // Phase 0 measurement: time this update from receipt to its first successful Telegram call, and note a repeat
+    // press of the same button before the handler starts. Nothing here changes what the bot sends.
+    let started = Instant::now();
+    let from_person = is_person_update(&update);
+    let callback = update.callback_query.as_ref().and_then(|c| c.data.as_ref().map(|d| (c.from.id, d.clone())));
+    if let Some((chat_id, data)) = &callback {
+        if press_is_repeat(ctx.bot, *chat_id, data) {
+            metrics::inc_telegram_repeat_press(ctx.bot.as_str());
+        }
+    }
     let chat = update.message.as_ref().map(|m| m.chat.id).or_else(|| update.callback_query.as_ref().map(|c| c.from.id));
     let handled = if let Some(post) = &update.channel_post {
         // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
@@ -444,10 +456,63 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         }
     };
     repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
+    let mut first_response = false;
+    let mut answered = false;
     for r in &replies {
-        deliver_reply(pool, api, r, ctx).await;
+        let delivered = deliver_reply(pool, api, r, ctx).await;
+        if delivered && !first_response {
+            first_response = true;
+            metrics::observe_telegram_first_response(ctx.bot.as_str(), started.elapsed().as_secs_f64());
+        }
+        if delivered && callback.is_some() && !answered && matches!(r, Reply::AnswerCallback { .. }) {
+            answered = true;
+            metrics::observe_telegram_button_answer(ctx.bot.as_str(), started.elapsed().as_secs_f64());
+        }
+    }
+    if from_person && !first_response {
+        metrics::inc_telegram_silent_update(ctx.bot.as_str());
+    }
+    if let Some((chat_id, data)) = &callback {
+        press_finished(ctx.bot, *chat_id, data);
     }
     Ok(())
+}
+
+/// Whether an update came from a person in a private chat, which is the only kind this bot is expected to answer.
+fn is_person_update(update: &Update) -> bool {
+    if let Some(message) = &update.message {
+        return message.from.as_ref().is_some_and(|user| !user.is_bot) && message.chat.kind == "private";
+    }
+    if let Some(callback) = &update.callback_query {
+        return callback.message.as_ref().map_or(true, |message| message.chat.kind == "private");
+    }
+    false
+}
+
+/// When each `(bot, chat, callback data)` press was last handled. Only presses from the last ten seconds are kept,
+/// and the map holds nothing beyond the callback data Telegram already sent us.
+fn press_times() -> &'static Mutex<HashMap<(String, i64, String), Instant>> {
+    static PRESS_TIMES: OnceLock<Mutex<HashMap<(String, i64, String), Instant>>> = OnceLock::new();
+    PRESS_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn press_key(bot: repo::Bot, chat_id: i64, data: &str) -> (String, i64, String) {
+    (bot.as_str().to_string(), chat_id, data.to_string())
+}
+
+/// True when the same button was handled in this chat within the last ten seconds. A press that arrives while a
+/// slow handler runs is only fetched after it finishes, so the previous handler's completion time is the signal.
+fn press_is_repeat(bot: repo::Bot, chat_id: i64, data: &str) -> bool {
+    let Ok(mut times) = press_times().lock() else { return false };
+    let now = Instant::now();
+    times.retain(|_, at| now.duration_since(*at) < Duration::from_secs(10));
+    times.contains_key(&press_key(bot, chat_id, data))
+}
+
+fn press_finished(bot: repo::Bot, chat_id: i64, data: &str) {
+    if let Ok(mut times) = press_times().lock() {
+        times.insert(press_key(bot, chat_id, data), Instant::now());
+    }
 }
 
 /// The locale to answer a failed update in, best-effort: the staff chat's stored locale, else the candidate link's,
@@ -463,71 +528,97 @@ async fn error_locale(pool: &SqlitePool, ctx: &Ctx, chat: i64) -> Locale {
     Locale::Fa
 }
 
-pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) {
+/// Deliver one reply. Returns whether at least one Telegram call for it succeeded, which the caller uses to measure
+/// first-response latency and to count a person's update that ended with no response at all.
+pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) -> bool {
     if let Reply::Menu { chat_id, message_id, text, keyboard } = reply {
         let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
         if let Some(id) = message_id {
-            if let Err(e) = api.edit_message_text(*chat_id, *id, &text, Some(keyboard)).await {
-                // The stored menu may have been deleted, or can no longer be edited. Send a fresh one so the
-                // chat is never left without a response, and remember its id for the next in-place edit.
-                log::debug!("could not edit the staff menu: {e}; sending a new one");
-                match api.send_message(*chat_id, &text, Some(keyboard)).await {
-                    Ok(new_id) => {
-                        let _ = crate::staff::state::set_menu_message(pool, *chat_id, new_id).await;
-                    }
-                    Err(e) => log::warn!("could not send the staff menu: {e}"),
+            match api.edit_message_text(*chat_id, *id, &text, Some(keyboard)).await {
+                Ok(()) => return true,
+                Err(e) => {
+                    // The stored menu may have been deleted, or can no longer be edited. Send a fresh one so the
+                    // chat is never left without a response, and remember its id for the next in-place edit.
+                    log::debug!("could not edit the staff menu: {e}; sending a new one");
+                    return match api.send_message(*chat_id, &text, Some(keyboard)).await {
+                        Ok(new_id) => {
+                            let _ = crate::staff::state::set_menu_message(pool, *chat_id, new_id).await;
+                            true
+                        }
+                        Err(e) => {
+                            log::warn!("could not send the staff menu: {e}");
+                            false
+                        }
+                    };
                 }
             }
         } else {
-            match api.send_message(*chat_id, &text, Some(keyboard)).await {
+            return match api.send_message(*chat_id, &text, Some(keyboard)).await {
                 Ok(id) => {
                     let _ = crate::staff::state::set_menu_message(pool, *chat_id, id).await;
+                    true
                 }
-                Err(e) => log::warn!("could not send the staff menu: {e}"),
-            }
+                Err(e) => {
+                    log::warn!("could not send the staff menu: {e}");
+                    false
+                }
+            };
         }
-        return;
     }
     if let Reply::Receipt { chat_id, queue_id, message_id, text, keyboard } = reply {
-        match message_id {
-            Some(id) => {
-                if let Err(e) = api.edit_message_text(*chat_id, *id, text, keyboard.as_ref()).await {
+        return match message_id {
+            Some(id) => match api.edit_message_text(*chat_id, *id, text, keyboard.as_ref()).await {
+                Ok(()) => true,
+                Err(e) => {
                     log::debug!("could not edit an intake receipt: {e}");
+                    false
                 }
-            }
+            },
             None => match api.send_message(*chat_id, text, keyboard.as_ref()).await {
                 Ok(id) => {
                     let _ = crate::intake::repo::set_receipt(pool, *queue_id, id).await;
+                    true
                 }
-                Err(e) => log::warn!("could not send an intake receipt: {e}"),
+                Err(e) => {
+                    log::warn!("could not send an intake receipt: {e}");
+                    false
+                }
             },
-        }
-        return;
+        };
     }
     if let Reply::BatchReceipt { chat_id, key_prefix, text } = reply {
-        match api.send_message(*chat_id, text, None).await {
+        return match api.send_message(*chat_id, text, None).await {
             Ok(id) => {
                 let _ = crate::intake::repo::set_receipt_for_prefix(pool, key_prefix, id).await;
+                true
             }
-            Err(e) => log::warn!("could not send a batch summary: {e}"),
-        }
-        return;
+            Err(e) => {
+                log::warn!("could not send a batch summary: {e}");
+                false
+            }
+        };
     }
     if let Reply::Ephemeral { chat_id, text, delete_after_secs } = reply {
         let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
-        match api.send_message(*chat_id, &text, None).await {
+        return match api.send_message(*chat_id, &text, None).await {
             Ok(id) => {
                 let _ = crate::staff::ephemeral::record(pool, *chat_id, id, *delete_after_secs).await;
+                true
             }
-            Err(e) => log::warn!("could not send an ephemeral staff message: {e}"),
-        }
-        return;
+            Err(e) => {
+                log::warn!("could not send an ephemeral staff message: {e}");
+                false
+            }
+        };
     }
     if let Reply::SendPhotos { chat_id, profile_id: _, photo_ids } = reply {
-        if let Err(e) = send_reply_photos(pool, api, &ctx.store, *chat_id, photo_ids).await {
-            log::warn!("could not send profile photos: {e}");
-        }
-        return;
+        return match send_reply_photos(pool, api, &ctx.store, *chat_id, photo_ids).await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("could not send profile photos: {e}");
+                false
+            }
+        };
     }
     let mut result = perform(api, reply).await;
     if let Err(TgError::RateLimited { retry_after_secs }) = result {
@@ -535,15 +626,20 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
         tokio::time::sleep(Duration::from_secs(retry_after_secs.min(30) + 1)).await;
         result = perform(api, reply).await;
     }
-    let Err(e) = result else { return };
-    match (&e, reply) {
-        (TgError::Forbidden, Reply::Send { chat_id, .. } | Reply::RequestContact { chat_id, .. } | Reply::RemoveKeyboard { chat_id, .. }) => {
-            // The person blocked the bot: no more messages to them, and one count for the operator alert.
-            let _ = repo::set_notifications_by_chat(pool, *chat_id, false).await;
-            touch(&ctx.status, |s| s.blocked_users += 1);
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            match (&e, reply) {
+                (TgError::Forbidden, Reply::Send { chat_id, .. } | Reply::RequestContact { chat_id, .. } | Reply::RemoveKeyboard { chat_id, .. }) => {
+                    // The person blocked the bot: no more messages to them, and one count for the operator alert.
+                    let _ = repo::set_notifications_by_chat(pool, *chat_id, false).await;
+                    touch(&ctx.status, |s| s.blocked_users += 1);
+                }
+                (_, Reply::Send { .. } | Reply::RequestContact { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
+                _ => {}
+            }
+            false
         }
-        (_, Reply::Send { .. } | Reply::RequestContact { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
-        _ => {}
     }
 }
 
@@ -875,5 +971,37 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoSt
         if sleep_or_cancel(&cancel, Duration::from_secs(2)).await {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod phase0_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn update(value: serde_json::Value) -> Update {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn only_private_messages_from_people_count_as_person_updates() {
+        let private = update(json!({"update_id": 1, "message": {"message_id": 1, "from": {"id": 5, "is_bot": false}, "chat": {"id": 5, "type": "private"}, "text": "hi"}}));
+        assert!(is_person_update(&private));
+        let group = update(json!({"update_id": 2, "message": {"message_id": 1, "from": {"id": 5, "is_bot": false}, "chat": {"id": -5, "type": "group"}, "text": "hi"}}));
+        assert!(!is_person_update(&group));
+        let bot = update(json!({"update_id": 3, "message": {"message_id": 1, "from": {"id": 5, "is_bot": true}, "chat": {"id": 5, "type": "private"}, "text": "hi"}}));
+        assert!(!is_person_update(&bot));
+        let callback = update(json!({"update_id": 4, "callback_query": {"id": "cb", "from": {"id": 5, "is_bot": false}, "data": "x"}}));
+        assert!(is_person_update(&callback));
+    }
+
+    #[test]
+    fn a_second_identical_press_within_ten_seconds_is_a_repeat() {
+        let bot = repo::Bot::Staff;
+        let chat = 900_001;
+        assert!(!press_is_repeat(bot, chat, "phase0:probe"), "the first press is not a repeat");
+        press_finished(bot, chat, "phase0:probe");
+        assert!(press_is_repeat(bot, chat, "phase0:probe"), "the same button again is a repeat");
+        assert!(!press_is_repeat(bot, chat, "phase0:other"), "a different button is not");
     }
 }

@@ -1277,6 +1277,7 @@ pub async fn stop(pool: &SqlitePool, link: &Link) -> R {
 
 /// Consent declined: nothing should remain of the draft.
 async fn discard(pool: &SqlitePool, profile_id: &str) -> Result<(), String> {
+    record_exit(pool, profile_id).await;
     sqlx::query("DELETE FROM mm_registrations WHERE profile_id = ?").bind(profile_id).execute(pool).await.map_err(err)?;
     repo::delete_link(pool, profile_id).await.map_err(err)?;
     MmRepository::delete_profile(pool, profile_id).await.map_err(err)?;
@@ -1285,6 +1286,7 @@ async fn discard(pool: &SqlitePool, profile_id: &str) -> Result<(), String> {
 }
 
 async fn archive(pool: &SqlitePool, profile_id: &str, action: &str) -> Result<(), String> {
+    record_exit(pool, profile_id).await;
     let now = repo::now_str();
     sqlx::query("UPDATE mm_registrations SET state = 'abandoned', archived_at = ?, updated_at = ? WHERE profile_id = ?")
         .bind(&now).bind(&now).bind(profile_id).execute(pool).await.map_err(err)?;
@@ -1292,6 +1294,28 @@ async fn archive(pool: &SqlitePool, profile_id: &str, action: &str) -> Result<()
     MmRepository::audit_as(pool, Actor::Candidate, action, "profile", profile_id, None).await;
     crate::runtime::metrics::inc_registration("abandoned");
     Ok(())
+}
+
+/// Record where a registration stopped, for the drop-off metric. The wizard step is used while the person is
+/// collecting fields; otherwise the registration state itself is the step. Both are fixed words, never free text.
+async fn record_exit(pool: &SqlitePool, profile_id: &str) {
+    let row: Option<(i64, String)> = sqlx::query_as("SELECT chat_id, state FROM mm_registrations WHERE profile_id = ?")
+        .bind(profile_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    let step = match row {
+        Some((chat_id, state)) if state == "collecting" => repo::get_state(pool, chat_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|state| state.get("step").and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "collecting".to_string()),
+        Some((_, state)) => state,
+        None => "unknown".to_string(),
+    };
+    crate::runtime::metrics::inc_registration_exit(repo::Bot::Candidate.as_str(), &step);
 }
 
 // ------------------------------------------------------------------ reminders and expiry
