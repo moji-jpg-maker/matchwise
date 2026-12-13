@@ -83,12 +83,20 @@ export default function IntakePage() {
   const [mode, setMode] = useState<ExtractionMode>(DEFAULT_EXTRACTION_MODE);
   const [runMode, setRunMode] = useState<ExtractionMode>(DEFAULT_EXTRACTION_MODE);
   const [retrying, setRetrying] = useState<number | null>(null);
+  // Inline photo results per profile, so a row keeps its own feedback instead of relying only on a toast.
+  const [photoResults, setPhotoResults] = useState<Record<string, { added: number; rejected: string }>>({});
   // The batch id the live `intake-entry-ready` events belong to, set before the run so early events match.
   const batchIdRef = useRef<string | null>(null);
 
   /** Attach the photo(s) the matchmaker picks to one report row's profile. Only ready JPEG, PNG or WebP are kept. */
   const addPhotos = async (profileId: string) => {
     setAddingPhotos(profileId);
+    setPhotoResults((cur) => {
+      if (!(profileId in cur)) return cur;
+      const next = { ...cur };
+      delete next[profileId];
+      return next;
+    });
     try {
       let paths: string[];
       try {
@@ -100,6 +108,13 @@ export default function IntakePage() {
       if (paths.length === 0) return;
       try {
         const res = await invoke<AddPhotosResult>('mm_add_profile_photos', { profileId, paths, locale });
+        setPhotoResults((cur) => ({
+          ...cur,
+          [profileId]: {
+            added: res.photos.length,
+            rejected: res.rejected.length > 0 ? describeRejections(res.rejected, t) : '',
+          },
+        }));
         if (res.photos.length > 0) toast.success(t('photosPanel.added', { count: fmt.number(res.photos.length) }));
         if (res.rejected.length > 0) {
           toast.warning(t('photosPanel.rejected', { items: describeRejections(res.rejected, t) }));
@@ -417,11 +432,12 @@ export default function IntakePage() {
             </div>
             <div className="divide-y">
               {report.entries.map((e) => (
-                <div key={e.index} className="p-3 flex items-start gap-3 text-sm">
+                <div key={e.index} className="p-3 flex flex-wrap items-start gap-3 text-sm">
                   <span className="text-gray-400 w-8 shrink-0">#{fmt.number(e.index)}</span>
                   <div className="flex-1 min-w-0">
                     <div className="font-medium truncate"><bdi>{e.label}</bdi></div>
                     {e.reason && <div className="text-xs text-amber-700">{e.reason}</div>}
+                    {!e.profile_id && <div className="text-xs text-gray-500">{t('intake.photosNeedProfile')}</div>}
                     <div className="text-xs text-gray-500">
                       {t('intake.sourceBreakdown', { rules: fmt.number(e.rule_count), ai: fmt.number(e.ai_count) })}
                       {(() => {
@@ -442,18 +458,31 @@ export default function IntakePage() {
                         </ul>
                       </details>
                     )}
+                    {(() => {
+                      const result = e.profile_id ? photoResults[e.profile_id] : undefined;
+                      if (!result) return null;
+                      return (
+                        <div className="text-xs mt-1 space-y-0.5">
+                          {result.added > 0 && (
+                            <div className="text-green-700">{t('photosPanel.added', { count: fmt.number(result.added) })}</div>
+                          )}
+                          {result.rejected && <div className="text-amber-700">{t('photosPanel.rejected', { items: result.rejected })}</div>}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <span className={`text-xs px-2 py-0.5 rounded shrink-0 ${e.outcome === 'dropped' ? 'bg-red-100 text-red-800' : e.outcome === 'parsed' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-700'}`}>
                     {e.outcome === 'parsed' ? t('intake.outcomeParsed') : e.outcome === 'dropped' ? t('intake.outcomeDropped') : e.outcome}
                   </span>
                   <span className="text-xs text-gray-500 w-16 text-end shrink-0">{t('intake.suggestionsShort', { count: fmt.number(e.suggestions) })}</span>
-                  {runMode === 'ai_only' && e.profile_id && (e.llm_status === 'failed' || e.llm_status === 'unavailable') && (
-                    <Button size="sm" variant="outline" disabled={busy || retrying !== null} onClick={() => void retryEntry(e)}>
-                      {retrying === e.index ? t('intake.working') : t('extraction.retry')}
-                    </Button>
-                  )}
-                  {e.profile_id && (
-                    <>
+                  <div className="flex w-full flex-wrap items-center justify-end gap-3 sm:w-auto sm:shrink-0">
+                    {runMode === 'ai_only' && e.profile_id && (e.llm_status === 'failed' || e.llm_status === 'unavailable') && (
+                      <Button size="sm" variant="outline" disabled={busy || retrying !== null} onClick={() => void retryEntry(e)}>
+                        {retrying === e.index ? t('intake.working') : t('extraction.retry')}
+                      </Button>
+                    )}
+                    {e.profile_id && (
+                      <>
                       <button
                         className="text-xs text-gray-600 hover:underline shrink-0 inline-flex items-center gap-1 disabled:opacity-50"
                         onClick={() => void addPhotos(e.profile_id!)}
@@ -467,8 +496,9 @@ export default function IntakePage() {
                       <button className="text-xs text-blue-600 hover:underline shrink-0" onClick={() => router.push(`/profile?id=${encodeURIComponent(e.profile_id!)}`)}>
                         {t('intake.open')}
                       </button>
-                    </>
-                  )}
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

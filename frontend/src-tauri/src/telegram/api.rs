@@ -60,8 +60,8 @@ pub trait TelegramApi: Send + Sync {
     async fn get_updates(&self, offset: i64, timeout_secs: u32) -> Result<Vec<Update>, TgError>;
     async fn send_message(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<i64, TgError>;
     /// Send a message with a reply keyboard whose button asks Telegram to share the person's phone number.
-    async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str) -> Result<i64, TgError> {
-        let _ = button_text;
+    async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str, extra_button: Option<&str>) -> Result<i64, TgError> {
+        let _ = (button_text, extra_button);
         self.send_message(chat_id, html, None).await
     }
     /// Send a message and remove any reply keyboard the chat still shows.
@@ -122,7 +122,9 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
         Reply::Send { chat_id, text, keyboard } => {
             api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), keyboard.as_ref()).await.map(|_| ())
         }
-        Reply::RequestContact { chat_id, text, button_text } => api.send_contact_request(*chat_id, text, button_text).await.map(|_| ()),
+        Reply::RequestContact { chat_id, text, button_text, extra_button } => {
+            api.send_contact_request(*chat_id, text, button_text, extra_button.as_deref()).await.map(|_| ())
+        }
         Reply::RemoveKeyboard { chat_id, text } => api.send_remove_keyboard(*chat_id, text).await.map(|_| ()),
         Reply::AnswerCallback { id, text } => api.answer_callback(id, text.as_deref()).await,
         Reply::EditMarkup { chat_id, message_id, keyboard } => api.edit_markup(*chat_id, *message_id, keyboard.as_ref()).await,
@@ -279,13 +281,17 @@ impl TelegramApi for HttpTelegramApi {
         Ok(r.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
     }
 
-    async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str) -> Result<i64, TgError> {
+    async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str, extra_button: Option<&str>) -> Result<i64, TgError> {
+        let mut keyboard = vec![json!([{ "text": button_text, "request_contact": true }])];
+        if let Some(extra) = extra_button {
+            keyboard.push(json!([{ "text": extra }]));
+        }
         let body = json!({
             "chat_id": chat_id,
             "text": html,
             "parse_mode": "HTML",
             "reply_markup": {
-                "keyboard": [[{ "text": button_text, "request_contact": true }]],
+                "keyboard": keyboard,
                 "resize_keyboard": true,
                 "one_time_keyboard": true
             }

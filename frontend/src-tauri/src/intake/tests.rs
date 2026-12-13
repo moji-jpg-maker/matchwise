@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use matchmaking_core::autonomy::{Actor, AiGate, AutonomyPolicy, Level};
-use matchmaking_core::{Profile, Provenance, Value};
+use matchmaking_core::{Locale, Profile, Provenance, Value};
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 use super::import::import_channel;
 use super::document::{self, DocError, DocKind, MAX_DOCUMENT_BYTES};
 use super::live;
+use super::receipt;
 use super::repo;
 use super::segment::{segment, ForwardOrigin, OriginKind, SegmentConfig, SourceKind, Unit};
 use super::worker::{self, Blocked, IntakeWorkerConfig, WorkerDeps};
@@ -270,6 +271,7 @@ fn receipts(replies: &[Reply]) -> Vec<(i64, Option<i64>, String)> {
 async fn a_text_and_photos_accumulate_into_one_queued_bundle() {
     let pool = test_pool().await;
     let chat = -200;
+    crate::staff::state::set_locale(&pool, chat, Locale::En).await.unwrap();
 
     let first = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, Some("Sara, 30"), None)).await.unwrap();
     let (queue_id, message_id, text) = receipts(&first).pop().unwrap();
@@ -295,18 +297,28 @@ async fn a_text_and_photos_accumulate_into_one_queued_bundle() {
 async fn a_photo_bundle_with_no_text_closes_as_orphan() {
     let pool = test_pool().await;
     let chat = -201;
+    crate::staff::state::set_locale(&pool, chat, Locale::Fa).await.unwrap();
     let replies = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, None, Some("file-1"))).await.unwrap();
-    let (queue_id, _, _) = receipts(&replies).pop().unwrap();
+    let (queue_id, _, text) = receipts(&replies).pop().unwrap();
+    assert!(text.contains("منتظر متن معرفی"), "the first receipt waits for text: {text}");
 
     repo::close_quiet(&pool, 20, 1030).await.unwrap();
     let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
     assert_eq!(row.status, "orphan", "photos with no text never become a profile");
+    let closed = receipt::closed_text(Locale::Fa, &row);
+    assert!(closed.contains("ذخیره نشد"), "the orphan receipt says nothing was saved: {closed}");
+    assert!(!closed.contains("در صف") && !closed.contains("Queued"), "it is never called queued: {closed}");
+    let keyboard = receipt::closed_keyboard(Locale::Fa, &row).expect("the orphan receipt offers a find button");
+    assert!(keyboard.iter().flatten().any(|b| b.callback_data == "pr:find:0"), "{keyboard:?}");
+    let photos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_profile_photos").fetch_one(&pool).await.unwrap();
+    assert_eq!(photos, 0, "nothing was saved for an orphan");
 }
 
 #[tokio::test]
 async fn a_second_text_starts_a_new_person_and_queues_the_first() {
     let pool = test_pool().await;
     let chat = -202;
+    crate::staff::state::set_locale(&pool, chat, Locale::En).await.unwrap();
     let first = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, Some("Sara, 30"), None)).await.unwrap();
     let (first_id, _, _) = receipts(&first).pop().unwrap();
 
@@ -318,6 +330,54 @@ async fn a_second_text_starts_a_new_person_and_queues_the_first() {
 
     assert_eq!(repo::get(&pool, first_id).await.unwrap().unwrap().status, "queued");
     assert_eq!(repo::get(&pool, *second_id).await.unwrap().unwrap().status, "collecting");
+}
+
+#[tokio::test]
+async fn a_second_photo_outside_the_window_closes_the_first_as_an_orphan() {
+    let pool = test_pool().await;
+    let chat = -203;
+    crate::staff::state::set_locale(&pool, chat, Locale::Fa).await.unwrap();
+    let first = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, None, Some("file-1"))).await.unwrap();
+    let (first_id, _, _) = receipts(&first).pop().unwrap();
+
+    let second = live::collect_staff_message(&pool, chat, &message(2, chat, 1030, None, Some("file-2"))).await.unwrap();
+    let closed = second
+        .iter()
+        .find_map(|r| match r {
+            Reply::Receipt { queue_id, text, keyboard, .. } if *queue_id == first_id => Some((text.clone(), keyboard.clone())),
+            _ => None,
+        })
+        .expect("the first row is closed with a receipt");
+    assert!(closed.0.contains("ذخیره نشد"), "the closed row says it was not saved: {}", closed.0);
+    assert!(
+        closed.1.unwrap().iter().flatten().any(|b| b.callback_data == "pr:find:0"),
+        "the orphan receipt offers the find button"
+    );
+    assert_eq!(repo::get(&pool, first_id).await.unwrap().unwrap().status, "orphan");
+}
+
+#[tokio::test]
+async fn a_persian_chat_gets_persian_receipts() {
+    let pool = test_pool().await;
+    let chat = -204;
+    crate::staff::state::set_locale(&pool, chat, Locale::Fa).await.unwrap();
+    let replies = live::collect_staff_message(&pool, chat, &message(1, chat, 1000, Some("سارا، ۳۰"), None)).await.unwrap();
+    let (queue_id, _, text) = receipts(&replies).pop().unwrap();
+    assert!(text.contains("در حال جمع‌آوری"), "{text}");
+    repo::close_quiet(&pool, 20, 1030).await.unwrap();
+    let row = repo::get(&pool, queue_id).await.unwrap().unwrap();
+    assert_eq!(row.status, "queued");
+    assert!(receipt::closed_text(Locale::Fa, &row).contains("در صف ساخت پروفایل"), "the queued receipt is Persian");
+}
+
+#[test]
+fn the_created_receipt_warns_when_fewer_photos_were_saved() {
+    let (text, _) = receipt::created_text(Locale::En, "p1", "Sara", 3, 2, 1, false);
+    assert!(text.contains("1 photo") && text.contains("not saved"), "{text}");
+    let (text, _) = receipt::created_text(Locale::Fa, "p1", "سارا", 3, 2, 1, false);
+    assert!(text.contains("ذخیره نشد"), "{text}");
+    let (text, _) = receipt::created_text(Locale::En, "p1", "Sara", 3, 2, 2, false);
+    assert!(!text.contains("not saved"), "no warning when every photo was saved: {text}");
 }
 
 struct NoApi;

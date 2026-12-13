@@ -4,7 +4,7 @@
 //! notices carry only a kind label, a short profile reference and an Open button; message text never leaves the
 //! thread.
 
-use chrono::Utc;
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 use matchmaking_core::autonomy::Actor;
 use matchmaking_core::{Locale, Value};
 use sqlx::SqlitePool;
@@ -375,16 +375,70 @@ pub(crate) async fn invite_message(pool: &SqlitePool, profile_id: &str, chat_id:
     }
 }
 
+const JALALI_MONTHS: [&str; 12] = [
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+];
+
+/// Iran is a fixed +03:30 since daylight saving was dropped in 2022.
+const IRAN_OFFSET_SECS: i32 = 3 * 3600 + 30 * 60;
+
+/// A readable expiry in Iran time: Jalali with Persian digits for Fa, Gregorian for En, plus the hours left.
+pub(crate) fn format_expiry(loc: Locale, expires_at: &str) -> String {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(expires_at) else {
+        return expires_at.to_string();
+    };
+    let Some(offset) = FixedOffset::east_opt(IRAN_OFFSET_SECS) else {
+        return expires_at.to_string();
+    };
+    let iran = parsed.with_timezone(&offset);
+    let remaining_hours = (parsed.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) / 3600;
+    match loc {
+        Locale::En => {
+            let date = iran.format("%d %b %Y, %H:%M").to_string();
+            format!("{date} Iran time (in {remaining_hours} hours)")
+        }
+        Locale::Fa => {
+            let Some((jy, jm, jd)) = matchmaking_core::jalaali::to_jalali(iran.year(), iran.month(), iran.day()) else {
+                return expires_at.to_string();
+            };
+            let month = JALALI_MONTHS.get(jm as usize - 1).copied().unwrap_or("");
+            let date = format!("{jd} {month} {jy}، ساعت {:02}:{:02}", iran.hour(), iran.minute());
+            let date = matchmaking_core::localize_digits(loc, &date);
+            let hours = matchmaking_core::localize_digits(loc, &remaining_hours.to_string());
+            format!("{date} ({hours} ساعت دیگر)")
+        }
+    }
+}
+
 /// The invite message body. With a bot username it is a tappable link; without one it is the code plus the `/start`
-/// command the person can send.
+/// command the person can send, and a note that the candidate bot has not been started.
 fn invite_text(loc: Locale, link: Option<&str>, code: &str, expires_at: &str) -> String {
     let target = match link {
         Some(link) => format!("<a href=\"{}\">{}</a>", esc(link), esc(link)),
-        None => format!("<code>{}</code>", esc(code)),
+        None => format!("<code>/start {}</code>", esc(code)),
     };
+    let expiry = format_expiry(loc, expires_at);
+    let not_started = if link.is_none() {
+        loc.pick(
+            "\nThe candidate bot has not been started yet, so there is no link to open.",
+            "\nربات داوطلب هنوز راه‌اندازی نشده، پس پیوندی برای باز کردن نیست.",
+        )
+    } else {
+        ""
+    };
+    let delete_note = loc.pick(
+        "This message is deleted after 10 minutes; send the link now.",
+        "این پیام پس از ۱۰ دقیقه پاک می‌شود؛ پیوند را همین حالا برای فرد بفرستید.",
+    );
     match loc {
-        Locale::En => format!("<b>Invite</b>\n{target}\nCode: <code>{}</code>\nExpires: {}", esc(code), esc(expires_at)),
-        Locale::Fa => format!("<b>دعوت‌نامه</b>\n{target}\nکد: <code>{}</code>\nانقضا: {}", esc(code), esc(expires_at)),
+        Locale::En => format!(
+            "<b>Invite</b>\n{target}\nCode: <code>{}</code>\nExpires: {expiry}{not_started}\n{delete_note}",
+            esc(code)
+        ),
+        Locale::Fa => format!(
+            "<b>دعوت‌نامه</b>\n{target}\nکد: <code>{}</code>\nانقضا: {expiry}{not_started}\n{delete_note}",
+            esc(code)
+        ),
     }
 }
 

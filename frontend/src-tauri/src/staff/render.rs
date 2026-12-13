@@ -165,6 +165,11 @@ pub fn cancel_button(locale: Locale) -> crate::telegram::types::InlineButton {
     button(locale.pick("✖ Cancel", "✖ لغو"), "flow:cancel")
 }
 
+/// The Cancel button on the field-edit prompt: it closes the edit without changing the stored value.
+pub fn edit_cancel_button(locale: Locale) -> crate::telegram::types::InlineButton {
+    button(locale.pick("✖ Cancel, keep current value", "✖ لغو، بدون تغییر"), "flow:cancel")
+}
+
 /// A typed-flow prompt: a message that asks for input, with one Cancel button.
 pub fn flow_prompt(chat_id: i64, locale: Locale, text: impl Into<String>) -> Reply {
     Reply::Send { chat_id, text: text.into(), keyboard: Some(vec![vec![cancel_button(locale)]]) }
@@ -179,6 +184,22 @@ pub fn with_cancel(reply: Reply, locale: Locale) -> Reply {
         }
         other => other,
     }
+}
+
+/// Append the field-edit Cancel button (which says the value is kept) to a prompt.
+pub fn with_edit_cancel(reply: Reply, locale: Locale) -> Reply {
+    match reply {
+        Reply::Send { chat_id, text, mut keyboard } => {
+            keyboard.get_or_insert_with(Vec::new).push(vec![edit_cancel_button(locale)]);
+            Reply::Send { chat_id, text, keyboard }
+        }
+        other => other,
+    }
+}
+
+/// Confirmation after a field edit is cancelled: the stored value is untouched.
+pub fn edit_cancelled(locale: Locale) -> String {
+    pick(locale, "Cancelled; nothing changed.", "لغو شد؛ چیزی تغییر نکرد.")
 }
 
 /// A short, localized label for an open flow, used when an idle one is cancelled.

@@ -26,6 +26,15 @@ pub const MAX_FAREWELL_ATTEMPTS: i64 = 3;
 /// Photos fetched per poll round. Keeps a backlog from holding up the next batch of messages.
 const PHOTOS_PER_ROUND: i64 = 10;
 
+/// The settings key that holds a bot's own username. The two bots are kept apart so the staff bot can never
+/// overwrite the candidate bot's username, which every invite link is built from.
+pub(crate) fn username_meta_key(bot: repo::Bot) -> &'static str {
+    match bot {
+        repo::Bot::Candidate => "telegram_bot_username",
+        repo::Bot::Staff => "telegram_staff_bot_username",
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DownloadStats {
     pub stored: usize,
@@ -700,7 +709,7 @@ impl TelegramRuntime {
         if bot == repo::Bot::Candidate {
             let _ = api.set_commands().await; // cosmetic; the staff bot pushes scoped menus instead
         }
-        repo::set_meta(&pool, "telegram_bot_username", &me.username).await.map_err(|e| TgError::Other(e.to_string()))?;
+        repo::set_meta(&pool, username_meta_key(bot), &me.username).await.map_err(|e| TgError::Other(e.to_string()))?;
         let run = self.status.lock().map(|s| s.run).unwrap_or(0) + 1;
         if let Ok(mut s) = self.status.lock() {
             *s = RuntimeStatus { running: true, bot_username: Some(me.username.clone()), run, ..Default::default() };

@@ -513,6 +513,7 @@ export const fa: DeepString<Catalog> = {
     outcomeDropped: 'کنار گذاشته شد',
     suggestionsShort: '{count} پیشنهاد',
     open: 'باز کردن',
+    photosNeedProfile: 'پروفایلی ساخته نشد، پس نمی‌توان عکس افزود. متن را اصلاح و دوباره بخوانید.',
     batchAccept: 'پذیرش گروهی',
     acceptSummary: '{accepted} پذیرفته شد · {skipped} دست‌نخورده ماند',
     acceptRefused: ' (پذیرش ساده جایی که شخص از قبل مقدار دیگری دارد رد می‌شود)',

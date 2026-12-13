@@ -338,6 +338,14 @@ async fn english(pool: &SqlitePool, chat: i64) {
     crate::staff::state::set_locale(pool, chat, Locale::En).await.unwrap();
 }
 
+/// A 1×1 PNG, enough for `infer` to recognise an image.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+    0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+    0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
 #[tokio::test]
 async fn a_sensitive_value_is_masked_in_the_card_html() {
     let pool = test_pool().await;
@@ -464,6 +472,102 @@ async fn a_staff_edit_is_stored_as_matchmaker_and_audited() {
             .unwrap();
     assert_eq!(action, "staff_edit_field");
     assert_eq!(detail.as_deref(), Some("city"));
+}
+
+#[tokio::test]
+async fn the_field_prompt_offers_one_cancel_and_no_skip() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_profile(&pool, "p1", &[("city", Value::Text("Shiraz".into()), Provenance::User)]).await;
+
+    let picker = handle_update(&pool, &tap(1, 1, "pr:edit:p1"), &ctx).await.unwrap();
+    let field_button = find_button(&picker, "pr:ef:").expect("a field button");
+    let prompt = handle_update(&pool, &tap(2, 1, &field_button), &ctx).await.unwrap();
+    assert!(find_button(&prompt, "flow:cancel").is_some(), "the edit prompt offers Cancel");
+    assert!(find_button(&prompt, "pf:skip").is_none(), "the duplicate skip button is gone: {prompt:?}");
+    let labels = prompt
+        .iter()
+        .filter_map(|r| match r {
+            Reply::Send { keyboard: Some(kb), .. } => Some(kb.iter().flatten().map(|b| b.text.clone()).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(labels.iter().any(|l| l == "✖ Cancel, keep current value"), "{labels:?}");
+}
+
+#[tokio::test]
+async fn cancelling_a_field_edit_returns_the_card_and_keeps_the_value() {
+    let pool = test_pool().await;
+    let (rt, _api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_profile(&pool, "p1", &[("city", Value::Text("Shiraz".into()), Provenance::User)]).await;
+
+    let picker = handle_update(&pool, &tap(1, 1, "pr:edit:p1"), &ctx).await.unwrap();
+    let field_button = find_button(&picker, "pr:ef:").expect("a field button");
+    handle_update(&pool, &tap(2, 1, &field_button), &ctx).await.unwrap();
+    let cancelled = handle_update(&pool, &tap(3, 1, "flow:cancel"), &ctx).await.unwrap();
+    let text = texts(&cancelled);
+    assert!(text.contains("Cancelled; nothing changed."), "{text}");
+    assert!(text.contains("Shiraz"), "the card follows the toast: {text}");
+    assert!(crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state).is_none());
+    let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    assert_eq!(stored.profile.fields.get("city").unwrap().value, Value::Text("Shiraz".into()));
+}
+
+#[tokio::test]
+async fn a_duplicate_photo_is_not_reported_as_added_and_the_flow_stays_open() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    crate::staff::state::set_locale(&pool, 1, Locale::Fa).await.unwrap();
+    seed_profile(&pool, "pdup", &[("full_name", Value::Text("Sara".into()), Provenance::User)]).await;
+    api.files.lock().unwrap().insert("dup".into(), PNG.to_vec());
+
+    handle_update(&pool, &tap(1, 1, "pr:pha:pdup"), &ctx).await.unwrap();
+    let first = handle_update(&pool, &routed_photo(2, 10, 1, "dup"), &ctx).await.unwrap();
+    assert!(texts(&first).contains("افزوده شد"), "the first photo is added: {}", texts(&first));
+    let second = handle_update(&pool, &routed_photo(3, 11, 1, "dup"), &ctx).await.unwrap();
+    let text = texts(&second);
+    assert!(text.contains("ذخیره نشد"), "the duplicate is refused: {text}");
+    assert!(!text.contains("افزوده شد"), "nothing claims success: {text}");
+    assert!(find_button(&second, "flow:cancel").is_some(), "the prompt stays actionable");
+    assert_eq!(
+        crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state).and_then(|s| s.get("flow").and_then(|f| f.as_str().map(String::from))).as_deref(),
+        Some("profile_photo_add"),
+        "the flow stays open for the rest of an album"
+    );
+    let photos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_profile_photos WHERE profile_id='pdup'").fetch_one(&pool).await.unwrap();
+    assert_eq!(photos, 1);
+}
+
+#[tokio::test]
+async fn two_album_photos_are_both_attached_and_done_clears_the_flow() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_profile(&pool, "padd", &[("full_name", Value::Text("Sara".into()), Provenance::User)]).await;
+    let mut second = PNG.to_vec();
+    second.push(0);
+    api.files.lock().unwrap().insert("img1".into(), PNG.to_vec());
+    api.files.lock().unwrap().insert("img2".into(), second);
+
+    handle_update(&pool, &tap(1, 1, "pr:pha:padd"), &ctx).await.unwrap();
+    handle_update(&pool, &routed_photo(2, 10, 1, "img1"), &ctx).await.unwrap();
+    handle_update(&pool, &routed_photo(3, 11, 1, "img2"), &ctx).await.unwrap();
+
+    let photos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_profile_photos WHERE profile_id='padd'").fetch_one(&pool).await.unwrap();
+    assert_eq!(photos, 2, "both album photos are attached");
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_intake_queue").fetch_one(&pool).await.unwrap();
+    assert_eq!(queued, 0, "nothing falls through to intake");
+
+    let done = handle_update(&pool, &tap(4, 1, "pr:phx:padd"), &ctx).await.unwrap();
+    assert!(texts(&done).contains("Photos</b> (2)"), "the photo list is shown: {}", texts(&done));
+    assert!(crate::staff::state::get(&pool, 1).await.unwrap().and_then(|s| s.state).is_none(), "Done clears the flow");
 }
 
 async fn seed_suggestion(pool: &SqlitePool, profile_id: &str, field: &str, value: Value) -> i64 {
@@ -1066,6 +1170,67 @@ async fn create_invite_sends_an_ephemeral_link_the_sweeper_deletes() {
     let removed = crate::staff::ephemeral::sweep(&pool, api.as_ref()).await.unwrap();
     assert!(removed >= 1);
     assert!(api.deleted.lock().unwrap().iter().any(|(chat, _)| *chat == 1));
+}
+
+#[tokio::test]
+async fn the_invite_link_uses_the_candidate_bot_whatever_started_first() {
+    let pool = test_pool().await;
+    seed_person(&pool, "p1", "Sara").await;
+    for (started, candidate, staff) in [
+        ([crate::telegram::repo::Bot::Candidate, crate::telegram::repo::Bot::Staff], "candidate_one", "staff_one"),
+        ([crate::telegram::repo::Bot::Staff, crate::telegram::repo::Bot::Candidate], "candidate_two", "staff_two"),
+    ] {
+        for bot in started {
+            let username = if bot == crate::telegram::repo::Bot::Candidate { candidate } else { staff };
+            let key = crate::telegram::worker::username_meta_key(bot);
+            crate::telegram::repo::set_meta(&pool, key, username).await.unwrap();
+        }
+        assert_eq!(
+            crate::telegram::repo::get_meta(&pool, "telegram_bot_username").await.unwrap().as_deref(),
+            Some(candidate)
+        );
+        assert_eq!(
+            crate::telegram::repo::get_meta(&pool, "telegram_staff_bot_username").await.unwrap().as_deref(),
+            Some(staff)
+        );
+        let replies = super::inbox::invite_message(&pool, "p1", 1, Locale::En).await;
+        let text = replies
+            .iter()
+            .find_map(|r| match r {
+                Reply::Ephemeral { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("an invite is shown");
+        assert!(text.contains(&format!("https://t.me/{candidate}?start=")), "{text}");
+        assert!(!text.contains(staff), "the staff bot is never the link target: {text}");
+        assert!(text.contains("deleted after 10 minutes"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_invite_without_a_candidate_username_shows_start_and_a_note() {
+    let pool = test_pool().await;
+    seed_person(&pool, "p1", "Sara").await;
+    let replies = super::inbox::invite_message(&pool, "p1", 1, Locale::En).await;
+    let text = replies
+        .iter()
+        .find_map(|r| match r {
+            Reply::Ephemeral { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("an invite is shown");
+    assert!(text.contains("/start "), "the code is paired with /start: {text}");
+    assert!(text.contains("has not been started"), "{text}");
+}
+
+#[test]
+fn the_invite_expiry_is_readable_iran_time() {
+    let expires = "2026-12-15T07:06:00Z"; // 10:36 in Iran
+    let fa = super::inbox::format_expiry(Locale::Fa, expires);
+    assert!(fa.contains("۲۴ آذر ۱۴۰۵") && fa.contains("۱۰:۳۶"), "{fa}");
+    assert!(!fa.contains('T') && !fa.contains('Z'), "no raw RFC3339 text: {fa}");
+    let en = super::inbox::format_expiry(Locale::En, expires);
+    assert!(en.contains("15 Dec 2026, 10:36 Iran time"), "{en}");
 }
 
 #[tokio::test]

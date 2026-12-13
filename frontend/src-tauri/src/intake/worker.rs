@@ -113,7 +113,10 @@ async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bo
             if let Ok(closed) = repo::close_quiet(&deps.pool, deps.config.quiet_secs, now).await {
                 for id in closed {
                     if let Ok(Some(row)) = repo::get(&deps.pool, id).await {
-                        edit_receipt(&deps, &row, &receipt::queued_text(Locale::En), None).await;
+                        let locale = receipt_locale(&deps, &row).await;
+                        let text = receipt::closed_text(locale, &row);
+                        let keyboard = receipt::closed_keyboard(locale, &row);
+                        edit_receipt(&deps, &row, &text, keyboard.as_ref()).await;
                     }
                 }
             }
@@ -240,7 +243,7 @@ pub(crate) async fn process_row_with(
     let view = service::extract_profile_in_mode(pool, Some(&session), ExtractionMode::RulesAi, &profile_id, None, None, true, Actor::System, &|_| {}).await?;
     settle_intake(pool, &profile_id, view.run_id).await?;
 
-    attach_photos(deps, row, &profile_id).await?;
+    let saved_photos = attach_photos(deps, row, &profile_id).await?;
     let duplicate = flag_duplicates(pool, &profile_id).await?;
 
     // The profile is created active; hand it to the matching scheduler.
@@ -252,22 +255,32 @@ pub(crate) async fn process_row_with(
             Some(Value::Text(text)) => text.clone(),
             _ => String::new(),
         };
-        let photos = photo_repo::PhotoRepo::count(pool, &profile_id).await.map_err(|e| e.to_string())? as usize;
-        let (text, keyboard) = receipt::created_text(Locale::En, &profile_id, &name, stored.profile.fields.len(), photos, duplicate);
+        let locale = receipt_locale(deps, row).await;
+        let (text, keyboard) = receipt::created_text(
+            locale,
+            &profile_id,
+            &name,
+            stored.profile.fields.len(),
+            row.photos.len(),
+            saved_photos,
+            duplicate,
+        );
         edit_receipt(deps, row, &text, Some(&keyboard)).await;
     }
     Ok(())
 }
 
-async fn attach_photos(deps: &WorkerDeps, row: &QueueRow, profile_id: &str) -> Result<(), String> {
+/// Attach the row's photos and return how many were actually stored this time.
+async fn attach_photos(deps: &WorkerDeps, row: &QueueRow, profile_id: &str) -> Result<usize, String> {
     match SourceKind::parse(&row.source_kind) {
         Some(SourceKind::Export) => {
             let paths: Vec<PathBuf> = row.photos.iter().map(PathBuf::from).collect();
-            photo_repo::add_paths(&deps.pool, &deps.store, profile_id, &paths).await?;
+            let outcome = photo_repo::add_paths(&deps.pool, &deps.store, profile_id, &paths).await?;
+            Ok(outcome.photos.len())
         }
         _ => {
             let Some(api) = &deps.staff_api else {
-                return if row.photos.is_empty() { Ok(()) } else { Err("no staff bot is available to download the photos".into()) };
+                return if row.photos.is_empty() { Ok(0) } else { Err("no staff bot is available to download the photos".into()) };
             };
             let mut items: Vec<(String, Vec<u8>)> = Vec::new();
             for (index, file_id) in row.photos.iter().enumerate() {
@@ -276,10 +289,10 @@ async fn attach_photos(deps: &WorkerDeps, row: &QueueRow, profile_id: &str) -> R
                     Err(error) => log::warn!("an intake photo could not be downloaded: {error}"),
                 }
             }
-            photo_repo::add_bytes(&deps.pool, &deps.store, profile_id, &items).await?;
+            let outcome = photo_repo::add_bytes(&deps.pool, &deps.store, profile_id, &items).await?;
+            Ok(outcome.photos.len())
         }
     }
-    Ok(())
 }
 
 async fn download_photo(api: &dyn TelegramApi, file_id: &str) -> Result<Vec<u8>, String> {
@@ -293,13 +306,23 @@ async fn flag_duplicates(pool: &SqlitePool, profile_id: &str) -> Result<bool, St
 }
 
 pub(crate) async fn handle_failure(deps: &WorkerDeps, row: &QueueRow, error: &str) {
-    let text = receipt::failed_text(Locale::En, error);
-    if row.attempts >= deps.config.max_attempts {
+    let locale = receipt_locale(deps, row).await;
+    let final_attempt = row.attempts >= deps.config.max_attempts;
+    let text = receipt::failed_text(locale, error, final_attempt);
+    if final_attempt {
         let _ = repo::mark_failed(&deps.pool, row.id, error).await;
         edit_receipt(deps, row, &text, None).await;
     } else {
         let _ = repo::requeue(&deps.pool, row.id, error).await;
         edit_receipt(deps, row, &text, None).await;
+    }
+}
+
+/// The staff chat's language, or Persian when the row has no staff chat (a channel post).
+async fn receipt_locale(deps: &WorkerDeps, row: &QueueRow) -> Locale {
+    match row.chat_id {
+        Some(chat_id) => crate::staff::state::locale(&deps.pool, chat_id).await.unwrap_or(Locale::Fa),
+        None => Locale::Fa,
     }
 }
 

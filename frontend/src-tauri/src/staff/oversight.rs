@@ -30,11 +30,11 @@ pub async fn intake_summary(pool: &SqlitePool, locale: Locale) -> String {
     let calls = intake_repo::calls_today(pool).await.unwrap_or(0);
     match locale {
         Locale::En => format!(
-            "<b>Intake</b>\nCollecting: {}\nQueued: {}\nDone: {}\nFailed: {}\nOrphan: {}\nDuplicate: {}\nModel calls today: {}",
+            "<b>Intake</b>\nCollecting: {}\nQueued: {}\nDone: {}\nFailed: {}\nPhotos without text (not saved): {}\nDuplicate: {}\nModel calls today: {}",
             c.collecting, c.queued, c.done, c.failed, c.orphan, c.duplicate, calls
         ),
         Locale::Fa => format!(
-            "<b>ورودی‌ها</b>\nدر حال جمع‌آوری: {}\nدر صف: {}\nانجام‌شده: {}\nناموفق: {}\nیتیم: {}\nتکراری: {}\nفراخوان مدل امروز: {}",
+            "<b>ورودی‌ها</b>\nدر حال جمع‌آوری: {}\nدر صف: {}\nانجام‌شده: {}\nناموفق: {}\nعکس بدون متن (ذخیره‌نشده): {}\nتکراری: {}\nفراخوان مدل امروز: {}",
             c.collecting, c.queued, c.done, c.failed, c.orphan, c.duplicate, calls
         ),
     }

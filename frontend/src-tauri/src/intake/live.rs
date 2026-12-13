@@ -186,11 +186,12 @@ pub async fn collect_staff_text(
     };
     let key = source_key_for(&cfg, &unit);
     if let Some(existing) = repo::find_by_source_key(pool, &key).await? {
+        let locale = crate::staff::state::locale(pool, chat_id).await.unwrap_or(Locale::Fa);
         return Ok(vec![Reply::Receipt {
             chat_id,
             queue_id: existing.id,
             message_id: existing.receipt_message_id,
-            text: receipt::collecting_text(Locale::En, existing.photos.len()),
+            text: receipt::collecting_text(locale, existing.photos.len(), !existing.text.trim().is_empty()),
             keyboard: None,
         }]);
     }
@@ -230,14 +231,15 @@ pub async fn handle_channel_post(
 
 async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Unit) -> Result<Vec<Reply>, String> {
     let outcome = accumulate(pool, cfg, unit, chat_id).await?;
+    let locale = crate::staff::state::locale(pool, chat_id).await.unwrap_or(Locale::Fa);
     let mut replies = Vec::new();
     if let Some(closed) = outcome.closed {
         replies.push(Reply::Receipt {
             chat_id,
             queue_id: closed.id,
             message_id: closed.receipt_message_id,
-            text: receipt::queued_text(Locale::En),
-            keyboard: None,
+            text: receipt::closed_text(locale, &closed),
+            keyboard: receipt::closed_keyboard(locale, &closed),
         });
     }
     let row = repo::get(pool, outcome.row_id).await?.ok_or_else(|| "the collecting row vanished".to_string())?;
@@ -245,7 +247,7 @@ async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Un
         chat_id,
         queue_id: row.id,
         message_id: row.receipt_message_id,
-        text: receipt::collecting_text(Locale::En, row.photos.len()),
+        text: receipt::collecting_text(locale, row.photos.len(), !row.text.trim().is_empty()),
         keyboard: None,
     });
     let _ = outcome.new;

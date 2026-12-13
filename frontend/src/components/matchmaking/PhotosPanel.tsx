@@ -53,7 +53,7 @@ function Thumbnail({
         type="button"
         onClick={onDelete}
         aria-label={t('photosPanel.delete')}
-        className="absolute top-1 end-1 rounded bg-white/90 p-1 text-gray-700 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-red-700"
+        className="absolute top-1 end-1 rounded bg-white/90 p-1 text-gray-700 opacity-100 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 hover:text-red-700"
       >
         <Trash2 className="w-3.5 h-3.5" aria-hidden />
       </button>

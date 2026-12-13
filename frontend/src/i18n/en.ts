@@ -511,6 +511,7 @@ export const en = {
     outcomeDropped: 'dropped',
     suggestionsShort: '{count} sugg.',
     open: 'open',
+    photosNeedProfile: 'No profile was created, so no photo can be added. Fix the text and read it again.',
     batchAccept: 'Batch accept',
     acceptSummary: '{accepted} accepted · {skipped} left alone',
     acceptRefused: ' (a plain accept is refused where a person already owns a different value)',

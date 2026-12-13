@@ -14,7 +14,7 @@ use super::render::esc;
 use crate::ai::service::{decide_suggestion_as, Decision as SuggestionDecision};
 use crate::mm::autonomy_repo::AutonomyRepo;
 use crate::mm::intake_repo::IntakeRepo;
-use crate::mm::photo_repo::{self, PhotoRepo};
+use crate::mm::photo_repo::{self, PhotoRejection, PhotoRepo};
 use crate::mm::repository::MmRepository;
 use crate::telegram::fields;
 use crate::telegram::types::{button, Keyboard, Message, Reply};
@@ -79,8 +79,8 @@ pub(crate) async fn ask_field(pool: &SqlitePool, token: &str, chat_id: i64, loc:
     super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_edit", "profile_id": profile_id, "field": field, "multi": []})))
         .await
         .map_err(|e| e.to_string())?;
-    let reply = fields::ask_field_opts(chat_id, loc, &def, &[], None, false, false, None, false, &|d| format!("pf:{d}"));
-    Ok(vec![super::render::with_cancel(reply, loc)])
+    let reply = fields::ask_field_opts(chat_id, loc, &def, &[], false, false, None, false, &|d| format!("pf:{d}"));
+    Ok(vec![super::render::with_edit_cancel(reply, loc)])
 }
 
 /// A `pf:` button: a choice, a bool, a multi-choice toggle, "done", "not applicable", or "skip".
@@ -108,8 +108,8 @@ pub(crate) async fn field_callback(pool: &SqlitePool, chat_id: i64, loc: Locale,
                     selected.push(opt.clone());
                 }
                 let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_edit", "profile_id": profile_id, "field": field, "multi": selected}))).await;
-                let reply = fields::ask_field_opts(chat_id, loc, &def, &selected, None, false, false, None, false, &|d| format!("pf:{d}"));
-                return vec![super::render::with_cancel(reply, loc)];
+                let reply = fields::ask_field_opts(chat_id, loc, &def, &selected, false, false, None, false, &|d| format!("pf:{d}"));
+                return vec![super::render::with_edit_cancel(reply, loc)];
             }
             None
         }
@@ -120,7 +120,7 @@ pub(crate) async fn field_callback(pool: &SqlitePool, chat_id: i64, loc: Locale,
         _ => None,
     };
     let Some(value) = value else {
-        return vec![super::render::with_cancel(Reply::text(chat_id, loc.pick("Use the buttons.", "از دکمه‌ها استفاده کنید.").to_string()), loc)];
+        return vec![super::render::with_edit_cancel(Reply::text(chat_id, loc.pick("Use the buttons.", "از دکمه‌ها استفاده کنید.").to_string()), loc)];
     };
     save_value(pool, &profile_id, &field, value, chat_id, loc).await
 }
@@ -135,8 +135,8 @@ pub(crate) async fn field_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st:
         return vec![Reply::text(chat_id, super::render::stale_button(loc))];
     };
     let Some(value) = fields::parse_typed(&def, text) else {
-        return vec![super::render::with_cancel(
-            fields::ask_field_opts(chat_id, loc, &def, &[], None, false, false, Some(loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()), false, &|d| format!("pf:{d}")),
+        return vec![super::render::with_edit_cancel(
+            fields::ask_field_opts(chat_id, loc, &def, &[], false, false, Some(loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()), false, &|d| format!("pf:{d}")),
             loc,
         )];
     };
@@ -222,7 +222,7 @@ pub(crate) async fn photos(pool: &SqlitePool, profile_id: &str, chat_id: i64, lo
             Ok(token) => token,
             Err(_) => continue,
         };
-        text.push_str(&format!("• {} ({})\n", esc(row.original_name.as_deref().unwrap_or("photo")), esc(&row.status)));
+        text.push_str(&format!("• {} ({})\n", esc(row.original_name.as_deref().unwrap_or("photo")), esc(photo_status(loc, &row.status))));
         keyboard.push(vec![button(loc.pick("Delete", "حذف"), format!("pr:phd:{token}"))]);
     }
     keyboard.push(vec![button(loc.pick("Add a photo", "افزودن عکس"), format!("pr:pha:{profile_id}"))]);
@@ -230,10 +230,44 @@ pub(crate) async fn photos(pool: &SqlitePool, profile_id: &str, chat_id: i64, lo
     vec![Reply::with_keyboard(chat_id, text, keyboard)]
 }
 
+fn photo_status(loc: Locale, status: &str) -> &str {
+    match status {
+        "ready" => loc.pick("Ready", "آماده"),
+        "pending" => loc.pick("Downloading", "در حال دریافت"),
+        "failed" => loc.pick("Download failed", "دریافت ناموفق"),
+        other => other,
+    }
+}
+
+/// The add-photo prompt: the accepted types and limits, with «پایان» and Cancel so the flow is easy to leave.
+fn photo_flow_prompt(chat_id: i64, loc: Locale, profile_id: &str, text: impl Into<String>) -> Reply {
+    Reply::with_keyboard(
+        chat_id,
+        text,
+        vec![
+            vec![button(loc.pick("Done", "پایان"), format!("pr:phx:{profile_id}"))],
+            vec![super::render::cancel_button(loc)],
+        ],
+    )
+}
+
+fn rejection_reason(loc: Locale, rejection: PhotoRejection) -> &'static str {
+    match rejection {
+        PhotoRejection::Duplicate => loc.pick("already on this profile", "از قبل روی این پروفایل است"),
+        PhotoRejection::Limit => loc.pick("the profile already has 10 photos", "پروفایل از قبل ۱۰ عکس دارد"),
+        PhotoRejection::TooLarge => loc.pick("larger than 10 MB", "بزرگ‌تر از ۱۰ مگابایت است"),
+        PhotoRejection::NotImage => loc.pick("not a JPEG, PNG or WebP image", "JPEG، PNG یا WebP نیست"),
+        PhotoRejection::Unreadable => loc.pick("the file could not be read", "فایل خوانده نشد"),
+    }
+}
+
 pub(crate) async fn start_photo_add(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_photo_add", "profile_id": profile_id}))).await;
-    let text = loc.pick("Send the photo you want to add.", "عکسی را که می‌خواهید بیفزایید بفرستید.").to_string();
-    vec![super::render::flow_prompt(chat_id, loc, text)]
+    let text = loc.pick(
+        "Send the photo you want to add. JPEG, PNG or WebP, up to 10 MB each; a profile can have 10 photos. Send several, then tap Done.",
+        "عکسی را که می‌خواهید بیفزایید بفرستید. JPEG، PNG یا WebP، هر کدام تا ۱۰ مگابایت؛ هر پروفایل حداکثر ۱۰ عکس. چند عکس بفرستید و سپس «پایان» را بزنید.",
+    );
+    vec![photo_flow_prompt(chat_id, loc, profile_id, text)]
 }
 
 pub(crate) async fn delete_photo(pool: &SqlitePool, ctx: &Ctx, token: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
@@ -256,29 +290,49 @@ pub(crate) async fn delete_photo(pool: &SqlitePool, ctx: &Ctx, token: &str, chat
 pub(crate) async fn add_photo(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Locale, st: &serde_json::Value, msg: &Message) -> Vec<Reply> {
     let profile_id = st.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let Some(file_id) = largest_photo(msg) else {
-        return vec![Reply::text(chat_id, loc.pick("That is not a photo.", "این عکس نیست.").to_string())];
+        let text = loc.pick("That is not a photo. Send a JPEG, PNG or WebP image.", "این عکس نیست. یک تصویر JPEG، PNG یا WebP بفرستید.");
+        return vec![photo_flow_prompt(chat_id, loc, &profile_id, text)];
     };
     let Some(staff) = ctx.staff.as_ref() else { return vec![Reply::text(chat_id, super::render::failed(loc, "no staff bot"))] };
     let api = staff.api();
     let bytes = match api.get_file(&file_id).await {
         Ok(info) => match api.download_file(&info).await {
             Ok(bytes) => bytes,
-            Err(e) => return vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
+            Err(e) => return vec![photo_flow_prompt(chat_id, loc, &profile_id, super::render::failed(loc, &e.to_string()))],
         },
-        Err(e) => return vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
+        Err(e) => return vec![photo_flow_prompt(chat_id, loc, &profile_id, super::render::failed(loc, &e.to_string()))],
     };
     let outcome = match photo_repo::add_bytes(pool, &ctx.store, &profile_id, &[("staff-photo.jpg".to_string(), bytes)]).await {
         Ok(outcome) => outcome,
-        Err(e) => return vec![Reply::text(chat_id, super::render::failed(loc, &e))],
+        Err(e) => return vec![photo_flow_prompt(chat_id, loc, &profile_id, super::render::failed(loc, &e))],
     };
+    if outcome.photos.is_empty() {
+        let reason = outcome
+            .rejected
+            .first()
+            .map(|(_, rejection)| rejection_reason(loc, *rejection))
+            .unwrap_or_else(|| loc.pick("the image could not be stored", "تصویر ذخیره نشد"));
+        let text = match loc {
+            Locale::En => format!("Photo not saved: {reason}. Send another or tap Cancel."),
+            Locale::Fa => format!("عکس ذخیره نشد: {reason}. عکس دیگری بفرستید یا «لغو» را بزنید."),
+        };
+        return vec![photo_flow_prompt(chat_id, loc, &profile_id, text)];
+    }
     MmRepository::audit_as_staff(pool, Actor::Operator, "staff_add_photo", "profile", &profile_id, None, chat_id).await;
-    let _ = super::state::clear_state(pool, chat_id).await;
-    let mut replies = vec![Reply::text(chat_id, match loc {
-        Locale::En => format!("Added {} photo(s).", outcome.photos.len()),
-        Locale::Fa => format!("{} عکس افزوده شد.", outcome.photos.len()),
-    })];
-    replies.extend(photos(pool, &profile_id, chat_id, loc).await);
-    replies
+    let count = PhotoRepo::count(pool, &profile_id).await.unwrap_or(0);
+    let text = match loc {
+        Locale::En => format!(
+            "{} photo(s) added ({} of 10). Send another photo or tap Done.",
+            outcome.photos.len(),
+            count
+        ),
+        Locale::Fa => format!(
+            "{} عکس افزوده شد ({} از ۱۰). عکس دیگری بفرستید یا «پایان» را بزنید.",
+            outcome.photos.len(),
+            count
+        ),
+    };
+    vec![photo_flow_prompt(chat_id, loc, &profile_id, text)]
 }
 
 fn largest_photo(msg: &Message) -> Option<String> {
@@ -543,6 +597,10 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
         ["pr", "delok", profile_id] => delete_profile(pool, ctx, profile_id, chat_id, loc).await,
         ["pr", "ph", profile_id] => photos(pool, profile_id, chat_id, loc).await,
         ["pr", "pha", profile_id] => start_photo_add(pool, profile_id, chat_id, loc).await,
+        ["pr", "phx", profile_id] => {
+            let _ = super::state::clear_state(pool, chat_id).await;
+            photos(pool, profile_id, chat_id, loc).await
+        }
         ["pr", "phd", token] => delete_photo(pool, ctx, token, chat_id, loc).await,
         ["pr", "pref", profile_id] => preferences(pool, profile_id, chat_id, loc).await,
         ["pr", "prefd", token] => delete_preference(pool, token, chat_id, loc).await,

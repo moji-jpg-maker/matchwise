@@ -559,7 +559,9 @@ fn with_note(reply: Reply, note: Option<String>) -> Reply {
     let Some(note) = note else { return reply };
     match reply {
         Reply::Send { chat_id, text, keyboard } => Reply::Send { chat_id, text: format!("{note}\n{text}"), keyboard },
-        Reply::RequestContact { chat_id, text, button_text } => Reply::RequestContact { chat_id, text: format!("{note}\n{text}"), button_text },
+        Reply::RequestContact { chat_id, text, button_text, extra_button } => {
+            Reply::RequestContact { chat_id, text: format!("{note}\n{text}"), button_text, extra_button }
+        }
         other => other,
     }
 }
@@ -583,7 +585,8 @@ pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let sections = build_sections(&p.profile, &reg, false);
     let queue = sections.first().cloned().unwrap_or_default();
     let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
-    ask_wizard(pool, link, &reg, wizard, vec![], Some(render::registration_welcome_text(link.locale))).await
+    let welcome = Reply::text(link.chat_id, render::registration_welcome_text(link.locale));
+    ask_wizard(pool, link, &reg, wizard, vec![welcome], None).await
 }
 
 fn applicable_fields(profile: &Profile, section: &[String]) -> Vec<String> {
@@ -647,13 +650,17 @@ async fn ask_wizard(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wiz
     }
 
     let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
-    let position = applicable.iter().position(|k| k == &key).unwrap_or(0);
-    let progress = render::section_progress(link.locale, wizard.section, wizard.sections.len(), position, applicable.len());
     let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &key).unwrap_or(false);
     let reply = if key == "phone" && p.profile.get("phone").is_none() {
-        Reply::request_contact(link.chat_id, render::contact_request_text(link.locale), link.locale.pick("Share my phone number", "ارسال شماره تلفن من"))
+        let text = format!("{}\n{}", render::contact_request_text(link.locale), render::sensitive_field_note(link.locale));
+        Reply::request_contact_with_extra(
+            link.chat_id,
+            text,
+            link.locale.pick("Share my phone number", "ارسال شماره تلفن من"),
+            render::exit_wizard_button(link.locale),
+        )
     } else {
-        ask_field_opts(link.chat_id, link.locale, &def, &[], Some(progress), position == 0, true, None, skip_all, Some(&wizard.rev))
+        ask_field_opts(link.chat_id, link.locale, &def, &[], true, true, None, skip_all, Some(&wizard.rev))
     };
     let reply = if key == "birth_province" {
         add_button(reply, link.locale.pick("Same as where I live", "مثل محل سکونت"), "reg:likehome")
@@ -727,6 +734,10 @@ fn parse_range(text: &str) -> Option<(f64, f64)> {
 /// A free-text answer to the current question.
 pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
     let loc = link.locale;
+    if text.trim() == render::exit_wizard_button(loc) {
+        repo::clear_state(pool, link.chat_id).await.map_err(err)?;
+        return Ok(vec![Reply::text(link.chat_id, render::wizard_paused_text(loc))]);
+    }
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let Some(key) = state_str(&st, "current") else { return begin_wizard(pool, link).await };
     let Some(def) = reg.get(&key).cloned() else { return begin_wizard(pool, link).await };
@@ -740,8 +751,7 @@ pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
             let Some(phone) = super::engine::typed_phone(text) else {
                 return reprompt_invalid(pool, link, &reg, &st, &def, render::phone_invalid_text(loc)).await;
             };
-            let echo = render::answer_echo(loc, def.label_for(loc), &phone);
-            return save_and_advance(pool, link, &reg, &st, &key, Value::Text(phone), Some(text.to_string()), Some(echo)).await;
+            return save_and_advance(pool, link, &reg, &st, &key, Value::Text(phone), Some(text.to_string())).await;
         }
         _ => {}
     }
@@ -750,9 +760,7 @@ pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
         let message = loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string();
         return reprompt_invalid(pool, link, &reg, &st, &def, message).await;
     };
-    let shown = display_value_in(&reg, &key, &value, loc).unwrap_or_default();
-    let echo = render::answer_echo(loc, def.label_for(loc), &shown);
-    save_and_advance(pool, link, &reg, &st, &key, value, Some(text.to_string()), Some(echo)).await
+    save_and_advance(pool, link, &reg, &st, &key, value, Some(text.to_string())).await
 }
 
 async fn reprompt_invalid(pool: &SqlitePool, link: &Link, _reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, message: String) -> R {
@@ -760,12 +768,10 @@ async fn reprompt_invalid(pool: &SqlitePool, link: &Link, _reg: &FieldRegistry, 
     let wizard = Wizard::from_state(st);
     let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
-    let position = applicable.iter().position(|k| k == &def.key).unwrap_or(0);
-    let progress = render::section_progress(loc, wizard.section, wizard.sections.len(), position, applicable.len());
     let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &def.key).unwrap_or(false);
     Ok(vec![
         Reply::text(link.chat_id, message),
-        ask_field_opts(link.chat_id, loc, def, &[], Some(progress), false, true, None, skip_all, Some(&wizard.rev)),
+        ask_field_opts(link.chat_id, loc, def, &[], true, true, None, skip_all, Some(&wizard.rev)),
     ])
 }
 
@@ -777,10 +783,9 @@ async fn save_and_advance(
     key: &str,
     value: Value,
     raw: Option<String>,
-    echo: Option<String>,
 ) -> R {
     match save_answer_as(pool, link, reg, key, value, Actor::Candidate, raw).await? {
-        super::engine::SaveOutcome::Saved => advance_with_note(pool, link, reg, st, vec![], echo).await,
+        super::engine::SaveOutcome::Saved => advance_with_note(pool, link, reg, st, vec![], None).await,
         super::engine::SaveOutcome::Refused(msg) => advance_with_note(pool, link, reg, st, vec![Reply::text(link.chat_id, msg)], None).await,
         super::engine::SaveOutcome::Invalid(msg) => {
             let def = reg.get(key).cloned().ok_or("field missing")?;
@@ -794,9 +799,7 @@ async fn handle_date(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &J
     let loc = link.locale;
     match matchmaking_core::jalaali::parse_date(text) {
         matchmaking_core::jalaali::DateParse::Single(c) => {
-            let value = format!("{} — {}", c.jalali, c.iso);
-            let echo = render::answer_echo(loc, def.label_for(loc), &value);
-            save_and_advance(pool, link, reg, st, "date_of_birth", Value::Text(c.iso), Some(text.to_string()), Some(echo)).await
+            save_and_advance(pool, link, reg, st, "date_of_birth", Value::Text(c.iso), Some(text.to_string())).await
         }
         matchmaking_core::jalaali::DateParse::Ambiguous(list) => {
             let mut st2 = st.clone();
@@ -840,23 +843,19 @@ async fn pending_date_choice(pool: &SqlitePool, link: &Link, rest: &str) -> R {
         return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]);
     };
     let iso = candidates[index].get("iso").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let label = candidates[index].get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
-    let def = reg.get("date_of_birth").cloned().ok_or("field missing")?;
     let mut st2 = st.clone();
     if let Some(obj) = st2.as_object_mut() {
         obj.remove("pending_date");
     }
     repo::set_state(pool, chat_id, &st2).await.map_err(err)?;
-    let echo = render::answer_echo(loc, def.label_for(loc), &label);
-    save_and_advance(pool, link, &reg, &st2, "date_of_birth", Value::Text(iso), Some(raw), Some(echo)).await
+    save_and_advance(pool, link, &reg, &st2, "date_of_birth", Value::Text(iso), Some(raw)).await
 }
 
 async fn handle_province(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &Json, def: &matchmaking_core::FieldDef, text: &str) -> R {
     let loc = link.locale;
     if let Some(canonical) = matchmaking_core::provinces::match_province(text) {
-        let echo = render::answer_echo(loc, def.label_for(loc), canonical);
-        return save_and_advance(pool, link, reg, st, &def.key, Value::Text(canonical.to_string()), Some(text.to_string()), Some(echo)).await;
+        return save_and_advance(pool, link, reg, st, &def.key, Value::Text(canonical.to_string()), Some(text.to_string())).await;
     }
     let suggestions = matchmaking_core::provinces::suggest_provinces(text, 2);
     if suggestions.is_empty() {
@@ -896,14 +895,12 @@ async fn pending_province_choice(pool: &SqlitePool, link: &Link, rest: &str) -> 
         options[index].clone()
     };
     let reg = MmRepository::registry(pool).await.map_err(err)?;
-    let def = reg.get(&key).cloned().ok_or("field missing")?;
     let mut st2 = st.clone();
     if let Some(obj) = st2.as_object_mut() {
         obj.remove("pending_province");
     }
     repo::set_state(pool, chat_id, &st2).await.map_err(err)?;
-    let echo = render::answer_echo(loc, def.label_for(loc), &value);
-    save_and_advance(pool, link, &reg, &st2, &key, Value::Text(value), Some(raw), Some(echo)).await
+    save_and_advance(pool, link, &reg, &st2, &key, Value::Text(value), Some(raw)).await
 }
 
 fn split_place(text: &str) -> Option<(String, String)> {
@@ -949,8 +946,7 @@ async fn handle_city(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &J
             return save_place(pool, link, reg, st, province_key, &def.key, province, &second, text).await;
         }
     }
-    let echo = render::answer_echo(loc, def.label_for(loc), text);
-    save_and_advance(pool, link, reg, st, &def.key, Value::Text(text.to_string()), Some(text.to_string()), Some(echo)).await
+    save_and_advance(pool, link, reg, st, &def.key, Value::Text(text.to_string()), Some(text.to_string())).await
 }
 
 async fn save_place(
@@ -964,11 +960,8 @@ async fn save_place(
     city: &str,
     raw: &str,
 ) -> R {
-    let loc = link.locale;
     let _ = save_answer_as(pool, link, reg, province_key, Value::Text(province.to_string()), Actor::Candidate, Some(raw.to_string())).await?;
-    let city_def = reg.get(city_key).cloned().ok_or("field missing")?;
-    let echo = render::answer_echo(loc, city_def.label_for(loc), city);
-    save_and_advance(pool, link, reg, st, city_key, Value::Text(city.to_string()), Some(raw.to_string()), Some(echo)).await
+    save_and_advance(pool, link, reg, st, city_key, Value::Text(city.to_string()), Some(raw.to_string())).await
 }
 
 async fn pending_city_choice(pool: &SqlitePool, link: &Link, accept: bool) -> R {
@@ -990,9 +983,7 @@ async fn pending_city_choice(pool: &SqlitePool, link: &Link, accept: bool) -> R 
     if accept {
         save_place(pool, link, &reg, &st2, &province_key, &city_key, &province, &city, &raw).await
     } else {
-        let def = reg.get(&city_key).cloned().ok_or("field missing")?;
-        let echo = render::answer_echo(loc, def.label_for(loc), &city);
-        save_and_advance(pool, link, &reg, &st2, &city_key, Value::Text(city), Some(raw), Some(echo)).await
+        save_and_advance(pool, link, &reg, &st2, &city_key, Value::Text(city), Some(raw)).await
     }
 }
 
@@ -1001,16 +992,14 @@ async fn handle_range(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &
     let Some((min, max)) = parse_range(text) else {
         return reprompt_invalid(pool, link, reg, st, def, loc.pick("Send a range like 25 to 32.", "یک بازه مثل ۲۵ تا ۳۲ بفرستید.").to_string()).await;
     };
-    let (max_key, label) = if def.key == "partner_age_min" {
-        ("partner_age_max", loc.pick("Partner's age range", "بازه سنی همسر"))
+    let max_key = if def.key == "partner_age_min" {
+        "partner_age_max"
     } else {
-        ("partner_height_max", loc.pick("Partner's height range", "بازه قد همسر"))
+        "partner_height_max"
     };
     let _ = save_answer_as(pool, link, reg, &def.key, Value::Num(min), Actor::Candidate, Some(text.to_string())).await?;
     let _ = save_answer_as(pool, link, reg, max_key, Value::Num(max), Actor::Candidate, Some(text.to_string())).await?;
-    let shown = format!("{} – {}", super::engine::normalize_digits(&min.to_string()), super::engine::normalize_digits(&max.to_string()));
-    let echo = render::answer_echo(loc, label, &shown);
-    advance_with_note(pool, link, reg, st, vec![], Some(echo)).await
+    advance_with_note(pool, link, reg, st, vec![], None).await
 }
 
 async fn copy_residence_to_birth(pool: &SqlitePool, link: &Link) -> R {

@@ -90,8 +90,8 @@ pub fn registration_challenge_button(locale: Locale) -> &'static str {
 pub fn registration_welcome_text(locale: Locale) -> String {
     locale
         .pick(
-            "Let's build your profile. Answer what you can and skip anything you prefer not to share.",
-            "بیایید پروفایل شما را بسازیم. هر چه می‌توانید پاسخ دهید و هر چیزی را که ترجیح می‌دهید نگویید رد کنید.",
+            "Let's build your profile.\nIf your profile is not complete, we will not introduce anyone to you.",
+            "بیایید پروفایل شما را بسازیم.\nاگر پروفایلت کامل نباشه کسی را به شما معرفی نمی‌کنیم.",
         )
         .to_string()
 }
@@ -101,6 +101,28 @@ pub fn registration_complete_text(locale: Locale) -> String {
         .pick(
             "Your profile is complete and your matchmaker can now see it.",
             "پروفایل شما کامل شد و مشاورتان اکنون آن را می‌بیند.",
+        )
+        .to_string()
+}
+
+/// Shown under a sensitive question in the candidate flows. The staff editor never shows it.
+pub fn sensitive_field_note(locale: Locale) -> &'static str {
+    locale.pick(
+        "We won't send this to others. Only your matchmaker sees it.",
+        "این را برای دیگران نمی‌فرستیم. فقط مشاورتان آن را می‌بیند.",
+    )
+}
+
+/// The candidate can leave the questionnaire without losing the draft.
+pub fn exit_wizard_button(locale: Locale) -> &'static str {
+    locale.pick("Never mind, I don't want to fill this in now", "ولش کن. فعلاً نمی‌خوام پر کنم")
+}
+
+pub fn wizard_paused_text(locale: Locale) -> String {
+    locale
+        .pick(
+            "Okay. Send /start whenever you want to continue.",
+            "باشه. هر وقت خواستی برای ادامه /start را بفرست.",
         )
         .to_string()
 }
@@ -138,17 +160,6 @@ pub fn section_title(locale: Locale, index: usize) -> &'static str {
     list.get(index).copied().unwrap_or(list[5])
 }
 
-/// «ظاهر · ۳/۷»
-pub fn section_progress(locale: Locale, section: usize, total_sections: usize, question: usize, total_questions: usize) -> String {
-    let _ = total_sections;
-    format!(
-        "{} · {}/{}",
-        section_title(locale, section),
-        number(locale, question + 1),
-        number(locale, total_questions)
-    )
-}
-
 pub fn contact_request_text(locale: Locale) -> String {
     locale
         .pick(
@@ -174,13 +185,6 @@ pub fn date_invalid_text(locale: Locale) -> String {
             "این تاریخ درست به نظر نمی‌رسد. لطفاً آن را به شکل ۱۳۷۰/۱۰/۱۲ یا ۱۹۹۱-۱۲-۳۱ بفرستید.",
         )
         .to_string()
-}
-
-pub fn answer_echo(locale: Locale, label: &str, value: &str) -> String {
-    match locale {
-        Locale::En => format!("✓ {}: {}", esc(label), user_text(locale, value)),
-        Locale::Fa => format!("✓ {}: {}", esc(label), user_text(locale, value)),
-    }
 }
 
 pub fn review_text(locale: Locale) -> String {

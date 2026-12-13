@@ -109,16 +109,15 @@ pub(crate) fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
     }
 }
 
-/// The question message for one field. `callback` maps a short action (`skip`, `c:0`, `m:1`, `b:1`, `na`, `done`)
-/// to the caller's full callback data. `progress`, `wizard`, `note`, `skip_all` and `rev` shape the candidate
-/// wizard; the staff editor passes `None`, `false`, `None`, `false`.
+/// The question message for one field. `callback` maps a short action (`skip`, `c:0`, `m:1`, `b:1`, `na`, `done`,
+/// `back`, `exit`) to the caller's full callback data. `wizard`, `note` and `skip_all` shape the candidate flows;
+/// the staff editor passes `false`, `None`, `false`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ask_field_opts(
     chat_id: i64,
     loc: Locale,
     def: &FieldDef,
     selected: &[String],
-    progress: Option<String>,
     warn_sensitive: bool,
     wizard: bool,
     note: Option<String>,
@@ -131,27 +130,7 @@ pub(crate) fn ask_field_opts(
         text.push_str(&note);
         text.push('\n');
     }
-    if let Some(progress) = progress {
-        text.push_str(&format!("<i>{}</i>\n", render::esc(&progress)));
-    }
     text.push_str(&format!("<b>{}</b>\n", render::esc(def.label_for(loc))));
-    if warn_sensitive && def.sensitive {
-        text.push_str(loc.pick("Only your matchmaker sees this.\n", "فقط مشاورتان آن را می‌بیند.\n"));
-    }
-    let partner = def.key.starts_with("partner_");
-    let skip = button(if partner { render::not_important_button(loc) } else { loc.pick("Skip", "رد کردن") }, cb("skip"));
-    let partner_skip_all = |kb: &mut Keyboard| {
-        if skip_all && partner {
-            kb.push(vec![button(loc.pick("Skip all of these", "همه را رد کن"), cb("skipsec"))]);
-        }
-    };
-    let nav = |kb: &mut Keyboard| {
-        if wizard {
-            kb.push(vec![button(render::back_button(loc), cb("back")), skip.clone()]);
-        } else {
-            kb.push(vec![skip.clone()]);
-        }
-    };
     // A short hint only where it helps.
     let hint = match def.key.as_str() {
         "date_of_birth" => Some(loc.pick("For example 1370/5/5 or 1991-07-27.", "مثلاً ۱۳۷۰/۵/۵ یا 1991-07-27.")),
@@ -162,11 +141,34 @@ pub(crate) fn ask_field_opts(
     if let Some(hint) = hint {
         text.push_str(&format!("<i>{}</i>\n", render::esc(hint)));
     }
+    if warn_sensitive && def.sensitive {
+        text.push_str(&format!("{}\n", render::sensitive_field_note(loc)));
+    }
+    let partner = def.key.starts_with("partner_");
+    let partner_skip = |kb: &mut Keyboard| {
+        if partner {
+            kb.push(vec![button(render::not_important_button(loc), cb("skip"))]);
+        }
+    };
+    let partner_skip_all = |kb: &mut Keyboard| {
+        if skip_all && partner {
+            kb.push(vec![button(loc.pick("Skip all of these", "همه را رد کن"), cb("skipsec"))]);
+        }
+    };
+    let wizard_nav = |kb: &mut Keyboard| {
+        kb.push(vec![button(render::back_button(loc), cb("back"))]);
+        kb.push(vec![button(render::exit_wizard_button(loc), cb("exit"))]);
+    };
     match &def.kind {
         FieldKind::Choice(opts) => {
             let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(option_label(def, o, loc), cb(&format!("c:{i}")))).collect(), 2);
-            partner_skip_all(&mut kb);
-            nav(&mut kb);
+            if wizard {
+                partner_skip(&mut kb);
+                partner_skip_all(&mut kb);
+                wizard_nav(&mut kb);
+            } else {
+                partner_skip_all(&mut kb);
+            }
             Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::MultiChoice(opts) => {
@@ -177,30 +179,51 @@ pub(crate) fn ask_field_opts(
                     .collect(),
                 2,
             );
-            kb.push(vec![button(loc.pick("Done", "انجام شد"), cb("done")), skip.clone()]);
-            partner_skip_all(&mut kb);
-            nav(&mut kb);
+            if wizard {
+                kb.push(vec![button(loc.pick("Done", "انجام شد"), cb("done"))]);
+                partner_skip(&mut kb);
+                partner_skip_all(&mut kb);
+                wizard_nav(&mut kb);
+            } else {
+                kb.push(vec![button(loc.pick("Done", "انجام شد"), cb("done"))]);
+                partner_skip_all(&mut kb);
+            }
             Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::Bool => {
             let mut kb = vec![vec![button(loc.pick("Yes", "بله"), cb("b:1")), button(loc.pick("No", "خیر"), cb("b:0"))]];
-            partner_skip_all(&mut kb);
-            nav(&mut kb);
+            if wizard {
+                partner_skip(&mut kb);
+                partner_skip_all(&mut kb);
+                wizard_nav(&mut kb);
+            } else {
+                partner_skip_all(&mut kb);
+            }
             Reply::with_keyboard(chat_id, text, kb)
         }
         FieldKind::Number => {
             let mut kb = vec![];
-            partner_skip_all(&mut kb);
-            nav(&mut kb);
+            if wizard {
+                partner_skip(&mut kb);
+                partner_skip_all(&mut kb);
+                wizard_nav(&mut kb);
+            } else {
+                partner_skip_all(&mut kb);
+            }
             Reply::with_keyboard(chat_id, text, kb)
         }
         _ => {
             let mut kb = vec![];
-            if has_not_applicable(&def.key) {
-                kb.push(vec![button(not_applicable_phrase(loc), cb("na"))]);
+            if wizard {
+                partner_skip(&mut kb);
+                partner_skip_all(&mut kb);
+                wizard_nav(&mut kb);
+            } else {
+                if has_not_applicable(&def.key) {
+                    kb.push(vec![button(not_applicable_phrase(loc), cb("na"))]);
+                }
+                partner_skip_all(&mut kb);
             }
-            partner_skip_all(&mut kb);
-            nav(&mut kb);
             Reply::with_keyboard(chat_id, text, kb)
         }
     }

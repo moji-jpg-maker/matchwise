@@ -403,7 +403,30 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             ])
         }
         ["flow", "cancel"] => {
+            let stored = state::get(pool, chat_id).await.map_err(err)?;
+            let flow = stored.as_ref().and_then(|s| s.flow()).unwrap_or_default().to_string();
+            let profile_id = stored
+                .as_ref()
+                .and_then(|s| s.state.as_ref())
+                .and_then(|v| v.get("profile_id"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
             state::clear_state(pool, chat_id).await.map_err(err)?;
+            if let Some(profile_id) = profile_id {
+                if flow == "profile_edit" {
+                    let mut out = vec![toast(&cb.id, Some(render::edit_cancelled(loc)))];
+                    match super::oversight::card(pool, &profile_id, chat_id, loc).await {
+                        Ok((text, keyboard)) => out.push(Reply::with_keyboard(chat_id, text, keyboard)),
+                        Err(e) => out.push(Reply::text(chat_id, e)),
+                    }
+                    return Ok(out);
+                }
+                if flow == "profile_photo_add" {
+                    let mut out = vec![toast(&cb.id, Some(render::edit_cancelled(loc)))];
+                    out.extend(super::editor::photos(pool, &profile_id, chat_id, loc).await);
+                    return Ok(out);
+                }
+            }
             Ok(vec![toast(&cb.id, Some(render::cancelled(loc)))])
         }
         ["it", "add", token] => {

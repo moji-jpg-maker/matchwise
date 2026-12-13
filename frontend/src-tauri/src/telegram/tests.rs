@@ -236,7 +236,9 @@ async fn editing_walks_through_missing_fields() {
     let r = press(&pool, 100, "edit:c:1").await; // religiosity = moderate
     assert!(texts(&r).contains("Smoking"), "{}", texts(&r));
     let r = press(&pool, 100, "edit:c:2").await; // smoking = regularly
-    assert!(texts(&r).contains("✓"), "{}", texts(&r));
+    let text = texts(&r);
+    assert!(text.contains("Health information"), "the next question follows: {text}");
+    assert!(!text.contains("✓"), "answers are no longer echoed: {text}");
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(p.profile.get("smoking"), Some(&txt("regularly")));
 }
@@ -3042,17 +3044,218 @@ async fn config_plumbing_writes_registration_settings_and_consent_is_version_thr
 // ------------------------------------------------------------------ guided wizard regressions
 
 #[tokio::test]
-async fn persian_wizard_shows_persian_option_labels_and_progress() {
+async fn persian_wizard_shows_persian_option_labels_without_progress() {
     let pool = test_pool().await;
     registration_through_consent_in(&pool, 100, "fa").await;
     let r = say(&pool, 100, "سارا کریمی").await;
     let text = texts(&r);
-    assert!(text.contains("هویت"), "the progress line is localized: {text}");
-    assert!(text.contains("·"), "{text}");
+    assert!(text.contains("جنسیت"), "the next question is shown: {text}");
+    assert!(!text.contains("·") && !text.contains("هویت"), "no section title or progress line: {text}");
     let kb = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"زن") && labels.contains(&"مرد"), "gender options are Persian: {labels:?}");
     assert!(!labels.iter().any(|l| *l == "female" || *l == "male"), "raw keys leaked: {labels:?}");
+}
+
+#[tokio::test]
+async fn consent_sends_the_welcome_separately_then_the_first_question() {
+    let pool = test_pool().await;
+    repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
+    let r = say(&pool, 100, "/start").await;
+    let nonce = challenge_nonce(&r);
+    press(&pool, 100, &format!("reg:human:{nonce}")).await;
+    let r = press(&pool, 100, "reg:consent:y").await;
+    let sends: Vec<&str> = r
+        .iter()
+        .filter_map(|x| match x {
+            Reply::Send { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sends.len(), 2, "welcome and question are separate messages: {sends:?}");
+    assert_eq!(sends[0], "بیایید پروفایل شما را بسازیم.\nاگر پروفایلت کامل نباشه کسی را به شما معرفی نمی‌کنیم.");
+    assert!(sends[1].contains("نام و نام خانوادگی"), "{}", sends[1]);
+    assert!(!sends[1].contains("·") && !sends[1].contains("هویت"), "no progress line: {}", sends[1]);
+    let kb = first_keyboard(&r).unwrap();
+    let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
+    assert!(labels.contains(&"قبلی"), "{labels:?}");
+    assert!(labels.contains(&"ولش کن. فعلاً نمی‌خوام پر کنم"), "{labels:?}");
+    assert!(!labels.contains(&"رد کردن"), "{labels:?}");
+}
+
+#[tokio::test]
+async fn a_question_shows_only_its_label_and_navigation() {
+    let pool = test_pool().await;
+    registration_through_consent(&pool, 100).await;
+    let mut last = vec![];
+    for (key, value) in required_answers() {
+        if key == "health_notes" {
+            break;
+        }
+        last = answer(&pool, 100, key, value).await;
+    }
+    let text = texts(&last);
+    assert!(text.contains("Health information"), "{text}");
+    assert!(!text.contains("✓"), "answers are not echoed: {text}");
+    assert!(!text.contains("·") && !text.contains("Religion and lifestyle"), "no progress line: {text}");
+    let kb = first_keyboard(&last).unwrap();
+    let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
+    assert!(labels.contains(&"Back"), "{labels:?}");
+    assert!(labels.contains(&"Never mind, I don't want to fill this in now"), "{labels:?}");
+    assert!(!labels.contains(&"Skip"), "the generic skip is gone: {labels:?}");
+    assert!(!labels.contains(&"None / not applicable"), "the N/A button is gone: {labels:?}");
+
+    let r = say(&pool, 100, "None").await;
+    let text = texts(&r);
+    assert!(text.contains("Lifestyle"), "{text}");
+    assert!(!text.contains("✓"), "{text}");
+}
+
+#[tokio::test]
+async fn sensitive_fields_show_the_note_including_reprompts() {
+    let pool = test_pool().await;
+    repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
+    let r = say(&pool, 100, "/start").await;
+    let nonce = challenge_nonce(&r);
+    press(&pool, 100, &format!("reg:human:{nonce}")).await;
+    let r = press(&pool, 100, "reg:consent:y").await;
+    assert!(
+        texts(&r).contains("این را برای دیگران نمی‌فرستیم. فقط مشاورتان آن را می‌بیند."),
+        "the name question is sensitive: {}",
+        texts(&r)
+    );
+
+    answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
+    let r = answer(&pool, 100, "gender", txt("female")).await;
+    assert!(!texts(&r).contains("این را برای دیگران نمی‌فرستیم"), "gender is not sensitive: {}", texts(&r));
+
+    answer(&pool, 100, "date_of_birth", txt("1370/10/12")).await;
+    answer(&pool, 100, "province", txt("Fars")).await;
+    answer(&pool, 100, "city", txt("Shiraz")).await;
+    answer(&pool, 100, "birth_province", txt("Fars")).await;
+    answer(&pool, 100, "birth_city", txt("Shiraz")).await;
+    let r = answer(&pool, 100, "family_origin", txt("Shiraz")).await;
+    let mut seen = String::new();
+    collect_visible(&r, &mut seen);
+    assert!(seen.contains("این را برای دیگران نمی‌فرستیم"), "the phone prompt is sensitive: {seen}");
+    assert!(
+        r.iter().any(|x| matches!(x, Reply::RequestContact { extra_button: Some(_), .. })),
+        "the phone prompt carries the exit button: {r:?}"
+    );
+
+    let r = say(&pool, 100, "not-a-phone").await;
+    let text = texts(&r);
+    assert!(text.contains("این شماره تلفن درست به نظر نمی‌رسد"), "{text}");
+    assert!(text.contains("این را برای دیگران نمی‌فرستیم"), "the reprompt keeps the note: {text}");
+}
+
+#[tokio::test]
+async fn the_date_question_keeps_its_format_hint() {
+    let pool = test_pool().await;
+    registration_through_consent(&pool, 100).await;
+    answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
+    let r = answer(&pool, 100, "gender", txt("female")).await;
+    let text = texts(&r);
+    assert!(text.contains("Date of birth"), "{text}");
+    assert!(text.contains("For example 1370/5/5 or 1991-07-27."), "{text}");
+}
+
+#[tokio::test]
+async fn exit_on_a_free_text_question_pauses_and_start_resumes_there() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    let mut last = vec![];
+    for (key, value) in required_answers() {
+        if key == "health_notes" {
+            break;
+        }
+        last = answer(&pool, 100, key, value).await;
+    }
+    let exit = first_keyboard(&last)
+        .unwrap()
+        .iter()
+        .flatten()
+        .find(|b| b.text == "Never mind, I don't want to fill this in now")
+        .unwrap()
+        .callback_data
+        .clone();
+    let r = press(&pool, 100, &exit).await;
+    assert!(texts(&r).contains("Send /start whenever you want to continue."), "{}", texts(&r));
+    assert!(repo::get_state(&pool, 100).await.unwrap().is_none(), "the state is cleared");
+    assert_eq!(registration_state(&pool, 100).await, "collecting", "the registration stays open");
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert!(stored.profile.get("health_notes").is_none(), "nothing is saved");
+
+    let r = say(&pool, 100, "/start").await;
+    assert!(texts(&r).contains("Health information"), "resumes at the same field: {}", texts(&r));
+}
+
+#[tokio::test]
+async fn exit_in_the_edit_flow_clears_the_state_without_saving() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
+    link(&pool, "p1", 100).await;
+    say(&pool, 100, "/edit").await;
+    let r = press(&pool, 100, "edit:sec:0").await;
+    let exit = first_keyboard(&r)
+        .unwrap()
+        .iter()
+        .flatten()
+        .find(|b| b.text == "Never mind, I don't want to fill this in now")
+        .unwrap()
+        .callback_data
+        .clone();
+    let r = press(&pool, 100, &exit).await;
+    assert!(texts(&r).contains("Okay, cancelled."), "{}", texts(&r));
+    assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
+    let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
+    assert_eq!(p.profile.get("full_name"), Some(&txt("Sara")));
+}
+
+#[tokio::test]
+async fn the_phone_prompt_offers_exit_and_typing_it_pauses() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    let mut last = vec![];
+    for (key, value) in required_answers() {
+        if key == "phone" {
+            break;
+        }
+        last = answer(&pool, 100, key, value).await;
+    }
+    let (text, extra) = last
+        .iter()
+        .find_map(|x| match x {
+            Reply::RequestContact { text, extra_button, .. } => Some((text.clone(), extra_button.clone())),
+            _ => None,
+        })
+        .expect("the phone question asks for a contact");
+    assert!(text.contains("phone number"), "{text}");
+    assert_eq!(extra.as_deref(), Some("Never mind, I don't want to fill this in now"));
+
+    let r = say(&pool, 100, "Never mind, I don't want to fill this in now").await;
+    assert!(texts(&r).contains("Send /start whenever you want to continue."), "{}", texts(&r));
+    assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert!(stored.profile.get("phone").is_none());
+}
+
+#[tokio::test]
+async fn a_partner_question_keeps_not_important_and_skip_all() {
+    let pool = test_pool().await;
+    registration_through_consent_in(&pool, 100, "fa").await;
+    let mut last = vec![];
+    for (key, value) in required_answers() {
+        last = answer(&pool, 100, key, value).await;
+    }
+    let kb = first_keyboard(&last).unwrap();
+    let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
+    assert!(labels.contains(&"مهم نیست"), "{labels:?}");
+    assert!(labels.contains(&"همه را رد کن"), "{labels:?}");
+    assert!(labels.contains(&"قبلی"), "{labels:?}");
+    assert!(labels.contains(&"ولش کن. فعلاً نمی‌خوام پر کنم"), "{labels:?}");
+    assert!(!labels.contains(&"رد کردن"), "{labels:?}");
 }
 
 #[tokio::test]
@@ -3145,7 +3348,8 @@ async fn jalali_and_iso_dates_store_iso_and_invalid_input_reprompts() {
     let bad = texts(&say(&pool, 100, "not-a-date").await);
     assert!(bad.contains("date does not look right"), "{bad}");
     let saved = texts(&say(&pool, 100, "1370/10/12").await);
-    assert!(saved.contains("✓"), "{saved}");
+    assert!(saved.contains("Province / region"), "the next question follows: {saved}");
+    assert!(!saved.contains("✓"), "answers are no longer echoed: {saved}");
     let p = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(p.profile.get("date_of_birth"), Some(&txt("1992-01-02")));
     assert!(matches!(p.profile.get("age"), Some(Value::Num(_))), "age is derived");

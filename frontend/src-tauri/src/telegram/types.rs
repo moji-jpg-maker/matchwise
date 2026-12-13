@@ -153,8 +153,9 @@ pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
-    /// A message with a reply keyboard whose single button shares the person's phone number.
-    RequestContact { chat_id: i64, text: String, button_text: String },
+    /// A message with a reply keyboard whose first button shares the person's phone number. `extra_button`, when
+    /// set, is a second plain reply button (the wizard's exit).
+    RequestContact { chat_id: i64, text: String, button_text: String, extra_button: Option<String> },
     /// A message that also removes an earlier reply keyboard (for example the phone-sharing button).
     RemoveKeyboard { chat_id: i64, text: String },
     /// Stop the spinner on a tapped button, optionally with a short toast.
@@ -190,7 +191,20 @@ impl Reply {
         Reply::Send { chat_id, text: text.into(), keyboard: Some(keyboard) }
     }
     pub fn request_contact(chat_id: i64, text: impl Into<String>, button_text: impl Into<String>) -> Reply {
-        Reply::RequestContact { chat_id, text: text.into(), button_text: button_text.into() }
+        Reply::RequestContact { chat_id, text: text.into(), button_text: button_text.into(), extra_button: None }
+    }
+    pub fn request_contact_with_extra(
+        chat_id: i64,
+        text: impl Into<String>,
+        button_text: impl Into<String>,
+        extra_button: impl Into<String>,
+    ) -> Reply {
+        Reply::RequestContact {
+            chat_id,
+            text: text.into(),
+            button_text: button_text.into(),
+            extra_button: Some(extra_button.into()),
+        }
     }
     pub fn remove_keyboard(chat_id: i64, text: impl Into<String>) -> Reply {
         Reply::RemoveKeyboard { chat_id, text: text.into() }
