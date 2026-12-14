@@ -18,6 +18,7 @@ pub mod render;
 pub(crate) mod registration;
 pub mod supervisor;
 pub mod repo;
+pub(crate) mod status;
 pub mod types;
 pub mod worker;
 

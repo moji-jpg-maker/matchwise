@@ -536,6 +536,27 @@ pub fn photo_received_text(locale: Locale) -> String {
         .to_string()
 }
 
+/// The acknowledgment edited once the bytes are in (or after the last attempt failed). Counts only, never a file
+/// name or any other detail.
+pub fn photo_ack_outcome(locale: Locale, saved: usize, failed: usize) -> String {
+    match (locale, saved, failed) {
+        (Locale::En, 0, 1) => "⚠️ One photo couldn't be saved. Please send it again.".to_string(),
+        (Locale::En, 0, n) => format!("⚠️ {n} photos couldn't be saved. Please send them again."),
+        (Locale::En, n, 0) if n == 1 => "✅ 1 photo saved. Your matchmaker can see it.".to_string(),
+        (Locale::En, n, 0) => format!("✅ {n} photos saved. Your matchmaker can see them."),
+        (Locale::En, n, f) => format!("⚠️ {n} saved, {f} couldn't be saved. Please send the failed ones again."),
+        (Locale::Fa, 0, 1) => "⚠️ یک عکس ذخیره نشد. لطفاً دوباره بفرستید.".to_string(),
+        (Locale::Fa, 0, n) => format!("⚠️ {} عکس ذخیره نشد. لطفاً دوباره بفرستید.", number(locale, n)),
+        (Locale::Fa, n, 0) if n == 1 => "✅ یک عکس ذخیره شد. مشاورتان آن را می‌بیند.".to_string(),
+        (Locale::Fa, n, 0) => format!("✅ {} عکس ذخیره شد. مشاورتان آن‌ها را می‌بیند.", number(locale, n)),
+        (Locale::Fa, n, f) => format!(
+            "⚠️ {} ذخیره شد، {} ذخیره نشد. لطفاً عکس‌های ناموفق را دوباره بفرستید.",
+            number(locale, n),
+            number(locale, f)
+        ),
+    }
+}
+
 pub fn only_photos_text(locale: Locale) -> String {
     locale
         .pick(

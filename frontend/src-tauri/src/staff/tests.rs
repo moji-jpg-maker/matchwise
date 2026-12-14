@@ -134,6 +134,7 @@ fn ctx_with(staff: Arc<StaffRuntime>) -> Ctx {
         store: crate::mm::photo_repo::PhotoStore::new(std::env::temp_dir().join("mm_staff_test_photos")),
         bot: crate::telegram::repo::Bot::Staff,
         staff: Some(staff),
+        pump: None,
     }
 }
 
@@ -690,6 +691,36 @@ async fn a_file_sent_with_no_flow_open_is_batched() {
     let replies = handle_update(&pool, &doc_msg(1, 1, "f2", Some("people.json"), Some("application/json"), Some(20)), &ctx).await.unwrap();
     assert_eq!(batch_receipts(&replies).len(), 1);
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_intake_queue").fetch_one(&pool).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_batch_cancel_button_stops_only_the_queued_rows() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime_with_intake(vec![owner(1)], true);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    api.files.lock().unwrap().insert("f6".into(), br#"["Sara, 30", "Reza, 40", "Mina, 28"]"#.to_vec());
+    let replies = handle_update(&pool, &doc_msg(1, 1, "f6", Some("people.json"), Some("application/json"), Some(40)), &ctx).await.unwrap();
+    let (_, prefix) = batch_receipts(&replies).into_iter().next().expect("a batch summary");
+    // one row is already being processed; the rest are still queued
+    sqlx::query("UPDATE mm_intake_queue SET status='processing' WHERE source_key=?")
+        .bind(format!("{prefix}1"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mm_staff_handles (token, kind, target_id, chat_id, created_at) VALUES ('btok','batch_cancel',?,1,'2026-01-01T00:00:00Z')")
+        .bind(&prefix)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let replies = handle_update(&pool, &tap(2, 1, "in:bcx:btok"), &ctx).await.unwrap();
+    assert!(replies.iter().any(|r| matches!(r, Reply::AnswerCallback { .. })), "the press is answered: {replies:?}");
+    assert!(replies.iter().any(|r| matches!(r, Reply::Edit { .. })), "the summary is edited in place: {replies:?}");
+    let cancelled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_intake_queue WHERE status='cancelled'").fetch_one(&pool).await.unwrap();
+    assert_eq!(cancelled, 2, "only the queued rows are cancelled");
+    let processing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_intake_queue WHERE status='processing'").fetch_one(&pool).await.unwrap();
+    assert_eq!(processing, 1, "a row already processing finishes normally");
 }
 
 #[tokio::test]
@@ -1638,6 +1669,7 @@ async fn an_intake_change_restarts_the_worker_and_turning_it_off_stops_it() {
                 tick: std::time::Duration::from_secs(5),
                 quiet_secs: config.intake.quiet_secs,
             },
+            status: None,
         })
     }));
     let mut on = crate::runtime::config::RuntimeConfig::default();
@@ -1966,6 +1998,7 @@ async fn seed_erasable(pool: &SqlitePool, ctx: &Ctx, id: &str) -> PathBuf {
         status: "ready".into(),
         telegram_file_id: None,
         download_attempts: 0,
+        ack_message_id: None,
         created_at: "2026-01-01T00:00:00Z".into(),
     };
     crate::mm::photo_repo::PhotoRepo::append(pool, &row).await.unwrap();

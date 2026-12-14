@@ -6,13 +6,15 @@ use super::engine;
 use super::notify;
 use super::render;
 use super::repo;
+use super::status::{StatusKey, StatusPump};
 use super::types::{Reply, Update};
 use crate::mm::photo_repo::{self, PhotoRepo, PhotoStore, MAX_PHOTO_BYTES};
+use crate::mm::repository::ORG;
 use crate::runtime::metrics;
 use matchmaking_core::Locale;
 use serde::Serialize;
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -73,10 +75,14 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 /// Nothing about a photo is logged: not its id, name, hash or Telegram path.
 pub async fn download_pending_photos(pool: &SqlitePool, api: &dyn TelegramApi, store: &PhotoStore) -> Result<DownloadStats, String> {
     let mut stats = DownloadStats::default();
+    let mut affected_acks: HashSet<i64> = HashSet::new();
     for photo in PhotoRepo::pending_downloads(pool, PHOTOS_PER_ROUND).await.map_err(err)? {
         let Some(file_id) = photo.telegram_file_id.as_deref() else {
             continue;
         };
+        if let Some(ack) = photo.ack_message_id {
+            affected_acks.insert(ack);
+        }
         match fetch_photo(pool, api, store, &photo, file_id).await {
             Ok(Fetched::Stored) => stats.stored += 1,
             Ok(Fetched::Duplicate) => stats.duplicates += 1,
@@ -99,7 +105,38 @@ pub async fn download_pending_photos(pool: &SqlitePool, api: &dyn TelegramApi, s
             }
         }
     }
+    for ack in affected_acks {
+        if let Err(error) = edit_photo_ack(pool, api, ack).await {
+            log::debug!("could not edit a photo acknowledgment: {error}");
+        }
+    }
     Ok(stats)
+}
+
+/// Edit the one acknowledgment for an album or single photo once every photo sharing it has a terminal outcome.
+/// While any photo is still pending the acknowledgment keeps saying "saving it now".
+async fn edit_photo_ack(pool: &SqlitePool, api: &dyn TelegramApi, ack_message_id: i64) -> Result<(), String> {
+    let (total, saved, failed, pending) = PhotoRepo::ack_counts(pool, ack_message_id).await.map_err(err)?;
+    if total == 0 || pending > 0 {
+        return Ok(());
+    }
+    let profile_id: Option<String> = sqlx::query_scalar(
+        "SELECT profile_id FROM mm_profile_photos WHERE ack_message_id = ? AND org_id = ? LIMIT 1",
+    )
+    .bind(ack_message_id)
+    .bind(ORG)
+    .fetch_optional(pool)
+    .await
+    .map_err(err)?;
+    let Some(profile_id) = profile_id else { return Ok(()) };
+    let Some(link) = repo::link_by_profile(pool, &profile_id).await.map_err(err)? else {
+        return Ok(());
+    };
+    let text = render::photo_ack_outcome(link.locale, saved as usize, failed as usize);
+    if let Err(error) = api.edit_message_text(link.chat_id, ack_message_id, &text, None).await {
+        log::debug!("could not edit a photo acknowledgment: {error}");
+    }
+    Ok(())
 }
 
 enum Fetched {
@@ -408,6 +445,8 @@ pub(crate) struct Ctx {
     pub bot: repo::Bot,
     /// Present only for the staff bot: the allowlist, refusal rate-limit and reload handle.
     pub staff: Option<Arc<crate::staff::StaffRuntime>>,
+    /// Paces in-place status edits (intake receipts, batch summaries). Absent in tests that do not need it.
+    pub pump: Option<StatusPump>,
 }
 
 /// Handle one update at most once. The update is claimed in `mm_telegram_updates` first and marked done as soon as
@@ -629,7 +668,12 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
             };
         }
     }
-    if let Reply::Receipt { chat_id, queue_id, message_id, text, keyboard } = reply {
+    if let Reply::Receipt { chat_id, queue_id, message_id, text, keyboard, final_ } = reply {
+        // A first receipt is sent directly so its id is known immediately; later states are paced by the pump.
+        if let (Some(pump), Some(id)) = (&ctx.pump, message_id) {
+            pump.set(StatusKey::Receipt(*queue_id), *chat_id, Some(*id), text.clone(), keyboard.clone(), *final_);
+            return true;
+        }
         return match message_id {
             Some(id) => match api.edit_message_text(*chat_id, *id, text, keyboard.as_ref()).await {
                 Ok(()) => true,
@@ -650,14 +694,32 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
             },
         };
     }
-    if let Reply::BatchReceipt { chat_id, key_prefix, text } = reply {
-        return match api.send_message(*chat_id, text, None).await {
+    if let Reply::BatchReceipt { chat_id, key_prefix, text, keyboard, final_: _ } = reply {
+        return match api.send_message(*chat_id, text, keyboard.as_ref()).await {
             Ok(id) => {
                 let _ = crate::intake::repo::set_receipt_for_prefix(pool, key_prefix, id).await;
                 true
             }
             Err(e) => {
                 log::warn!("could not send a batch summary: {e}");
+                false
+            }
+        };
+    }
+    if let Reply::PhotoAck { chat_id, media_group_id, photo_ids, text } = reply {
+        let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
+        return match api.send_message(*chat_id, &text, None).await {
+            Ok(id) => {
+                for photo_id in photo_ids {
+                    let _ = crate::mm::photo_repo::PhotoRepo::set_ack_message_id(pool, photo_id, id).await;
+                }
+                if let Some(group) = media_group_id {
+                    repo::remember_album_ack(*chat_id, group, id);
+                }
+                true
+            }
+            Err(e) => {
+                log::warn!("could not send a photo acknowledgment: {e}");
                 false
             }
         };
@@ -806,6 +868,7 @@ pub struct TelegramRuntime {
     state: SharedState,
     bot: repo::Bot,
     staff: Option<Arc<crate::staff::StaffRuntime>>,
+    pump: Option<StatusPump>,
 }
 
 /// Where the supervisor is in its life cycle. The desktop app never sets it and leaves it `Stopped`.
@@ -843,6 +906,12 @@ impl TelegramRuntime {
     /// A staff runtime carrying the allowlist and reload handle.
     pub fn staff(staff: Arc<crate::staff::StaffRuntime>) -> Self {
         Self { bot: repo::Bot::Staff, staff: Some(staff), ..Self::default() }
+    }
+
+    /// Attach the bot's status pump so receipts and batch summaries are paced through it.
+    pub fn with_pump(mut self, pump: StatusPump) -> Self {
+        self.pump = Some(pump);
+        self
     }
 
     pub fn bot(&self) -> repo::Bot {
@@ -899,7 +968,15 @@ impl TelegramRuntime {
         }
         let cancel = CancellationToken::new();
         let store = PhotoStore::new(photos_dir);
-        let ctx = Ctx { status: self.status.clone(), admin_chat_id, state: self.state.clone(), store: store.clone(), bot, staff: self.staff.clone() };
+        let ctx = Ctx {
+            status: self.status.clone(),
+            admin_chat_id,
+            state: self.state.clone(),
+            store: store.clone(),
+            bot,
+            staff: self.staff.clone(),
+            pump: self.pump.clone(),
+        };
         let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store.clone(), cancel.clone(), ctx, run));
         let outbox = tokio::spawn(outbox_loop(pool, api, store, cancel.clone(), self.status.clone(), run, bot));
         *guard = Some(Running { cancel, tasks: vec![poll, outbox] });

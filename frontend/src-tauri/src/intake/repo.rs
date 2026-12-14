@@ -83,6 +83,7 @@ pub struct IntakeCounts {
     pub processing: i64,
     pub done: i64,
     pub failed: i64,
+    pub cancelled: i64,
     pub orphan: i64,
     pub duplicate: i64,
 }
@@ -90,6 +91,16 @@ pub struct IntakeCounts {
 impl IntakeCounts {
     pub fn total_open(&self) -> i64 {
         self.collecting + self.queued + self.processing
+    }
+
+    /// Every row in the set, whatever its state. Used to draw the batch progress bar.
+    pub fn total(&self) -> i64 {
+        self.collecting + self.queued + self.processing + self.done + self.failed + self.cancelled + self.orphan + self.duplicate
+    }
+
+    /// Rows that have reached a terminal state.
+    pub fn settled(&self) -> i64 {
+        self.done + self.failed + self.cancelled + self.orphan + self.duplicate
     }
 }
 
@@ -410,6 +421,71 @@ pub async fn retry_failed(pool: &SqlitePool) -> Result<u64, String> {
     Ok(done.rows_affected())
 }
 
+/// Mark every still-queued row of one document batch `cancelled`. A row already being processed finishes normally.
+pub async fn cancel_remaining(pool: &SqlitePool, prefix: &str) -> Result<u64, String> {
+    let len = prefix.chars().count() as i64;
+    let done = sqlx::query(
+        "UPDATE mm_intake_queue SET status='cancelled', updated_at=?
+         WHERE org_id=? AND status='queued' AND substr(source_key, 1, ?) = ?",
+    )
+    .bind(now())
+    .bind(ORG)
+    .bind(len)
+    .bind(prefix)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(done.rows_affected())
+}
+
+/// Put a batch's cancelled rows back in the queue (the Resume button).
+pub async fn resume_cancelled(pool: &SqlitePool, prefix: &str) -> Result<u64, String> {
+    let len = prefix.chars().count() as i64;
+    let done = sqlx::query(
+        "UPDATE mm_intake_queue SET status='queued', updated_at=?
+         WHERE org_id=? AND status='cancelled' AND substr(source_key, 1, ?) = ?",
+    )
+    .bind(now())
+    .bind(ORG)
+    .bind(len)
+    .bind(prefix)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(done.rows_affected())
+}
+
+/// Put one batch's failed rows back in the queue with a fresh attempt count.
+pub async fn retry_failed_batch(pool: &SqlitePool, prefix: &str) -> Result<u64, String> {
+    let len = prefix.chars().count() as i64;
+    let done = sqlx::query(
+        "UPDATE mm_intake_queue SET status='queued', error=NULL, attempts=0, next_attempt_at=0, updated_at=?
+         WHERE org_id=? AND status='failed' AND substr(source_key, 1, ?) = ?",
+    )
+    .bind(now())
+    .bind(ORG)
+    .bind(len)
+    .bind(prefix)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(done.rows_affected())
+}
+
+/// Rows that still have a receipt message and are not finished, so a held state can be shown on them.
+pub async fn open_receipts(pool: &SqlitePool) -> Result<Vec<QueueRow>, String> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLS} FROM mm_intake_queue
+         WHERE org_id=? AND receipt_message_id IS NOT NULL AND status IN ('collecting','queued','processing')
+         ORDER BY id"
+    ))
+    .bind(ORG)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    rows.iter().map(row_to_queue).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
 pub async fn set_receipt(pool: &SqlitePool, id: i64, message_id: i64) -> Result<(), String> {
     sqlx::query("UPDATE mm_intake_queue SET receipt_message_id=?, updated_at=? WHERE id=?")
         .bind(message_id)
@@ -457,6 +533,7 @@ pub async fn batch_counts(pool: &SqlitePool, key_prefix: &str) -> Result<IntakeC
             "processing" => counts.processing = n,
             "done" => counts.done = n,
             "failed" => counts.failed = n,
+            "cancelled" => counts.cancelled = n,
             "orphan" => counts.orphan = n,
             "duplicate" => counts.duplicate = n,
             _ => {}
@@ -496,6 +573,7 @@ pub async fn counts(pool: &SqlitePool) -> Result<IntakeCounts, String> {
             "processing" => counts.processing = n,
             "done" => counts.done = n,
             "failed" => counts.failed = n,
+            "cancelled" => counts.cancelled = n,
             "orphan" => counts.orphan = n,
             "duplicate" => counts.duplicate = n,
             _ => {}

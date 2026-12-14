@@ -175,10 +175,14 @@ pub enum Reply {
     /// photo table and the local store.
     SendPhotos { chat_id: i64, profile_id: String, photo_ids: Vec<String> },
     /// An intake receipt: sent once and remembered (`queue_id`), then edited in place as the bundle advances.
-    Receipt { chat_id: i64, queue_id: i64, message_id: Option<i64>, text: String, keyboard: Option<Keyboard> },
+    /// `final_` marks a terminal state (created, failed, orphan), which the status pump always delivers.
+    Receipt { chat_id: i64, queue_id: i64, message_id: Option<i64>, text: String, keyboard: Option<Keyboard>, final_: bool },
     /// The one summary message for a document batch. Sent by the worker, which then points every row in the batch
     /// (`key_prefix`) at that message so later rows edit it in place.
-    BatchReceipt { chat_id: i64, key_prefix: String, text: String },
+    BatchReceipt { chat_id: i64, key_prefix: String, text: String, keyboard: Option<Keyboard>, final_: bool },
+    /// The one acknowledgment for a photo or album. The worker sends it, then records its id on the photos so the
+    /// downloader can edit it to "saved" or "please resend" once the bytes are in.
+    PhotoAck { chat_id: i64, media_group_id: Option<String>, photo_ids: Vec<String>, text: String },
     /// A short-lived message (a revealed value) the worker records and a sweeper deletes after the delay.
     Ephemeral { chat_id: i64, text: String, delete_after_secs: i64 },
 }

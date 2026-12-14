@@ -27,6 +27,7 @@ use crate::mm::photo_repo::{self, PhotoStore};
 use crate::mm::repository::MmRepository;
 use crate::telegram::alerts::Alerter;
 use crate::telegram::api::TelegramApi;
+use crate::telegram::status::{StatusKey, StatusPump};
 
 /// How the worker behaves. The concurrency and budget come from `[intake]`; the rest are safe defaults.
 #[derive(Debug, Clone)]
@@ -52,6 +53,8 @@ pub struct WorkerDeps {
     pub staff_api: Option<Arc<dyn TelegramApi>>,
     pub alerter: Arc<Alerter>,
     pub config: IntakeWorkerConfig,
+    /// Paces receipt and batch-summary edits. `None` falls back to direct edits (tests).
+    pub status: Option<StatusPump>,
 }
 
 /// The running worker tasks.
@@ -102,6 +105,7 @@ impl IntakeRuntime {
 async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bool) {
     let mut tick = tokio::time::interval(deps.config.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_block: Option<Blocked> = None;
     loop {
         tokio::select! {
             biased;
@@ -117,12 +121,18 @@ async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bo
                         let position = repo::queue_position(&deps.pool, &row).await.ok();
                         let text = receipt::closed_text(locale, &row, position);
                         let keyboard = receipt::closed_keyboard(locale, &row);
-                        edit_receipt(&deps, &row, &text, keyboard.as_ref()).await;
+                        let final_ = row.status == "orphan";
+                        edit_receipt(&deps, &row, &text, keyboard.as_ref(), final_).await;
                     }
                 }
             }
         }
-        match block_reason(&deps).await {
+        let blocked = block_reason(&deps).await;
+        if leader && last_block != Some(blocked) {
+            update_held_receipts(&deps, blocked).await;
+            last_block = Some(blocked);
+        }
+        match blocked {
             Blocked::Ready => {}
             Blocked::Paused => {
                 deps.alerter.alert("intake_paused", "intake is holding the queue: operations are paused").await;
@@ -266,7 +276,7 @@ pub(crate) async fn process_row_with(
             saved_photos,
             duplicate,
         );
-        edit_receipt(deps, row, &text, Some(&keyboard)).await;
+        edit_receipt(deps, row, &text, Some(&keyboard), true).await;
     }
     Ok(())
 }
@@ -313,10 +323,10 @@ pub(crate) async fn handle_failure(deps: &WorkerDeps, row: &QueueRow, error: &st
     let text = receipt::failed_text(locale, crate::staff::render::Failure::classify(error), final_attempt);
     if final_attempt {
         let _ = repo::mark_failed(&deps.pool, row.id, error).await;
-        edit_receipt(deps, row, &text, None).await;
+        edit_receipt(deps, row, &text, None, true).await;
     } else {
         let _ = repo::requeue(&deps.pool, row.id, error).await;
-        edit_receipt(deps, row, &text, None).await;
+        edit_receipt(deps, row, &text, None, false).await;
     }
 }
 
@@ -328,8 +338,49 @@ async fn receipt_locale(deps: &WorkerDeps, row: &QueueRow) -> Locale {
     }
 }
 
-async fn edit_receipt(deps: &WorkerDeps, row: &QueueRow, text: &str, keyboard: Option<&crate::telegram::types::Keyboard>) {
-    let (Some(api), Some(chat_id), Some(message_id)) = (deps.staff_api.as_ref(), row.chat_id, row.receipt_message_id) else {
+/// Edit every open receipt and batch summary once when the queue starts or stops being held, so nobody is left
+/// looking at "Queued" while nothing is moving.
+async fn update_held_receipts(deps: &WorkerDeps, blocked: Blocked) {
+    let Ok(rows) = repo::open_receipts(&deps.pool).await else { return };
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        if let Some(message_id) = row.receipt_message_id {
+            if !seen.insert(message_id) {
+                continue;
+            }
+        }
+        let locale = receipt_locale(deps, &row).await;
+        match blocked {
+            Blocked::Ready => {
+                let text = if row.status == "collecting" {
+                    receipt::collecting_text(locale, row.photos.len(), !row.text.trim().is_empty())
+                } else {
+                    let position = repo::queue_position(&deps.pool, &row).await.ok();
+                    receipt::queued_text(locale, position)
+                };
+                edit_receipt(deps, &row, &text, None, false).await;
+            }
+            Blocked::Paused | Blocked::GateClosed | Blocked::Budget | Blocked::StepOff => {
+                let reason = match blocked {
+                    Blocked::Paused => "paused",
+                    Blocked::Budget => "budget",
+                    _ => "gate",
+                };
+                let text = receipt::held_text(locale, reason);
+                edit_receipt(deps, &row, &text, None, false).await;
+            }
+        }
+    }
+}
+
+async fn edit_receipt(
+    deps: &WorkerDeps,
+    row: &QueueRow,
+    text: &str,
+    keyboard: Option<&crate::telegram::types::Keyboard>,
+    final_: bool,
+) {
+    let (Some(_api), Some(chat_id), Some(message_id)) = (deps.staff_api.as_ref(), row.chat_id, row.receipt_message_id) else {
         return;
     };
     // A document batch shares one summary message. Recompute the whole batch's counts rather than showing this
@@ -342,8 +393,30 @@ async fn edit_receipt(deps: &WorkerDeps, row: &QueueRow, text: &str, keyboard: O
         let locale = crate::staff::state::locale(&deps.pool, chat_id).await.unwrap_or(Locale::Fa);
         let held = matches!(block_reason(deps).await, Blocked::Paused | Blocked::GateClosed | Blocked::Budget);
         let summary = receipt::batch_text(locale, receipt::BatchView::Counts(&counts), held);
-        receipt::edit(api.as_ref(), chat_id, message_id, &summary, None).await;
+        let handles = crate::staff::batch::batch_handles(&deps.pool, chat_id, &prefix, &counts).await;
+        let keyboard = receipt::batch_keyboard(locale, &handles);
+        let final_ = counts.total_open() == 0;
+        deliver_status(deps, StatusKey::Batch(prefix), chat_id, message_id, summary, keyboard, final_).await;
         return;
     }
-    receipt::edit(api.as_ref(), chat_id, message_id, text, keyboard).await;
+    deliver_status(deps, StatusKey::Receipt(row.id), chat_id, message_id, text.to_string(), keyboard.cloned(), final_).await;
+}
+
+/// Hand a status update to the pump when one is attached, or edit directly in tests. A missing message id means the
+/// receipt has not been sent yet; the pump can send it, a direct edit cannot.
+async fn deliver_status(
+    deps: &WorkerDeps,
+    key: StatusKey,
+    chat_id: i64,
+    message_id: i64,
+    text: String,
+    keyboard: Option<crate::telegram::types::Keyboard>,
+    final_: bool,
+) {
+    if let Some(pump) = &deps.status {
+        pump.set(key, chat_id, Some(message_id), text, keyboard, final_);
+        return;
+    }
+    let Some(api) = deps.staff_api.as_ref() else { return };
+    receipt::edit(api.as_ref(), chat_id, message_id, &text, keyboard.as_ref()).await;
 }

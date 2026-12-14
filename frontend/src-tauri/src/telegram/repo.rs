@@ -372,6 +372,8 @@ pub async fn clear_state(pool: &SqlitePool, chat_id: i64) -> Result<(), sqlx::Er
 struct AlbumUse {
     replied: bool,
     noted: bool,
+    /// The acknowledgment message the album's first kept photo was answered with, so later photos join it.
+    ack_message_id: Option<i64>,
 }
 
 /// Albums heard from so far, keyed by `(chat_id, media_group_id)`.
@@ -417,6 +419,24 @@ pub fn first_of_album(chat_id: i64, media_group_id: Option<&str>) -> bool {
 /// not use up the line the rest of the album should still leave.
 pub fn first_kept_of_album(chat_id: i64, media_group_id: Option<&str>) -> bool {
     spend_album(chat_id, media_group_id, |use_| &mut use_.noted)
+}
+
+/// Remember the acknowledgment message an album was answered with. Later photos of the same album read it back and
+/// record it on their own rows, so one edit can report the whole album's outcome.
+pub fn remember_album_ack(chat_id: i64, media_group_id: &str, message_id: i64) {
+    let Ok(mut albums) = ALBUMS.lock() else { return };
+    if let Some((_, _, use_)) = albums.iter_mut().find(|(c, g, _)| *c == chat_id && g == media_group_id) {
+        use_.ack_message_id = Some(message_id);
+    }
+}
+
+/// The acknowledgment message an album is using, if its first photo has been answered yet.
+pub fn album_ack(chat_id: i64, media_group_id: &str) -> Option<i64> {
+    let albums = ALBUMS.lock().ok()?;
+    albums
+        .iter()
+        .find(|(c, g, _)| *c == chat_id && g == media_group_id)
+        .and_then(|(_, _, use_)| use_.ack_message_id)
 }
 
 // ------------------------------------------------------------------ outbox

@@ -139,11 +139,34 @@ pub enum BatchView<'a> {
     Counts(&'a IntakeCounts),
 }
 
+/// The short handles a batch summary's buttons carry, so callback data stays under Telegram's 64-byte limit.
+#[derive(Debug, Clone, Default)]
+pub struct BatchHandles {
+    pub cancel: Option<String>,
+    pub resume: Option<String>,
+    pub retry: Option<String>,
+}
+
+fn localized(locale: Locale, n: i64) -> String {
+    localize_digits(locale, &n.to_string())
+}
+
+/// A ten-cell bar plus the counts it stands for. Only used when the total is known and rows finish independently.
+fn progress_bar(locale: Locale, done: i64, total: i64) -> String {
+    let total = total.max(1);
+    let cells = 10usize;
+    let filled = (((done.max(0) as f64) / (total as f64)) * cells as f64).round() as usize;
+    let filled = filled.min(cells);
+    let bar = format!("{}{}", "▓".repeat(filled), "░".repeat(cells - filled));
+    let percent = (((done.max(0) as f64) / (total as f64)) * 100.0).round() as i64;
+    format!("{bar} {} of {} ({}%)", localized(locale, done), localized(locale, total), localized(locale, percent))
+}
+
 /// The one summary message for a document batch: queued, skipped, dropped and truncated, then how many are done and
 /// failed. The waiting line shows only when processing is actually held (`held`), and a batch with nothing left
 /// open ends with a finished line. Numbers only, never a person's text.
 pub fn batch_text(locale: Locale, view: BatchView<'_>, held: bool) -> String {
-    let (queued, skipped, dropped, truncated, done, failed, open) = match view {
+    let (queued, skipped, dropped, truncated, done, failed, cancelled, open, total) = match view {
         BatchView::Report(report) => (
             report.queued as i64,
             report.skipped as i64,
@@ -151,18 +174,35 @@ pub fn batch_text(locale: Locale, view: BatchView<'_>, held: bool) -> String {
             report.truncated as i64,
             0,
             0,
+            0,
+            report.queued as i64,
             report.queued as i64,
         ),
-        BatchView::Counts(counts) => (counts.queued, 0, 0, 0, counts.done, counts.failed, counts.total_open()),
+        BatchView::Counts(counts) => (
+            counts.queued,
+            counts.duplicate,
+            0,
+            0,
+            counts.done,
+            counts.failed,
+            counts.cancelled,
+            counts.total_open(),
+            counts.total(),
+        ),
     };
     let finished = open == 0 && (done + failed > 0);
+    let stopped = open == 0 && cancelled > 0 && done + failed == 0;
+    let settled = done + failed + cancelled + skipped;
     let mut lines = Vec::new();
     match locale {
         Locale::En => {
             lines.push(format!("📄 Batch queued: {queued} new, {skipped} already seen, {dropped} empty, {truncated} truncated."));
-            if finished {
+            if stopped {
+                lines.push(format!("⏹ Stopped. {done} profiles created; {cancelled} not processed."));
+            } else if finished {
                 lines.push(format!("✅ Batch finished: {done} created, {failed} failed."));
             } else {
+                lines.push(progress_bar(locale, settled, total));
                 lines.push(format!("✅ Done: {done} · ⚠️ Failed: {failed}"));
                 if held {
                     lines.push("⏸ Waiting — processing is paused. This message updates when it resumes.".to_string());
@@ -173,9 +213,16 @@ pub fn batch_text(locale: Locale, view: BatchView<'_>, held: bool) -> String {
             lines.push(format!(
                 "📄 دسته در صف: {queued} تازه، {skipped} قبلاً دیده‌شده، {dropped} خالی، {truncated} کوتاه‌شده."
             ));
-            if finished {
+            if stopped {
+                lines.push(format!(
+                    "⏹ متوقف شد. {} پروفایل ساخته شد؛ {} پردازش نشد.",
+                    localized(locale, done),
+                    localized(locale, cancelled)
+                ));
+            } else if finished {
                 lines.push(format!("✅ دسته تمام شد: {done} ساخته‌شده، {failed} ناموفق."));
             } else {
+                lines.push(progress_bar(locale, settled, total));
                 lines.push(format!("✅ انجام‌شده: {done} · ⚠️ ناموفق: {failed}"));
                 if held {
                     lines.push("⏸ در انتظار — پردازش متوقف است. با ادامهٔ کار همین پیام به‌روز می‌شود.".to_string());
@@ -184,6 +231,37 @@ pub fn batch_text(locale: Locale, view: BatchView<'_>, held: bool) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// The buttons a batch summary carries: Cancel remaining while rows are open, Resume once they were cancelled,
+/// Retry failed when any failed, and a way back to Intake.
+pub fn batch_keyboard(locale: Locale, handles: &BatchHandles) -> Option<Keyboard> {
+    let mut rows = Vec::new();
+    if let Some(token) = &handles.cancel {
+        rows.push(vec![button(locale.pick("Cancel remaining", "لغو باقی‌مانده"), format!("in:bcx:{token}"))]);
+    }
+    if let Some(token) = &handles.resume {
+        rows.push(vec![button(locale.pick("Resume", "ادامه"), format!("in:brs:{token}"))]);
+    }
+    if let Some(token) = &handles.retry {
+        rows.push(vec![button(locale.pick("Retry failed", "تلاش دوبارهٔ ناموفق‌ها"), format!("in:brt:{token}"))]);
+    }
+    rows.push(vec![button(locale.pick("Open intake", "باز کردن ورودی‌ها"), "home:open:intake")]);
+    Some(rows)
+}
+
+/// Why the intake queue is holding, in plain words. Shown on receipts and summaries once per change of state.
+pub fn held_text(locale: Locale, reason: &str) -> String {
+    match (locale, reason) {
+        (Locale::En, "paused") => "⏸ Waiting — operations are paused by an owner. This message updates when processing resumes.".to_string(),
+        (Locale::En, "gate") => "⏸ Waiting — AI is paused by an owner. This message updates when processing resumes.".to_string(),
+        (Locale::En, "budget") => "⏸ Waiting — today's AI budget is used up. This message updates when processing resumes.".to_string(),
+        (Locale::En, _) => "⏸ Waiting — this message updates when processing resumes.".to_string(),
+        (Locale::Fa, "paused") => "⏸ در انتظار — عملیات توسط مدیر متوقف شده است. با ادامهٔ کار همین پیام به‌روز می‌شود.".to_string(),
+        (Locale::Fa, "gate") => "⏸ در انتظار — هوش مصنوعی توسط مدیر متوقف شده است. با ادامهٔ کار همین پیام به‌روز می‌شود.".to_string(),
+        (Locale::Fa, "budget") => "⏸ در انتظار — سهمیهٔ امروز هوش مصنوعی تمام شده است. با ادامهٔ کار همین پیام به‌روز می‌شود.".to_string(),
+        (Locale::Fa, _) => "⏸ در انتظار — با ادامهٔ کار همین پیام به‌روز می‌شود.".to_string(),
+    }
 }
 
 /// Edit a receipt in place, best effort. A missing message is not an error worth failing the worker over.

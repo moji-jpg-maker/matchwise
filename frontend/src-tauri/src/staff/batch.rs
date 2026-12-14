@@ -8,7 +8,8 @@ use sqlx::SqlitePool;
 
 use super::render::{failure, Failure};
 use crate::intake::document::{self, DocError, MAX_DOCUMENT_BYTES};
-use crate::intake::receipt::{self, BatchView};
+use crate::intake::receipt::{self, BatchHandles, BatchView};
+use crate::intake::repo::{self as intake_repo, IntakeCounts};
 use crate::mm::repository::MmRepository;
 use crate::telegram::types::{Message, Reply};
 use crate::telegram::worker::Ctx;
@@ -76,5 +77,87 @@ pub(crate) async fn handle(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Loca
     };
     MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_batch_upload", "intake", &uid, None, chat_id).await;
     let text = receipt::batch_text(loc, BatchView::Report(&report), false);
-    vec![Reply::BatchReceipt { chat_id, key_prefix: report.prefix, text }]
+    let counts = intake_repo::batch_counts(pool, &report.prefix).await.unwrap_or_default();
+    let handles = batch_handles(pool, chat_id, &report.prefix, &counts).await;
+    let keyboard = receipt::batch_keyboard(loc, &handles);
+    vec![Reply::BatchReceipt { chat_id, key_prefix: report.prefix, text, keyboard, final_: false }]
+}
+
+/// Store one short handle for a batch button and return its token.
+async fn batch_handle(pool: &SqlitePool, kind: &str, prefix: &str, chat_id: i64) -> Option<String> {
+    // Reuse the handle this chat already has for this action, so repeated summary edits do not pile up rows.
+    if let Ok(Some(token)) = sqlx::query_scalar::<_, String>(
+        "SELECT token FROM mm_staff_handles WHERE kind=? AND target_id=? AND chat_id=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(kind)
+    .bind(prefix)
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await
+    {
+        return Some(token);
+    }
+    let token = format!("b{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    sqlx::query("INSERT INTO mm_staff_handles (token, kind, target_id, chat_id, created_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(&token)
+        .bind(kind)
+        .bind(prefix)
+        .bind(chat_id)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(pool)
+        .await
+        .ok()?;
+    Some(token)
+}
+
+/// The handles a batch summary's buttons need, given its current counts. Only actions that apply get a handle.
+pub(crate) async fn batch_handles(pool: &SqlitePool, chat_id: i64, prefix: &str, counts: &IntakeCounts) -> BatchHandles {
+    let mut handles = BatchHandles::default();
+    if counts.total_open() > 0 {
+        handles.cancel = batch_handle(pool, "batch_cancel", prefix, chat_id).await;
+    }
+    if counts.cancelled > 0 && counts.total_open() == 0 {
+        handles.resume = batch_handle(pool, "batch_resume", prefix, chat_id).await;
+    }
+    if counts.failed > 0 {
+        handles.retry = batch_handle(pool, "batch_retry", prefix, chat_id).await;
+    }
+    handles
+}
+
+/// The batch prefix behind a control button's short handle.
+pub(crate) async fn resolve_handle(pool: &SqlitePool, kind: &str, token: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT target_id FROM mm_staff_handles WHERE token=? AND kind=?")
+        .bind(token)
+        .bind(kind)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Apply a Cancel remaining, Resume or Retry failed tap and return the summary's new text and buttons.
+pub(crate) async fn apply_control(
+    pool: &SqlitePool,
+    chat_id: i64,
+    action: &str,
+    prefix: &str,
+    loc: Locale,
+) -> (String, Option<crate::telegram::types::Keyboard>) {
+    match action {
+        "cancel" => {
+            let _ = intake_repo::cancel_remaining(pool, prefix).await;
+        }
+        "resume" => {
+            let _ = intake_repo::resume_cancelled(pool, prefix).await;
+        }
+        "retry" => {
+            let _ = intake_repo::retry_failed_batch(pool, prefix).await;
+        }
+        _ => {}
+    }
+    let counts = intake_repo::batch_counts(pool, prefix).await.unwrap_or_default();
+    let text = receipt::batch_text(loc, BatchView::Counts(&counts), false);
+    let handles = batch_handles(pool, chat_id, prefix, &counts).await;
+    (text, receipt::batch_keyboard(loc, &handles))
 }

@@ -423,6 +423,7 @@ fn ctx_with_channels(channels: Vec<i64>) -> Ctx {
         store: crate::mm::photo_repo::PhotoStore::new(std::env::temp_dir().join("mm_intake_live_test_photos")),
         bot: crate::telegram::repo::Bot::Staff,
         staff: Some(staff),
+        pump: None,
     }
 }
 
@@ -690,6 +691,7 @@ fn worker_deps(pool: &SqlitePool, api: Arc<PhotoApi>, model_calls_per_day: u32) 
         staff_api: Some(api),
         alerter: Arc::new(Alerter::new(pool.clone(), Arc::new(NoApi), vec![1], true, std::time::Duration::from_secs(3600))),
         config: IntakeWorkerConfig { concurrency: 1, model_calls_per_day, max_attempts: 3, ..Default::default() },
+        status: None,
     }
 }
 
@@ -973,6 +975,7 @@ async fn a_document_row_becomes_an_active_profile_without_downloading_a_photo() 
         staff_api: Some(api.clone()),
         alerter: Arc::new(Alerter::new(pool.clone(), Arc::new(NoApi), vec![1], true, std::time::Duration::from_secs(3600))),
         config: IntakeWorkerConfig { concurrency: 1, model_calls_per_day: 5000, max_attempts: 3, ..Default::default() },
+        status: None,
     };
     crate::staff::state::set_locale(&pool, -5, matchmaking_core::Locale::En).await.unwrap();
 
@@ -1006,6 +1009,52 @@ fn the_batch_summary_waits_only_when_held_and_marks_the_end() {
     let finished = receipt::batch_text(Locale::En, receipt::BatchView::Counts(&done), true);
     assert!(finished.contains("finished"), "nothing open ends the batch: {finished}");
     assert!(!finished.contains("Waiting"), "a finished batch never says it is waiting: {finished}");
+}
+
+#[test]
+fn the_progress_bar_matches_the_counts() {
+    let running = repo::IntakeCounts { queued: 2, done: 2, ..Default::default() };
+    let text = receipt::batch_text(Locale::En, receipt::BatchView::Counts(&running), false);
+    assert!(text.contains("▓▓▓▓▓░░░░░ 2 of 4 (50%)"), "the bar shows settled rows out of the total: {text}");
+    let stopped = repo::IntakeCounts { cancelled: 3, ..Default::default() };
+    let text = receipt::batch_text(Locale::En, receipt::BatchView::Counts(&stopped), false);
+    assert!(text.contains("Stopped. 0 profiles created; 3 not processed."), "{text}");
+}
+
+#[test]
+fn batch_buttons_carry_short_handles_under_the_limit() {
+    let handles = receipt::BatchHandles {
+        cancel: Some("b1234567890ab".into()),
+        resume: None,
+        retry: Some("b1234567890ac".into()),
+    };
+    let keyboard = receipt::batch_keyboard(Locale::En, &handles).unwrap();
+    let data: Vec<String> = keyboard.iter().flat_map(|row| row.iter()).map(|b| b.callback_data.clone()).collect();
+    assert!(data.iter().any(|d| d == "in:bcx:b1234567890ab"), "{data:?}");
+    assert!(data.iter().any(|d| d == "in:brt:b1234567890ac"), "{data:?}");
+    assert!(data.iter().all(|d| d.len() <= 64), "callback data stays under Telegram's limit: {data:?}");
+}
+
+#[tokio::test]
+async fn batch_controls_cancel_only_queued_rows_and_resume_or_retry_them() {
+    let pool = test_pool().await;
+    let parsed = document::parse_document(DocKind::Txt, b"Sara, 30\n---\nReza, 40\n---\nMina, 28\n---\nAli, 22").unwrap();
+    let report = document::enqueue_document(&pool, -5, "ctl-uid", 1_000, parsed).await.unwrap();
+    let prefix = &report.prefix;
+    // one row is already processing and one has failed; the other two are still queued
+    sqlx::query("UPDATE mm_intake_queue SET status='processing' WHERE source_key='doc:ctl-uid:1'").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE mm_intake_queue SET status='failed', error='x' WHERE source_key='doc:ctl-uid:2'").execute(&pool).await.unwrap();
+
+    assert_eq!(repo::cancel_remaining(&pool, prefix).await.unwrap(), 2, "only the queued rows are cancelled");
+    let counts = repo::batch_counts(&pool, prefix).await.unwrap();
+    assert_eq!((counts.cancelled, counts.processing, counts.failed), (2, 1, 1));
+
+    assert_eq!(repo::resume_cancelled(&pool, prefix).await.unwrap(), 2);
+    assert_eq!(repo::batch_counts(&pool, prefix).await.unwrap().queued, 2);
+
+    assert_eq!(repo::retry_failed_batch(&pool, prefix).await.unwrap(), 1, "only the failed row is retried");
+    let counts = repo::batch_counts(&pool, prefix).await.unwrap();
+    assert_eq!((counts.queued, counts.failed), (3, 0));
 }
 
 #[test]

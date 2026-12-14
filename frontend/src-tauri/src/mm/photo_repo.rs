@@ -53,6 +53,8 @@ pub struct PhotoRow {
     pub telegram_file_id: Option<String>,
     /// Times the Telegram downloader has tried this row. A new row starts at 0.
     pub download_attempts: i64,
+    /// The one acknowledgment message the candidate bot sent for this photo (or its album), if any.
+    pub ack_message_id: Option<i64>,
     pub created_at: String,
 }
 /// A file that was written for a photo.
@@ -163,7 +165,7 @@ pub struct PhotoRepo;
 fn bad(msg: impl Into<String>) -> sqlx::Error {
     sqlx::Error::Protocol(msg.into())
 }
-const COLS: &str = "id, profile_id, stored_name, original_name, mime, size_bytes, sha256, position, source, status, telegram_file_id, download_attempts, created_at";
+const COLS: &str = "id, profile_id, stored_name, original_name, mime, size_bytes, sha256, position, source, status, telegram_file_id, download_attempts, ack_message_id, created_at";
 fn from_row(r: &sqlx::sqlite::SqliteRow) -> PhotoRow {
     PhotoRow {
         id: r.get("id"),
@@ -178,6 +180,7 @@ fn from_row(r: &sqlx::sqlite::SqliteRow) -> PhotoRow {
         status: r.get("status"),
         telegram_file_id: r.get("telegram_file_id"),
         download_attempts: r.get("download_attempts"),
+        ack_message_id: r.get("ack_message_id"),
         created_at: r.get("created_at"),
     }
 }
@@ -239,7 +242,7 @@ impl PhotoRepo {
         .fetch_one(&mut *tx)
         .await?;
         sqlx::query(&format!(
-            "INSERT INTO mm_profile_photos (org_id, {COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO mm_profile_photos (org_id, {COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ))
         .bind(ORG)
         .bind(&photo.id)
@@ -254,6 +257,7 @@ impl PhotoRepo {
         .bind(&photo.status)
         .bind(&photo.telegram_file_id)
         .bind(photo.download_attempts)
+        .bind(photo.ack_message_id)
         .bind(&photo.created_at)
         .execute(&mut *tx)
         .await?;
@@ -374,6 +378,54 @@ impl PhotoRepo {
             .fetch_all(pool)
             .await
     }
+
+    /// Record the acknowledgment message a photo (or its album) will be edited through.
+    pub async fn set_ack_message_id(pool: &SqlitePool, id: &str, message_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE mm_profile_photos SET ack_message_id = ? WHERE id = ? AND org_id = ?")
+            .bind(message_id)
+            .bind(id)
+            .bind(ORG)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The acknowledgment id of the most recent photo of a profile, so another photo of the same album can join it.
+    /// A new album's first photo always gets a fresh acknowledgment, so this only ever captures the album that is
+    /// arriving right now.
+    pub async fn recent_ack(pool: &SqlitePool, profile_id: &str) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT ack_message_id FROM mm_profile_photos
+             WHERE profile_id = ? AND org_id = ? AND ack_message_id IS NOT NULL
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(profile_id)
+        .bind(ORG)
+        .fetch_optional(pool)
+        .await
+    }
+
+    /// Counts for every photo sharing one acknowledgment message: total, saved, failed and still pending.
+    pub async fn ack_counts(pool: &SqlitePool, ack_message_id: i64) -> Result<(i64, i64, i64, i64), sqlx::Error> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT status, COUNT(*) FROM mm_profile_photos WHERE org_id = ? AND ack_message_id = ? GROUP BY status",
+        )
+        .bind(ORG)
+        .bind(ack_message_id)
+        .fetch_all(pool)
+        .await?;
+        let (mut total, mut saved, mut failed, mut pending) = (0i64, 0i64, 0i64, 0i64);
+        for (status, n) in rows {
+            total += n;
+            match status.as_str() {
+                "ready" => saved += n,
+                "failed" => failed += n,
+                "pending" => pending += n,
+                _ => {}
+            }
+        }
+        Ok((total, saved, failed, pending))
+    }
 }
 /// Read files from disk, keep the ones that are JPEG, PNG or WebP within the limits, and store them in order. The
 /// caller decides where the folder is; nothing here touches Tauri.
@@ -438,6 +490,7 @@ pub async fn add_paths(
             status: "ready".to_string(),
             telegram_file_id: None,
             download_attempts: 0,
+            ack_message_id: None,
             created_at: Utc::now().to_rfc3339(),
         };
         match PhotoRepo::append(pool, &photo).await {
@@ -516,6 +569,7 @@ pub async fn add_bytes(
             status: "ready".to_string(),
             telegram_file_id: None,
             download_attempts: 0,
+            ack_message_id: None,
             created_at: Utc::now().to_rfc3339(),
         };
         match PhotoRepo::append(pool, &photo).await {

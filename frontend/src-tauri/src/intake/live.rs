@@ -193,6 +193,7 @@ pub async fn collect_staff_text(
             message_id: existing.receipt_message_id,
             text: receipt::collecting_text(locale, existing.photos.len(), !existing.text.trim().is_empty()),
             keyboard: None,
+            final_: false,
         }]);
     }
     collect(pool, &cfg, chat_id, &unit).await
@@ -241,6 +242,7 @@ async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Un
             message_id: closed.receipt_message_id,
             text: receipt::closed_text(locale, &closed, position),
             keyboard: receipt::closed_keyboard(locale, &closed),
+            final_: closed.status == "orphan",
         });
     }
     let row = repo::get(pool, outcome.row_id).await?.ok_or_else(|| "the collecting row vanished".to_string())?;
@@ -250,6 +252,7 @@ async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Un
         message_id: row.receipt_message_id,
         text: receipt::collecting_text(locale, row.photos.len(), !row.text.trim().is_empty()),
         keyboard: None,
+        final_: false,
     });
     let _ = outcome.new;
     Ok(replies)

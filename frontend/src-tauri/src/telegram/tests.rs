@@ -76,6 +76,8 @@ fn texts(replies: &[Reply]) -> String {
             Reply::Send { text, .. } => Some(text.clone()),
             Reply::Menu { text, .. } => Some(text.clone()),
             Reply::AnswerCallback { text: Some(t), .. } => Some(t.clone()),
+            Reply::PhotoAck { text, .. } => Some(text.clone()),
+            Reply::BatchReceipt { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -744,6 +746,7 @@ struct MockApi {
     sent: Mutex<Vec<(i64, String)>>,
     photos: Mutex<Vec<(i64, String)>>,
     albums: Mutex<Vec<(i64, Vec<String>)>>,
+    edits: Mutex<Vec<(i64, i64, String)>>,
     next: Mutex<Vec<Result<i64, TgError>>>,
     files: Mutex<HashMap<String, Result<Vec<u8>, TgError>>>,
 }
@@ -802,6 +805,10 @@ impl TelegramApi for MockApi {
         Ok(())
     }
     async fn edit_markup(&self, _c: i64, _m: i64, _k: Option<&Keyboard>) -> Result<(), TgError> {
+        Ok(())
+    }
+    async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, _k: Option<&Keyboard>) -> Result<(), TgError> {
+        self.edits.lock().unwrap().push((chat_id, message_id, html.to_string()));
         Ok(())
     }
     async fn set_commands(&self) -> Result<(), TgError> {
@@ -1390,6 +1397,69 @@ async fn pending_photos_are_downloaded_through_the_api_and_stored() {
     }
     // nothing is left to do, and a second round changes nothing
     assert_eq!(download_pending_photos(&pool, &api, &store).await.unwrap(), Default::default());
+}
+
+#[tokio::test]
+async fn a_saved_photo_edits_its_acknowledgment_to_saved() {
+    let pool = test_pool().await;
+    pending_photo(&pool, &["f-1"]).await;
+    sqlx::query("UPDATE mm_profile_photos SET ack_message_id = 900 WHERE telegram_file_id = 'f-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = PhotoStore::new(dir.path());
+    let api = MockApi::default();
+    api.serve("f-1", Ok(jpeg_bytes(1)));
+
+    download_pending_photos(&pool, &api, &store).await.unwrap();
+    let edits = api.edits.lock().unwrap();
+    assert_eq!(edits.len(), 1, "the one acknowledgment is edited once: {edits:?}");
+    assert_eq!((edits[0].0, edits[0].1), (100, 900));
+    assert!(edits[0].2.contains("saved"), "{:?}", edits[0].2);
+}
+
+#[tokio::test]
+async fn later_album_photos_join_the_first_acknowledgment() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    // the album's first kept photo is answered, and its acknowledgment id is recorded (as the worker would)
+    handle_update(&pool, photo(100, "album-join-a", Some("album-join"))).await.unwrap();
+    sqlx::query("UPDATE mm_profile_photos SET ack_message_id = 777 WHERE telegram_file_id = 'album-join-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // a later photo of the same album joins that one message instead of asking for its own
+    handle_update(&pool, photo(100, "album-join-b", Some("album-join"))).await.unwrap();
+    let ack: Option<i64> = sqlx::query_scalar("SELECT ack_message_id FROM mm_profile_photos WHERE telegram_file_id = 'album-join-b'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ack, Some(777));
+}
+
+#[tokio::test]
+async fn a_photo_that_never_downloads_edits_its_acknowledgment_to_resend() {
+    let pool = test_pool().await;
+    pending_photo(&pool, &["f-bad"]).await;
+    sqlx::query("UPDATE mm_profile_photos SET ack_message_id = 901 WHERE telegram_file_id = 'f-bad'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = PhotoStore::new(dir.path());
+    let api = MockApi::default();
+    api.serve("f-bad", Ok(b"<html>not a picture</html>".to_vec()));
+
+    for _ in 0..MAX_PHOTO_ATTEMPTS {
+        download_pending_photos(&pool, &api, &store).await.unwrap();
+    }
+    let edits = api.edits.lock().unwrap();
+    assert!(
+        edits.last().is_some_and(|(_, id, text)| *id == 901 && text.contains("couldn't be saved")),
+        "the acknowledgment asks for a resend after the last attempt: {edits:?}"
+    );
 }
 
 #[tokio::test]
@@ -2118,7 +2188,7 @@ impl TelegramApi for ScriptApi {
 }
 
 fn ctx(admin: i64) -> Ctx {
-    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store(), bot: crate::telegram::repo::Bot::Candidate, staff: None }
+    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store(), bot: crate::telegram::repo::Bot::Candidate, staff: None, pump: None }
 }
 
 fn outbox_store() -> PhotoStore {
@@ -3873,6 +3943,7 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
                 status: "ready".into(),
                 telegram_file_id: None,
                 download_attempts: 0,
+                ack_message_id: None,
                 created_at: repo::now_str(),
             };
             PhotoRepo::append(&pool, &row).await.unwrap();

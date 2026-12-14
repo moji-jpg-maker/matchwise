@@ -11,6 +11,7 @@
 use super::api::{TelegramApi, TgError};
 use super::alerts::Alerter;
 use super::repo::Bot;
+use super::status::StatusPump;
 use super::worker::{SupState, TelegramRuntime};
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -34,6 +35,8 @@ pub struct SupervisorConfig {
     pub bot: Bot,
     /// Present only for the staff bot.
     pub staff: Option<Arc<crate::staff::StaffRuntime>>,
+    /// Paces in-place status edits for this bot.
+    pub status: Option<StatusPump>,
 }
 
 impl SupervisorConfig {
@@ -49,6 +52,7 @@ impl SupervisorConfig {
             alerts,
             bot: Bot::Candidate,
             staff: None,
+            status: None,
         }
     }
 
@@ -60,6 +64,11 @@ impl SupervisorConfig {
     pub fn with_staff(mut self, staff: Arc<crate::staff::StaffRuntime>) -> Self {
         self.bot = Bot::Staff;
         self.staff = Some(staff);
+        self
+    }
+
+    pub fn with_status(mut self, status: StatusPump) -> Self {
+        self.status = Some(status);
         self
     }
 }
@@ -77,10 +86,15 @@ pub struct Supervisor {
 impl Supervisor {
     /// Spawn with a shared alerter, so the supervisor's own checks and the monitor deliver to the same recipients.
     pub fn spawn(pool: SqlitePool, api: Arc<dyn TelegramApi>, photos: PathBuf, config: SupervisorConfig, alerter: Arc<Alerter>) -> Self {
-        let runtime = Arc::new(match &config.staff {
+        let runtime = match &config.staff {
             Some(staff) => TelegramRuntime::staff(staff.clone()),
             None => TelegramRuntime::for_bot(config.bot),
-        });
+        };
+        let runtime = match &config.status {
+            Some(status) => runtime.with_pump(status.clone()),
+            None => runtime,
+        };
+        let runtime = Arc::new(runtime);
         let cancel = CancellationToken::new();
         let task = tokio::spawn(supervise(pool, api, photos, config, runtime.clone(), cancel.clone(), alerter));
         Self { runtime, cancel, task: tokio::sync::Mutex::new(Some(task)) }

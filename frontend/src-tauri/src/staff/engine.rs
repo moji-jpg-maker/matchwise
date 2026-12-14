@@ -11,6 +11,7 @@ use super::access::{can, Area, Role};
 use super::{menu, ops, render, state, StaffRuntime};
 use crate::mm::repository::MmRepository;
 use crate::telegram::engine::parse_command;
+use crate::telegram::status::StatusKey;
 use crate::telegram::types::{button, CallbackQuery, Message, Reply, Update};
 use crate::telegram::worker::Ctx;
 
@@ -471,6 +472,28 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             }
             let text = super::oversight::retry_failed(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, super::oversight::intake_keyboard(loc))])
+        }
+        ["in", code, token] if matches!(*code, "bcx" | "brs" | "brt") => {
+            if !can(role, Area::Intake) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (kind, action) = match *code {
+                "bcx" => ("batch_cancel", "cancel"),
+                "brs" => ("batch_resume", "resume"),
+                _ => ("batch_retry", "retry"),
+            };
+            let Some(prefix) = super::batch::resolve_handle(pool, kind, token).await else {
+                return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
+            };
+            let (text, keyboard) = super::batch::apply_control(pool, chat_id, action, &prefix, loc).await;
+            let mut out = vec![toast(&cb.id, None)];
+            if let Some(message_id) = cb.message.as_ref().map(|m| m.message_id) {
+                match &ctx.pump {
+                    Some(pump) => pump.set(StatusKey::Batch(prefix), chat_id, Some(message_id), text, keyboard, true),
+                    None => out.push(Reply::edit(chat_id, message_id, text, keyboard)),
+                }
+            }
+            Ok(out)
         }
         ["intake", "dups"] => {
             if !can(role, Area::Intake) {

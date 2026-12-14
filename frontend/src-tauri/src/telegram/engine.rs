@@ -252,6 +252,7 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
     // Whether this photo is the one that answers for the album: the first photo that is actually kept. An album
     // that opens with a duplicate still gets its one acknowledgment, on the first new photo.
     let mut kept = false;
+    let mut appended_id: Option<String> = None;
     if !already {
         let photo = PhotoRow {
             id: uuid::Uuid::new_v4().to_string(),
@@ -266,17 +267,29 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
             status: "pending".to_string(),
             telegram_file_id: Some(image.file_id),
             download_attempts: 0,
+            ack_message_id: None,
             created_at: repo::now_str(),
         };
         // `append` reads the count and the next slot in one transaction, so it is also what enforces the limit.
-        if PhotoRepo::append(pool, &photo).await.map_err(err)?.is_none() {
+        let Some(stored) = PhotoRepo::append(pool, &photo).await.map_err(err)? else {
             return say(Reply::text(chat_id, render::photo_limit_text(loc, MAX_PHOTOS_PER_PROFILE as u32)));
-        }
+        };
+        appended_id = Some(stored.id.clone());
         MmRepository::audit(pool, "telegram_photo", "profile", &link.profile_id, Some("1 photo")).await;
         // The inbox shows one line per album, not one per photo, and only for a photo that was kept.
         kept = repo::first_kept_of_album(chat_id, msg.media_group_id.as_deref());
         if kept {
             repo::add_inbound_message(pool, &link.profile_id, render::photo_inbox_marker(), None).await.map_err(err)?;
+        } else if let Some(group) = msg.media_group_id.as_deref() {
+            // Another photo of an album that was already acknowledged: join the same acknowledgment message so the
+            // downloader can report the whole album's outcome in one edit.
+            let ack = match repo::album_ack(chat_id, group) {
+                Some(id) => Some(id),
+                None => PhotoRepo::recent_ack(pool, &link.profile_id).await.map_err(err)?,
+            };
+            if let Some(ack) = ack {
+                PhotoRepo::set_ack_message_id(pool, &stored.id, ack).await.map_err(err)?;
+            }
         }
     }
     // During the registration photo step, a received photo unlocks the Continue button.
@@ -289,7 +302,13 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
         }
     }
     if kept {
-        return Ok(vec![Reply::text(chat_id, render::photo_received_text(loc))]);
+        let photo_ids: Vec<String> = appended_id.into_iter().collect();
+        return Ok(vec![Reply::PhotoAck {
+            chat_id,
+            media_group_id: msg.media_group_id.clone(),
+            photo_ids,
+            text: render::photo_received_text(loc),
+        }]);
     }
     Ok(vec![])
 }

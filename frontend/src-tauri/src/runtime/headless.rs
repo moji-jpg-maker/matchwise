@@ -632,6 +632,12 @@ async fn daemon(options: Options) -> i32 {
     let intake_runtime = Arc::new(crate::intake::worker::IntakeRuntime::default());
 
     let candidate_api: Arc<dyn TelegramApi> = api.clone();
+    let candidate_pump = crate::telegram::status::StatusPump::spawn(
+        pool.clone(),
+        candidate_api.clone(),
+        crate::telegram::repo::Bot::Candidate,
+        cancel.clone(),
+    );
     // The staff bot is enabled only when its token resolves. Its own reload handle shares the running config.
     let staff = match config.telegram_staff_token(&env) {
         Ok(Some(staff_token)) => {
@@ -648,6 +654,16 @@ async fn daemon(options: Options) -> i32 {
         }
         _ => None,
     };
+
+    // One status pump per bot, shared by the update loop and the intake worker so edits are paced together.
+    let staff_pump = staff.as_ref().map(|(api, _)| {
+        crate::telegram::status::StatusPump::spawn(
+            pool.clone(),
+            api.clone(),
+            crate::telegram::repo::Bot::Staff,
+            cancel.clone(),
+        )
+    });
 
     // Alerts go to every owner through the staff bot when it is enabled and has alerts on; otherwise to the
     // admin chat through the candidate bot.
@@ -670,6 +686,7 @@ async fn daemon(options: Options) -> i32 {
         let builder_store = crate::mm::photo_repo::PhotoStore::new(photos.clone());
         let builder_api: Option<Arc<dyn TelegramApi>> = staff.as_ref().map(|(api, _)| api.clone());
         let builder_alerter = alerter.clone();
+        let builder_pump = staff_pump.clone();
         runtime.set_intake_deps(Arc::new(move |config: &RuntimeConfig| {
             Arc::new(crate::intake::worker::WorkerDeps {
                 pool: builder_pool.clone(),
@@ -683,6 +700,7 @@ async fn daemon(options: Options) -> i32 {
                     quiet_secs: config.intake.quiet_secs,
                     ..Default::default()
                 },
+                status: builder_pump.clone(),
             })
         }));
     }
@@ -693,7 +711,7 @@ async fn daemon(options: Options) -> i32 {
         pool.clone(),
         candidate_api.clone(),
         photos.clone(),
-        SupervisorConfig::new(candidate_admin, false),
+        SupervisorConfig::new(candidate_admin, false).with_status(candidate_pump.clone()),
         alerter.clone(),
     );
     let telegram = supervisor.runtime();
@@ -705,7 +723,9 @@ async fn daemon(options: Options) -> i32 {
             pool.clone(),
             staff_api.clone(),
             photos.clone(),
-            SupervisorConfig::new(0, false).with_staff(runtime.clone()),
+            SupervisorConfig::new(0, false)
+                .with_staff(runtime.clone())
+                .with_status(staff_pump.clone().expect("the staff pump exists when the staff bot does")),
             alerter.clone(),
         );
         staff_supervisor = Some(sup);
@@ -758,6 +778,7 @@ async fn daemon(options: Options) -> i32 {
                 max_attempts: config.intake.max_attempts,
                 ..Default::default()
             },
+            status: staff_pump.clone(),
         });
         intake_runtime.start(deps).await;
     }
