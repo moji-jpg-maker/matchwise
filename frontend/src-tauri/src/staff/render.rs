@@ -181,6 +181,18 @@ pub enum Failure {
 /// Map a raw error string to a category. Best-effort and intentionally conservative: an unrecognised error is
 /// reported as an internal error rather than leaking its text.
 impl Failure {
+    /// A short stable code stored on a job row (never shown to a person).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Failure::AiUnavailable => "ai_unavailable",
+            Failure::AiPaused => "ai_paused",
+            Failure::TimedOut => "timed_out",
+            Failure::FileUnreadable => "file_unreadable",
+            Failure::Telegram => "telegram",
+            Failure::Internal => "internal",
+        }
+    }
+
     pub fn classify(error: &str) -> Failure {
         let e = error.to_ascii_lowercase();
         let paused = e.contains("paused")
@@ -299,5 +311,110 @@ pub fn flow_expired(locale: Locale, label: &str) -> String {
     match locale {
         Locale::En => format!("Your earlier “{label}” was cancelled."),
         Locale::Fa => format!("کار پیشین «{label}» لغو شد."),
+    }
+}
+
+/// The named stages a job reports. Percentages are never shown for model calls, scoring or exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageName {
+    GatheringFacts,
+    Writing,
+    RunningAgent,
+    Scoring,
+    Ranking,
+    BuildingFile,
+    RunningChecks,
+    CheckingFile,
+    ReadingEntries,
+    BuildingProfiles,
+}
+
+impl StageName {
+    fn label(self, locale: Locale) -> &'static str {
+        match self {
+            StageName::GatheringFacts => locale.pick("Gathering profile facts", "جمع‌آوری اطلاعات پروفایل"),
+            StageName::Writing => locale.pick("Asking the AI model", "پرسش از مدل هوش مصنوعی"),
+            StageName::RunningAgent => locale.pick("Running the agent", "اجرای عامل"),
+            StageName::Scoring => locale.pick("Scoring candidates", "امتیازدهی به گزینه‌ها"),
+            StageName::Ranking => locale.pick("Ranking", "رتبه‌بندی"),
+            StageName::BuildingFile => locale.pick("Building the file", "ساخت فایل"),
+            StageName::RunningChecks => locale.pick("Running checks", "اجرای بررسی‌ها"),
+            StageName::CheckingFile => locale.pick("Checking the file", "بررسی فایل"),
+            StageName::ReadingEntries => locale.pick("Reading entries", "خواندن ورودی‌ها"),
+            StageName::BuildingProfiles => locale.pick("Building profiles", "ساخت پروفایل‌ها"),
+        }
+    }
+}
+
+/// "Step 2 of 3: Asking the AI model". `step`/`total` are shown as plain numbers.
+pub fn job_stage(locale: Locale, step: i64, total: i64, name: StageName) -> String {
+    match locale {
+        Locale::En => format!("Step {step} of {total}: {}", name.label(locale)),
+        Locale::Fa => format!("گام {step} از {total}: {}", name.label(locale)),
+    }
+}
+
+pub fn job_done(locale: Locale) -> String {
+    pick(locale, "✅ Done.", "✅ انجام شد.")
+}
+
+pub fn job_restarted(locale: Locale) -> String {
+    pick(locale, "🔁 Restarted — resuming…", "🔁 از نو آغاز شد — ادامه…")
+}
+
+pub fn job_retrying(locale: Locale, attempt: i64, total: i64) -> String {
+    match locale {
+        Locale::En => format!("🔁 The AI model didn't respond — retrying ({attempt} of {total})…"),
+        Locale::Fa => format!("🔁 مدل هوش مصنوعی پاسخ نداد — تلاش دوباره ({attempt} از {total})…"),
+    }
+}
+
+/// The heartbeat shown while a job runs long. It never shows a percentage, only how long it has been. Past the
+/// kind's soft threshold it adds that this is taking longer than usual and the bot stays usable.
+pub fn job_still_working(locale: Locale, secs: u64, taking_long: bool) -> String {
+    let elapsed = if secs < 90 {
+        match locale {
+            Locale::En => format!("{secs}s"),
+            Locale::Fa => format!("{secs} ثانیه"),
+        }
+    } else {
+        let minutes = secs / 60;
+        match locale {
+            Locale::En => format!("{minutes} min"),
+            Locale::Fa => format!("{minutes} دقیقه"),
+        }
+    };
+    match (locale, taking_long) {
+        (Locale::En, false) => format!("… Still working — {elapsed}."),
+        (Locale::En, true) => format!("… Still working — taking longer than usual ({elapsed}). You can keep using the bot."),
+        (Locale::Fa, false) => format!("… هنوز در حال کار — {elapsed}."),
+        (Locale::Fa, true) => format!("… هنوز در حال کار — بیشتر از معمول طول کشیده ({elapsed}). می‌توانید از ربات استفاده کنید."),
+    }
+}
+
+pub fn job_cancelled(locale: Locale) -> String {
+    pick(locale, "⏹ Stopped.", "⏹ متوقف شد.")
+}
+
+pub fn job_cancelled_agent(locale: Locale) -> String {
+    pick(
+        locale,
+        "⏹ Stopped. Steps already applied stay; you can undo them from the profile.",
+        "⏹ متوقف شد. گام‌هایی که اجرا شده‌اند می‌مانند؛ می‌توانید از پروفایل آن‌ها را برگردانید.",
+    )
+}
+
+pub fn cancel_label(locale: Locale) -> String {
+    pick(locale, "✖ Cancel", "✖ لغو")
+}
+
+pub fn retry_label(locale: Locale) -> String {
+    pick(locale, "↻ Retry", "↻ تلاش دوباره")
+}
+
+pub fn agent_started(locale: Locale, runs: usize) -> String {
+    match locale {
+        Locale::En => format!("Started {runs} agent run(s)."),
+        Locale::Fa => format!("{runs} اجرای عامل آغاز شد."),
     }
 }

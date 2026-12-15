@@ -259,6 +259,25 @@ async fn show_ops(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i
         let menu_id = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.menu_message_id);
         return Ok(vec![Reply::menu(chat_id, menu_id, render::ops_title(loc), menu::ops_keyboard(loc))]);
     }
+    if sub == "doctor" {
+        if let Some(jobs) = &ctx.jobs {
+            let spec = crate::staff::jobs::JobSpec {
+                kind: crate::staff::jobs::JobKind::OpsDoctor,
+                chat_id,
+                locale: loc,
+                payload: serde_json::json!({}),
+                dedupe_key: format!("ops_doctor:{chat_id}"),
+                initial_text: render::job_stage(loc, 1, 1, render::StageName::RunningChecks),
+            };
+            return match jobs.enqueue(spec).await {
+                Ok(reply) => Ok(vec![reply]),
+                Err(e) => {
+                    log::warn!("could not enqueue the ops doctor: {e}");
+                    Ok(vec![Reply::text(chat_id, render::failure(loc, render::Failure::Internal))])
+                }
+            };
+        }
+    }
     let text = run_ops(pool, staff, ctx, chat_id, loc, sub, &rest).await;
     Ok(vec![Reply::text(chat_id, text)])
 }
@@ -462,6 +481,27 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
         ["ops", action] => {
             if !can(role, Area::Ops) {
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            if *action == "doctor" {
+                if let Some(jobs) = &ctx.jobs {
+                    let spec = crate::staff::jobs::JobSpec {
+                        kind: crate::staff::jobs::JobKind::OpsDoctor,
+                        chat_id,
+                        locale: loc,
+                        payload: serde_json::json!({}),
+                        dedupe_key: format!("ops_doctor:{chat_id}"),
+                        initial_text: render::job_stage(loc, 1, 1, render::StageName::RunningChecks),
+                    };
+                    let mut out = vec![toast(&cb.id, None)];
+                    match jobs.enqueue(spec).await {
+                        Ok(reply) => out.push(reply),
+                        Err(e) => {
+                            log::warn!("could not enqueue the ops doctor: {e}");
+                            out.push(Reply::text(chat_id, render::failure(loc, render::Failure::Internal)));
+                        }
+                    }
+                    return Ok(out);
+                }
             }
             let text = run_ops(pool, staff, ctx, chat_id, loc, action, "").await;
             Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
@@ -694,6 +734,25 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             if !can(role, Area::Matches) {
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
             }
+            if let Some(jobs) = &ctx.jobs {
+                let spec = crate::staff::jobs::JobSpec {
+                    kind: crate::staff::jobs::JobKind::AiAnalysis,
+                    chat_id,
+                    locale: loc,
+                    payload: serde_json::json!({ "match_id": id }),
+                    dedupe_key: format!("ai_analysis:{id}:{chat_id}"),
+                    initial_text: render::job_stage(loc, 1, 2, render::StageName::GatheringFacts),
+                };
+                let mut out = vec![toast(&cb.id, None)];
+                match jobs.enqueue(spec).await {
+                    Ok(reply) => out.push(reply),
+                    Err(e) => {
+                        log::warn!("could not enqueue AI analysis: {e}");
+                        out.push(Reply::text(chat_id, render::failure(loc, render::Failure::Internal)));
+                    }
+                }
+                return Ok(out);
+            }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::matches::ai_analysis(pool, id, chat_id, loc).await);
             Ok(out)
@@ -713,6 +772,25 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             let Some(profile_id) = super::find_matches::profile_of(pool, token).await else {
                 return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
             };
+            if let Some(jobs) = &ctx.jobs {
+                let spec = crate::staff::jobs::JobSpec {
+                    kind: crate::staff::jobs::JobKind::FindMatches,
+                    chat_id,
+                    locale: loc,
+                    payload: serde_json::json!({ "profile_id": profile_id, "rule_set_id": rule_set_id }),
+                    dedupe_key: format!("find_matches:{profile_id}:{rule_set_id}:{chat_id}"),
+                    initial_text: render::job_stage(loc, 1, 2, render::StageName::Scoring),
+                };
+                let mut out = vec![toast(&cb.id, None)];
+                match jobs.enqueue(spec).await {
+                    Ok(reply) => out.push(reply),
+                    Err(e) => {
+                        log::warn!("could not enqueue find matches: {e}");
+                        out.push(Reply::text(chat_id, render::failure(loc, render::Failure::Internal)));
+                    }
+                }
+                return Ok(out);
+            }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::find_matches::run(pool, &profile_id, rule_set_id, chat_id, loc).await);
             Ok(out)
@@ -915,6 +993,25 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             if !can(role, Area::Agent) {
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
             }
+            if let Some(jobs) = &ctx.jobs {
+                let spec = crate::staff::jobs::JobSpec {
+                    kind: crate::staff::jobs::JobKind::AgentRun,
+                    chat_id,
+                    locale: loc,
+                    payload: serde_json::json!({ "profile_id": profile_id }),
+                    dedupe_key: format!("agent_run:{profile_id}:{chat_id}"),
+                    initial_text: render::job_stage(loc, 1, 1, render::StageName::RunningAgent),
+                };
+                let mut out = vec![toast(&cb.id, None)];
+                match jobs.enqueue(spec).await {
+                    Ok(reply) => out.push(reply),
+                    Err(e) => {
+                        log::warn!("could not enqueue an agent run: {e}");
+                        out.push(Reply::text(chat_id, render::failure(loc, render::Failure::Internal)));
+                    }
+                }
+                return Ok(out);
+            }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::agent::run_now(pool, profile_id, chat_id, loc).await);
             Ok(out)
@@ -991,8 +1088,45 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ex", "ok", which] => {
+            if let Some(jobs) = &ctx.jobs {
+                let spec = crate::staff::jobs::JobSpec {
+                    kind: crate::staff::jobs::JobKind::Export,
+                    chat_id,
+                    locale: loc,
+                    payload: serde_json::json!({ "which": which }),
+                    dedupe_key: format!("export:{which}:{chat_id}"),
+                    initial_text: render::job_stage(loc, 1, 1, render::StageName::BuildingFile),
+                };
+                let mut out = vec![toast(&cb.id, None)];
+                match jobs.enqueue(spec).await {
+                    Ok(reply) => out.push(reply),
+                    Err(e) => {
+                        log::warn!("could not enqueue an export: {e}");
+                        out.push(Reply::text(chat_id, render::failure(loc, render::Failure::Internal)));
+                    }
+                }
+                return Ok(out);
+            }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::export::send(pool, chat_id, which, loc).await);
+            Ok(out)
+        }
+        ["jb", "c", id] => {
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Some(jobs) = &ctx.jobs else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            match jobs.cancel(chat_id, id).await {
+                Ok(()) => Ok(vec![toast(&cb.id, Some(render::job_cancelled(loc)))]),
+                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            }
+        }
+        ["jb", "r", id] => {
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Some(jobs) = &ctx.jobs else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let mut out = vec![toast(&cb.id, None)];
+            match jobs.retry(chat_id, id).await {
+                Ok(Some(reply)) => out.push(reply),
+                Ok(None) | Err(_) => out.push(Reply::text(chat_id, render::stale_button(loc))),
+            }
             Ok(out)
         }
         ["qn", "a", token] => {

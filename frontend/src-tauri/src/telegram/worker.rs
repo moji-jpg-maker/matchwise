@@ -445,6 +445,8 @@ pub(crate) struct Ctx {
     pub bot: repo::Bot,
     /// Present only for the staff bot: the allowlist, refusal rate-limit and reload handle.
     pub staff: Option<Arc<crate::staff::StaffRuntime>>,
+    /// Present only for the staff bot: the durable job runner slow actions are handed to.
+    pub jobs: Option<Arc<crate::staff::jobs::JobRunner>>,
     /// Paces in-place status edits (intake receipts, batch summaries). Absent in tests that do not need it.
     pub pump: Option<StatusPump>,
 }
@@ -724,6 +726,42 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
             }
         };
     }
+    if let Reply::JobStatus { chat_id, job_id, text, keyboard } = reply {
+        let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
+        let existing = crate::staff::jobs::get(pool, *job_id).await.ok().flatten().and_then(|j| j.message_id);
+        let id = match existing {
+            Some(id) => match api.edit_message_text(*chat_id, id, &text, keyboard.as_ref()).await {
+                Ok(()) => Some(id),
+                Err(e) => {
+                    log::debug!("could not edit a job status message: {e}; sending a new one");
+                    match api.send_message(*chat_id, &text, keyboard.as_ref()).await {
+                        Ok(new_id) => {
+                            let _ = crate::staff::jobs::set_message_id(pool, *job_id, new_id).await;
+                            Some(new_id)
+                        }
+                        Err(e) => {
+                            log::warn!("could not send a job status message: {e}");
+                            None
+                        }
+                    }
+                }
+            },
+            None => match api.send_message(*chat_id, &text, keyboard.as_ref()).await {
+                Ok(new_id) => {
+                    let _ = crate::staff::jobs::set_message_id(pool, *job_id, new_id).await;
+                    Some(new_id)
+                }
+                Err(e) => {
+                    log::warn!("could not send a job status message: {e}");
+                    None
+                }
+            },
+        };
+        if let (Some(pump), Some(id)) = (&ctx.pump, id) {
+            pump.seed(StatusKey::Job(*job_id), *chat_id, id, text);
+        }
+        return id.is_some();
+    }
     if let Reply::Ephemeral { chat_id, text, delete_after_secs } = reply {
         let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
         return match api.send_message(*chat_id, &text, None).await {
@@ -869,6 +907,7 @@ pub struct TelegramRuntime {
     bot: repo::Bot,
     staff: Option<Arc<crate::staff::StaffRuntime>>,
     pump: Option<StatusPump>,
+    jobs: Option<Arc<crate::staff::jobs::JobRunner>>,
 }
 
 /// Where the supervisor is in its life cycle. The desktop app never sets it and leaves it `Stopped`.
@@ -911,6 +950,12 @@ impl TelegramRuntime {
     /// Attach the bot's status pump so receipts and batch summaries are paced through it.
     pub fn with_pump(mut self, pump: StatusPump) -> Self {
         self.pump = Some(pump);
+        self
+    }
+
+    /// Attach the staff bot's durable job runner so slow actions are handed to it.
+    pub fn with_jobs(mut self, jobs: Arc<crate::staff::jobs::JobRunner>) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 
@@ -976,6 +1021,7 @@ impl TelegramRuntime {
             bot,
             staff: self.staff.clone(),
             pump: self.pump.clone(),
+            jobs: self.jobs.clone(),
         };
         let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store.clone(), cancel.clone(), ctx, run));
         let outbox = tokio::spawn(outbox_loop(pool, api, store, cancel.clone(), self.status.clone(), run, bot));

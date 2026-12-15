@@ -34,6 +34,8 @@ struct FakeApi {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     downloads: Mutex<usize>,
     fail_edits: Mutex<bool>,
+    /// When set, `download_file` sleeps this long so a job can be observed "running".
+    download_delay: Mutex<Option<std::time::Duration>>,
 }
 
 #[async_trait]
@@ -88,6 +90,10 @@ impl TelegramApi for FakeApi {
     }
     async fn download_file(&self, file: &FileInfo) -> Result<Vec<u8>, TgError> {
         *self.downloads.lock().unwrap() += 1;
+        let delay = *self.download_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         match self.files.lock().unwrap().get(&file.file_id) {
             Some(bytes) => Ok(bytes.clone()),
             None => Err(TgError::BadRequest("none".into())),
@@ -134,6 +140,7 @@ fn ctx_with(staff: Arc<StaffRuntime>) -> Ctx {
         store: crate::mm::photo_repo::PhotoStore::new(std::env::temp_dir().join("mm_staff_test_photos")),
         bot: crate::telegram::repo::Bot::Staff,
         staff: Some(staff),
+        jobs: None,
         pump: None,
     }
 }
@@ -2395,4 +2402,219 @@ fn failure_categories_are_plain_language_and_never_leak_the_raw_error() {
     let text = failure(Locale::En, internal);
     assert!(!text.contains("abc123"), "{text}");
     assert!(text.contains("Something went wrong"), "{text}");
+}
+
+// ------------------------------------------------------------------ durable job runner
+
+fn jobs_runner(pool: &SqlitePool, api: Arc<FakeApi>) -> Arc<crate::staff::jobs::JobRunner> {
+    let config = crate::staff::jobs::JobRunnerConfig {
+        max_concurrent: 2,
+        retry_delays: Vec::new(),
+        ai_deadline: std::time::Duration::from_secs(5),
+        other_deadline: std::time::Duration::from_secs(5),
+        soft_ai: std::time::Duration::from_secs(120),
+        soft_agent: std::time::Duration::from_secs(300),
+        soft_other: std::time::Duration::from_secs(30),
+        tick: std::time::Duration::from_millis(10),
+        long_wait_after: std::time::Duration::from_secs(30),
+        long_wait_every: std::time::Duration::from_secs(15),
+    };
+    crate::staff::jobs::JobRunner::manual(pool.clone(), api, None, config)
+}
+
+fn ctx_with_jobs(staff: Arc<StaffRuntime>, jobs: Arc<crate::staff::jobs::JobRunner>) -> Ctx {
+    let mut c = ctx_with(staff);
+    c.jobs = Some(jobs);
+    c
+}
+
+fn job_id(replies: &[Reply]) -> i64 {
+    replies
+        .iter()
+        .find_map(|r| match r {
+            Reply::JobStatus { job_id, .. } => Some(*job_id),
+            _ => None,
+        })
+        .expect("a job status reply")
+}
+
+#[tokio::test]
+async fn a_slow_export_is_enqueued_and_returns_at_once() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![matchmaker(2)]);
+    let jobs = jobs_runner(&pool, api.clone());
+    let ctx = ctx_with_jobs(rt, jobs.clone());
+    english(&pool, 2).await;
+    let out = handle_update(&pool, &tap(1, 2, "ex:ok:outcomes"), &ctx).await.unwrap();
+    assert!(out.iter().any(|r| matches!(r, Reply::JobStatus { .. })), "enqueued, not run inline: {out:?}");
+    assert!(out.iter().all(|r| !matches!(r, Reply::Document { .. })), "no file before the job runs");
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE kind='export'").fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "queued");
+
+    assert_eq!(jobs.run_pending().await, 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE kind='export'").fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "succeeded");
+}
+
+#[tokio::test]
+async fn a_repeat_press_reuses_the_active_job() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let jobs = jobs_runner(&pool, api);
+    let ctx = ctx_with_jobs(rt, jobs);
+    let first = handle_update(&pool, &tap(1, 1, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let second = handle_update(&pool, &tap(2, 1, "ex:ok:outcomes"), &ctx).await.unwrap();
+    assert_eq!(job_id(&first), job_id(&second), "the same status message is re-shown");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_staff_jobs").fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1, "no second job is started");
+}
+
+#[tokio::test]
+async fn a_queued_job_is_cancelled_outright() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let jobs = jobs_runner(&pool, api);
+    let ctx = ctx_with_jobs(rt, jobs.clone());
+    let out = handle_update(&pool, &tap(1, 1, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let id = job_id(&out);
+    handle_update(&pool, &tap(2, 1, &format!("jb:c:{id}")), &ctx).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "cancelled");
+    assert_eq!(jobs.run_pending().await, 0, "a cancelled job never runs");
+}
+
+#[tokio::test]
+async fn an_ai_job_without_a_model_fails_with_a_plain_category() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let jobs = jobs_runner(&pool, api);
+    let ctx = ctx_with_jobs(rt, jobs.clone());
+    let out = handle_update(&pool, &tap(1, 1, "mt:aa:nope"), &ctx).await.unwrap();
+    let id = job_id(&out);
+    jobs.run_pending().await;
+    let (status, category, stage): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status, error_category, stage FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "failed");
+    assert!(category.is_some(), "a category is recorded");
+    let stage = stage.unwrap_or_default();
+    assert!(!stage.contains("Failed:"), "no raw error in the status text: {stage}");
+}
+
+#[tokio::test]
+async fn restart_requeues_analysis_but_fails_an_interrupted_agent_run() {
+    let pool = test_pool().await;
+    sqlx::query("INSERT INTO mm_staff_jobs (chat_id, kind, status, created_at, updated_at) VALUES (1, 'ai_analysis', 'running', '2020', '2020')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mm_staff_jobs (chat_id, kind, status, created_at, updated_at) VALUES (1, 'agent_run', 'running', '2020', '2020')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    crate::staff::jobs::recover(&pool).await.unwrap();
+    let ai: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE kind='ai_analysis'").fetch_one(&pool).await.unwrap();
+    let agent: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE kind='agent_run'").fetch_one(&pool).await.unwrap();
+    assert_eq!(ai, "queued", "analysis resumes after a restart");
+    assert_eq!(agent, "failed", "an interrupted agent run is never applied twice");
+}
+
+#[tokio::test]
+async fn delivering_a_job_status_stores_its_message_id() {
+    let pool = test_pool().await;
+    let (rt, api) = runtime(vec![owner(1)]);
+    let jobs = jobs_runner(&pool, api.clone());
+    let ctx = ctx_with(rt);
+    let spec = crate::staff::jobs::JobSpec {
+        kind: crate::staff::jobs::JobKind::Export,
+        chat_id: 1,
+        locale: Locale::En,
+        payload: json!({ "which": "outcomes" }),
+        dedupe_key: "export:outcomes:1".into(),
+        initial_text: "Step 1 of 1: Building the file".into(),
+    };
+    let reply = jobs.enqueue(spec).await.unwrap();
+    let id = job_id(std::slice::from_ref(&reply));
+    assert!(crate::telegram::worker::deliver_reply(&pool, api.as_ref(), &reply, &ctx).await);
+    let mid: Option<i64> = sqlx::query_scalar("SELECT message_id FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+    assert!(mid.is_some(), "the status message id is stored on the job");
+}
+
+#[tokio::test]
+async fn a_running_job_does_not_block_another_chats_menu() {
+    let pool = test_pool().await;
+    let api = Arc::new(FakeApi::default());
+    *api.download_delay.lock().unwrap() = Some(std::time::Duration::from_millis(800));
+    api.files.lock().unwrap().insert("f1".into(), b"Entry one\n\nEntry two\n".to_vec());
+    let rt = Arc::new(StaffRuntime::new(api.clone(), vec![owner(1), matchmaker(2)], None));
+    let config = crate::staff::jobs::JobRunnerConfig {
+        max_concurrent: 2,
+        retry_delays: Vec::new(),
+        ai_deadline: std::time::Duration::from_secs(30),
+        other_deadline: std::time::Duration::from_secs(30),
+        soft_ai: std::time::Duration::from_secs(120),
+        soft_agent: std::time::Duration::from_secs(300),
+        soft_other: std::time::Duration::from_secs(30),
+        tick: std::time::Duration::from_millis(10),
+        long_wait_after: std::time::Duration::from_secs(30),
+        long_wait_every: std::time::Duration::from_secs(15),
+    };
+    let lifetime = tokio_util::sync::CancellationToken::new();
+    let jobs = crate::staff::jobs::JobRunner::spawn(pool.clone(), api.clone(), None, config, lifetime.clone());
+    let mut ctx = ctx_with(rt);
+    ctx.jobs = Some(jobs.clone());
+
+    let spec = crate::staff::jobs::JobSpec {
+        kind: crate::staff::jobs::JobKind::BatchParse,
+        chat_id: 1,
+        locale: Locale::En,
+        payload: json!({ "file_id": "f1", "uid": "u1", "date": 0, "doc_kind": "txt" }),
+        dedupe_key: "batch_parse:u1:1".into(),
+        initial_text: "Step 1 of 3: Checking the file".into(),
+    };
+    let reply = jobs.enqueue(spec).await.unwrap();
+    let id = job_id(std::slice::from_ref(&reply));
+
+    // Wait until the runner has claimed the job and is inside the slow download.
+    let mut running = false;
+    for _ in 0..200 {
+        let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+        if status == "running" {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(running, "the job reached the running state");
+
+    // Another chat's /menu is answered promptly while that job holds the runner.
+    let started = std::time::Instant::now();
+    let out = handle_update(&pool, &msg(9, 2, "/menu"), &ctx).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(!out.is_empty(), "a menu reply");
+    assert!(elapsed < std::time::Duration::from_millis(300), "the menu was answered while the job ran: {elapsed:?}");
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "running", "the job was still running when the menu was answered");
+
+    // Let it finish cleanly.
+    let mut finished = String::new();
+    for _ in 0..300 {
+        finished = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+        if finished == "succeeded" || finished == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(finished, "succeeded", "the slow job still completed");
+    lifetime.cancel();
+}
+
+#[test]
+fn the_heartbeat_has_no_percentage_and_mentions_long_runs() {
+    let short = crate::staff::render::job_still_working(Locale::En, 35, false);
+    assert!(short.contains("Still working"), "{short}");
+    assert!(!short.contains('%'), "no percentage for model work: {short}");
+    let long = crate::staff::render::job_still_working(Locale::En, 200, true);
+    assert!(long.contains("taking longer than usual"), "{long}");
+    assert!(long.contains("keep using the bot"), "{long}");
+    assert!(!long.contains('%'), "{long}");
 }

@@ -41,6 +41,29 @@ pub(crate) async fn handle(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Loca
     if doc.file_size.is_some_and(|n| n > MAX_DOCUMENT_BYTES as i64) {
         return vec![Reply::text(chat_id, too_large(loc))];
     }
+    if let Some(jobs) = &ctx.jobs {
+        let uid = doc.file_unique_id.clone().unwrap_or_else(|| doc.file_id.clone());
+        let spec = crate::staff::jobs::JobSpec {
+            kind: crate::staff::jobs::JobKind::BatchParse,
+            chat_id,
+            locale: loc,
+            payload: serde_json::json!({
+                "file_id": doc.file_id,
+                "uid": uid,
+                "date": msg.date,
+                "doc_kind": if kind == document::DocKind::Json { "json" } else { "txt" },
+            }),
+            dedupe_key: format!("batch_parse:{uid}:{chat_id}"),
+            initial_text: super::render::job_stage(loc, 1, 3, super::render::StageName::CheckingFile),
+        };
+        return match jobs.enqueue(spec).await {
+            Ok(reply) => vec![reply],
+            Err(e) => {
+                log::warn!("could not enqueue a batch parse: {e}");
+                vec![Reply::text(chat_id, failure(loc, Failure::Internal))]
+            }
+        };
+    }
     let Some(staff) = ctx.staff.as_ref() else {
         return vec![Reply::text(chat_id, failure(loc, Failure::Internal))];
     };

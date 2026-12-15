@@ -183,6 +183,9 @@ pub enum Reply {
     /// The one acknowledgment for a photo or album. The worker sends it, then records its id on the photos so the
     /// downloader can edit it to "saved" or "please resend" once the bytes are in.
     PhotoAck { chat_id: i64, media_group_id: Option<String>, photo_ids: Vec<String>, text: String },
+    /// The one status message for a durable staff job. Sent once and its id stored on the job (`job_id`), then edited
+    /// in place as the job advances. A repeat press re-shows this same message instead of starting a second job.
+    JobStatus { chat_id: i64, job_id: i64, text: String, keyboard: Option<Keyboard> },
     /// A short-lived message (a revealed value) the worker records and a sweeper deletes after the delay.
     Ephemeral { chat_id: i64, text: String, delete_after_secs: i64 },
 }

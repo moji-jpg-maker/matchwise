@@ -12,6 +12,7 @@ pub mod engine;
 pub(crate) mod export;
 pub(crate) mod find_matches;
 pub(crate) mod inbox;
+pub mod jobs;
 pub(crate) mod matches;
 pub mod menu;
 pub mod ops;

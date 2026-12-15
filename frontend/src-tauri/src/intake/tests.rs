@@ -423,6 +423,7 @@ fn ctx_with_channels(channels: Vec<i64>) -> Ctx {
         store: crate::mm::photo_repo::PhotoStore::new(std::env::temp_dir().join("mm_intake_live_test_photos")),
         bot: crate::telegram::repo::Bot::Staff,
         staff: Some(staff),
+        jobs: None,
         pump: None,
     }
 }

@@ -603,30 +603,36 @@ pub async fn ai_analysis(pool: &SqlitePool, match_id: &str, chat_id: i64, loc: L
     match crate::ai::commands::analyse_match(pool, match_id, loc).await {
         Ok(view) => {
             MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_ai_analysis", "match", match_id, None, chat_id).await;
-            let mut text = format!("<b>{}</b>\n", esc(loc.pick("AI analysis", "تحلیل هوش مصنوعی")));
-            let sections: [(&str, &str, &Vec<matchmaking_core::ai::Claim>); 5] = [
-                ("Why it may work", "چرا ممکن است کار کند", &view.analysis.why_it_may_work),
-                ("Potential challenges", "چالش‌های احتمالی", &view.analysis.potential_challenges),
-                ("Important differences", "تفاوت‌های مهم", &view.analysis.important_differences),
-                ("Questions to discuss", "پرسش‌هایی برای گفتگو", &view.analysis.questions_to_discuss),
-                ("Missing information", "اطلاعات ناقص", &view.analysis.missing_information),
-            ];
-            for (en, fa, claims) in sections {
-                if claims.is_empty() {
-                    continue;
-                }
-                text.push_str(&format!("\n<b>{}</b>\n", esc(loc.pick(en, fa))));
-                for claim in claims {
-                    text.push_str(&format!("• {}\n", esc(&claim.text)));
-                }
-            }
-            if let Some(overall) = &view.analysis.overall_assessment {
-                text.push_str(&format!("\n<b>{}</b>\n{}\n", esc(loc.pick("Overall", "کلی")), esc(&overall.text)));
-            }
+            let text = analysis_text(&view, loc);
             vec![Reply::Ephemeral { chat_id, text, delete_after_secs: 600 }]
         }
         Err(error) => vec![Reply::text(chat_id, failed(loc, &error))],
     }
+}
+
+/// Render an analysis view as the message text. Shared by the inline path and the durable job runner.
+pub(crate) fn analysis_text(view: &crate::ai::service::PairView, loc: Locale) -> String {
+    let mut text = format!("<b>{}</b>\n", esc(loc.pick("AI analysis", "تحلیل هوش مصنوعی")));
+    let sections: [(&str, &str, &Vec<matchmaking_core::ai::Claim>); 5] = [
+        ("Why it may work", "چرا ممکن است کار کند", &view.analysis.why_it_may_work),
+        ("Potential challenges", "چالش‌های احتمالی", &view.analysis.potential_challenges),
+        ("Important differences", "تفاوت‌های مهم", &view.analysis.important_differences),
+        ("Questions to discuss", "پرسش‌هایی برای گفتگو", &view.analysis.questions_to_discuss),
+        ("Missing information", "اطلاعات ناقص", &view.analysis.missing_information),
+    ];
+    for (en, fa, claims) in sections {
+        if claims.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("\n<b>{}</b>\n", esc(loc.pick(en, fa))));
+        for claim in claims {
+            text.push_str(&format!("• {}\n", esc(&claim.text)));
+        }
+    }
+    if let Some(overall) = &view.analysis.overall_assessment {
+        text.push_str(&format!("\n<b>{}</b>\n{}\n", esc(loc.pick("Overall", "کلی")), esc(&overall.text)));
+    }
+    text
 }
 
 /// The dimension breakdown for one candidate, computed on demand (the cached list is not rescored).

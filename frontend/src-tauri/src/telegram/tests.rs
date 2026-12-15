@@ -2188,7 +2188,7 @@ impl TelegramApi for ScriptApi {
 }
 
 fn ctx(admin: i64) -> Ctx {
-    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store(), bot: crate::telegram::repo::Bot::Candidate, staff: None, pump: None }
+    Ctx { status: Default::default(), admin_chat_id: admin, state: Default::default(), store: outbox_store(), bot: crate::telegram::repo::Bot::Candidate, staff: None, jobs: None, pump: None }
 }
 
 fn outbox_store() -> PhotoStore {

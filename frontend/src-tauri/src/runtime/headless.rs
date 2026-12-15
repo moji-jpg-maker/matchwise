@@ -665,6 +665,19 @@ async fn daemon(options: Options) -> i32 {
         )
     });
 
+    // Slow staff actions (AI analysis, agent runs, exports, document parsing) run in a durable job runner so one
+    // slow action never freezes the update loop for every staff member.
+    let staff_jobs = match (&staff, &staff_pump) {
+        (Some((api, _)), Some(pump)) => Some(crate::staff::jobs::JobRunner::spawn(
+            pool.clone(),
+            api.clone(),
+            Some(pump.clone()),
+            crate::staff::jobs::JobRunnerConfig::default(),
+            cancel.clone(),
+        )),
+        _ => None,
+    };
+
     // Alerts go to every owner through the staff bot when it is enabled and has alerts on; otherwise to the
     // admin chat through the candidate bot.
     let (alert_api, recipients, alerts_on): (Arc<dyn TelegramApi>, Vec<i64>, bool) = match &staff {
@@ -725,6 +738,7 @@ async fn daemon(options: Options) -> i32 {
             photos.clone(),
             SupervisorConfig::new(0, false)
                 .with_staff(runtime.clone())
+                .with_jobs(staff_jobs.clone().expect("the job runner exists when the staff bot does"))
                 .with_status(staff_pump.clone().expect("the staff pump exists when the staff bot does")),
             alerter.clone(),
         );

@@ -37,6 +37,8 @@ pub enum StatusKey {
     Receipt(i64),
     /// The one summary message of a document batch, keyed by its source-key prefix.
     Batch(String),
+    /// The one status message of a durable staff job, keyed by its row.
+    Job(i64),
     /// A status message with no durable owner.
     Chat(i64),
 }
@@ -149,6 +151,26 @@ impl StatusPump {
         entry.pending = Some(Pending { text, keyboard, final_ });
         drop(state);
         self.inner.notify.notify_one();
+    }
+
+    /// Adopt a message the caller already sent for `key`, so later edits reuse it instead of sending a second one.
+    /// A key the pump already knows is left untouched, so a newer stage is never overwritten by an older line.
+    pub fn seed(&self, key: StatusKey, chat_id: i64, message_id: i64, text: String) {
+        let Ok(mut state) = self.inner.state.lock() else { return };
+        if state.entries.contains_key(&key) {
+            return;
+        }
+        state.entries.insert(
+            key,
+            Entry {
+                chat_id,
+                message_id: Some(message_id),
+                last_text: Some(text),
+                last_edit_at: Some(Instant::now()),
+                pending: None,
+                not_before: None,
+            },
+        );
     }
 
     /// Process everything that is due at `now`. Returns how many Telegram calls were attempted.
@@ -304,6 +326,11 @@ impl StatusPump {
             StatusKey::Batch(prefix) => {
                 if let Err(error) = crate::intake::repo::set_receipt_for_prefix(&self.inner.pool, prefix, message_id).await {
                     log::debug!("could not store a batch summary message id: {error}");
+                }
+            }
+            StatusKey::Job(id) => {
+                if let Err(error) = crate::staff::jobs::set_message_id(&self.inner.pool, *id, message_id).await {
+                    log::debug!("could not store a job status message id: {error}");
                 }
             }
             StatusKey::Chat(_) => {}

@@ -35,6 +35,8 @@ pub struct SupervisorConfig {
     pub bot: Bot,
     /// Present only for the staff bot.
     pub staff: Option<Arc<crate::staff::StaffRuntime>>,
+    /// Present only for the staff bot: the durable job runner.
+    pub jobs: Option<Arc<crate::staff::jobs::JobRunner>>,
     /// Paces in-place status edits for this bot.
     pub status: Option<StatusPump>,
 }
@@ -52,6 +54,7 @@ impl SupervisorConfig {
             alerts,
             bot: Bot::Candidate,
             staff: None,
+            jobs: None,
             status: None,
         }
     }
@@ -69,6 +72,11 @@ impl SupervisorConfig {
 
     pub fn with_status(mut self, status: StatusPump) -> Self {
         self.status = Some(status);
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: Arc<crate::staff::jobs::JobRunner>) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 }
@@ -92,6 +100,10 @@ impl Supervisor {
         };
         let runtime = match &config.status {
             Some(status) => runtime.with_pump(status.clone()),
+            None => runtime,
+        };
+        let runtime = match &config.jobs {
+            Some(jobs) => runtime.with_jobs(jobs.clone()),
             None => runtime,
         };
         let runtime = Arc::new(runtime);

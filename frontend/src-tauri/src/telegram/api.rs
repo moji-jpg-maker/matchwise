@@ -151,6 +151,8 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
         Reply::BatchReceipt { .. } => Ok(()),
         // Photo acknowledgments are delivered by the worker so it can record the message id on the photos.
         Reply::PhotoAck { .. } => Ok(()),
+        // Job status messages are delivered by the worker so it can record the message id on the job.
+        Reply::JobStatus { .. } => Ok(()),
         // Ephemeral messages are delivered by the worker so it can record them for the sweeper.
         Reply::Ephemeral { chat_id, text, .. } => api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), None).await.map(|_| ()),
     }
