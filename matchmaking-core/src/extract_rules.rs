@@ -361,6 +361,20 @@ fn siblings_total(s: &str) -> Option<f64> {
     }
 }
 
+/// The number of siblings a free-text answer names. A count anywhere in the text wins, so «۲ خواهر دارم و برادر
+/// ندارم» is two, not zero; only when there is no count does a "no siblings" word mean zero.
+pub fn siblings_in(text: &str) -> Option<f64> {
+    if let Some(total) = siblings_total(text) {
+        return Some(total);
+    }
+    let lowered = text.trim().to_lowercase();
+    const NONE: &[&str] = &["ندارم", "ندارد", "هیچ", "تک فرزند", "none", "no siblings"];
+    if NONE.iter().any(|word| lowered.contains(word)) {
+        return Some(0.0);
+    }
+    None
+}
+
 fn number_in_range(v: f64, lo: f64, hi: f64) -> Option<Value> {
     if v.is_finite() && v >= lo && v <= hi {
         Some(Value::Num(v))
@@ -645,7 +659,7 @@ fn value_from_label(def: &FieldDef, raw: &str) -> Option<Value> {
     }
     match &def.kind {
         FieldKind::Number => {
-            let mut n = if def.key == "siblings_count" { siblings_total(v) } else { first_number(v) }?;
+            let mut n = if def.key == "siblings_count" { siblings_in(v) } else { first_number(v) }?;
             // «قد: ۱.۷۲ متر» is metres; anything above 3 is already centimetres.
             if def.key == "height_cm" && n > 0.0 && n < 3.0 {
                 n *= 100.0;
@@ -684,6 +698,94 @@ fn value_from_label(def: &FieldDef, raw: &str) -> Option<Value> {
         }
         FieldKind::Records(_) => None,
     }
+}
+
+/// The 25 labelled lines of the candidate profile template, in the order they appear. The combined residence
+/// line names two fields; [`candidate_template_match`] resolves each label through [`label_index`] so there is no
+/// second spelling list to keep in step.
+pub const CANDIDATE_TEMPLATE: &[&str] = &[
+    "نام و نام خانوادگی",
+    "سن",
+    "تاریخ تولد",
+    "تحصیلات",
+    "وضعیت و نوع شغل",
+    "قد",
+    "وزن",
+    "اعتقادات مذهبی",
+    "سابقه ازدواج",
+    "تعداد فرزند",
+    "تعداد خواهر و برادر",
+    "شغل پدر",
+    "شغل مادر",
+    "محل تولد",
+    "اصالت",
+    "وضعیت سلامتی شما",
+    "میزان استفاده از سیگار",
+    "توضیحاتی در مورد شرایط مالی خودم",
+    "استان و شهر محل سکونت خودم",
+    "مشخصات روانشناختی خودم",
+    "مشخصاتی که تمایل دارم همسرم داشته باشد",
+    "شماره خط اصلی من",
+    "شماره تلگرام من",
+    "آی دی من در تلگرام",
+    "تاریخ تکمیل این پروفایل",
+];
+
+/// How far a pasted profile may differ from [`CANDIDATE_TEMPLATE`] and still be treated as that template.
+pub const TEMPLATE_TOLERANCE: usize = 4;
+
+/// How a pasted text compares with [`CANDIDATE_TEMPLATE`]. `missing` counts template lines that are absent,
+/// `added` counts labelled lines that match no template line, and [`TemplateMatch::differences`] is the larger of
+/// the two so a renamed label counts once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TemplateMatch {
+    pub matched: usize,
+    pub missing: usize,
+    pub added: usize,
+}
+
+impl TemplateMatch {
+    pub fn differences(&self) -> usize {
+        self.missing.max(self.added)
+    }
+}
+
+fn same_fields(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|field| b.contains(field))
+}
+
+/// Compare a pasted text with [`CANDIDATE_TEMPLATE`]. A slot counts as matched when a labelled line's field set
+/// equals the slot's field set; any labelled line that matches no slot counts as added.
+pub fn candidate_template_match(registry: &FieldRegistry, text: &str) -> TemplateMatch {
+    let folded = fold(text);
+    let index = label_index(registry);
+    let slots: Vec<Vec<String>> = CANDIDATE_TEMPLATE
+        .iter()
+        .map(|label| index.get(&clean_label(label)).cloned().unwrap_or_default())
+        .collect();
+    let found = headings(&folded, &index);
+    let matched = slots.iter().filter(|slot| found.iter().any(|heading| same_fields(&heading.fields, slot))).count();
+    let missing = slots.len().saturating_sub(matched);
+    let added = found.iter().filter(|heading| !slots.iter().any(|slot| same_fields(&heading.fields, slot))).count();
+    TemplateMatch { matched, missing, added }
+}
+
+/// The original-spelling value of one labelled line. This exists only for the candidate's own `phone` line: a
+/// phone number is never a suggestion and never goes to a model.
+pub fn labelled_raw(registry: &FieldRegistry, text: &str, key: &str) -> Option<String> {
+    let folded = fold(text);
+    let original: Vec<char> = text.chars().collect();
+    let index = label_index(registry);
+    let found = headings(&folded, &index);
+    let ignored = ignored_ranges(&folded, &found);
+    for (i, heading) in found.iter().enumerate() {
+        if heading.fields.iter().any(|field| field == key) {
+            if let Some(value) = heading_value(&folded, &original, &found, i, &ignored) {
+                return Some(value.text);
+            }
+        }
+    }
+    None
 }
 
 /// A date of birth written in a form, as ISO Gregorian. Jalali is the default: a two-digit year means the
@@ -1420,7 +1522,10 @@ fn education_rank(value: &Value) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_label, extract_with_rules, first_number, siblings_total};
+    use super::{
+        candidate_template_match, clean_label, extract_with_rules, first_number, labelled_raw, siblings_in, siblings_total,
+        CANDIDATE_TEMPLATE, TEMPLATE_TOLERANCE,
+    };
     use crate::defaults::default_registry;
     use crate::profile::Profile;
     use std::collections::BTreeMap;
@@ -1452,6 +1557,59 @@ mod tests {
         assert_eq!(siblings_total("۶"), Some(6.0));
         assert_eq!(siblings_total("4"), Some(4.0));
         assert_eq!(siblings_total("none"), None);
+    }
+
+    #[test]
+    fn siblings_in_reads_free_text_and_no_siblings_words() {
+        assert_eq!(siblings_in("۲ خواهر و ۱ برادر"), Some(3.0));
+        assert_eq!(siblings_in("۲ خواهر دارم و برادر ندارم"), Some(2.0));
+        assert_eq!(siblings_in("ندارم"), Some(0.0));
+        assert_eq!(siblings_in("هیچ"), Some(0.0));
+        assert_eq!(siblings_in("تک فرزند"), Some(0.0));
+        assert_eq!(siblings_in("none"), Some(0.0));
+        assert_eq!(siblings_in("no siblings"), Some(0.0));
+        assert_eq!(siblings_in("۴"), Some(4.0));
+    }
+
+    fn template_text() -> String {
+        CANDIDATE_TEMPLATE.iter().map(|label| format!("{label}: x")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn candidate_template_match_accepts_the_full_template_and_small_differences() {
+        let reg = default_registry();
+        let full = template_text();
+        let match_ = candidate_template_match(&reg, &full);
+        assert_eq!(match_.differences(), 0, "{match_:?}");
+        assert_eq!(match_.matched, CANDIDATE_TEMPLATE.len());
+
+        let lines: Vec<&str> = full.lines().collect();
+        let removed: String = lines.iter().skip(4).copied().collect::<Vec<_>>().join("\n");
+        assert_eq!(candidate_template_match(&reg, &removed).differences(), 4);
+        let removed_five: String = lines.iter().skip(5).copied().collect::<Vec<_>>().join("\n");
+        assert_eq!(candidate_template_match(&reg, &removed_five).differences(), 5);
+
+        let mut renamed = lines.clone();
+        for line in renamed.iter_mut().take(4) {
+            *line = "برچسب ناشناخته: x";
+        }
+        assert_eq!(candidate_template_match(&reg, &renamed.join("\n")).differences(), 4);
+
+        let mut extra = full.clone();
+        for i in 0..4 {
+            extra.push_str(&format!("\nبرچسب اضافه {i}: x"));
+        }
+        assert_eq!(candidate_template_match(&reg, &extra).differences(), 4);
+
+        assert!(candidate_template_match(&reg, "سلام، حال شما چطور است؟").differences() > TEMPLATE_TOLERANCE);
+    }
+
+    #[test]
+    fn labelled_raw_reads_the_phone_line_as_typed() {
+        let reg = default_registry();
+        let text = "نام و نام خانوادگی: مهسا\nشماره خط اصلی من: ۰۹۱۲۳۴۵۶۷۸۹";
+        assert_eq!(labelled_raw(&reg, text, "phone").as_deref(), Some("۰۹۱۲۳۴۵۶۷۸۹"));
+        assert_eq!(labelled_raw(&reg, text, "full_name").as_deref(), Some("مهسا"));
     }
 
     #[test]

@@ -439,7 +439,7 @@ pub(crate) fn section_of(key: &str) -> usize {
     }
 }
 
-fn system_field(key: &str) -> bool {
+pub(super) fn system_field(key: &str) -> bool {
     // `birthplace` is retired: the four location fields replace it.
     matches!(key, "profile_completed_at" | "telegram_phone" | "birthplace")
 }
@@ -577,38 +577,6 @@ fn add_button(reply: Reply, text: &str, data: &str) -> Reply {
     }
 }
 
-/// How far into the wizard the person is: the position and count of the sections that still apply, so the header
-/// never implies a fixed total when earlier answers decide which sections ask questions.
-fn step_position(wizard: &Wizard, profile: &Profile) -> (usize, usize) {
-    let applicable: Vec<usize> = (0..wizard.sections.len())
-        .filter(|&index| wizard.sections[index].iter().any(|key| should_ask(profile, key)))
-        .collect();
-    let total = applicable.len().max(1);
-    let step = applicable
-        .iter()
-        .position(|&index| index == wizard.section)
-        .map(|position| position + 1)
-        .unwrap_or(total);
-    (step, total)
-}
-
-/// Put the "Step n of m · Section" header at the very top of a question.
-fn with_header(reply: Reply, header: Option<String>) -> Reply {
-    let Some(header) = header else { return reply };
-    match reply {
-        Reply::Send { chat_id, text, keyboard } => Reply::Send { chat_id, text: format!("{header}\n{text}"), keyboard },
-        Reply::RequestContact { chat_id, text, button_text, extra_button } => {
-            Reply::RequestContact { chat_id, text: format!("{header}\n{text}"), button_text, extra_button }
-        }
-        other => other,
-    }
-}
-
-fn step_header(wizard: &Wizard, profile: &Profile, locale: Locale) -> String {
-    let (step, total) = step_position(wizard, profile);
-    render::registration_step_header(locale, step, total, render::section_title(locale, wizard.section))
-}
-
 pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
@@ -619,6 +587,18 @@ pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
     let welcome = Reply::text(link.chat_id, render::registration_welcome_text(link.locale));
     ask_wizard(pool, link, &reg, wizard, vec![welcome], None).await
+}
+
+/// Continue the registration wizard after a pasted template filled some answers. The sections skip every field
+/// that is already stored, so the person is asked only what is still missing.
+pub(super) async fn continue_after_template(pool: &SqlitePool, link: &Link) -> R {
+    let reg = MmRepository::registry(pool).await.map_err(err)?;
+    let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    prefill_username(&mut p.profile, link);
+    let sections = build_sections(&p.profile, &reg, false);
+    let queue = sections.first().cloned().unwrap_or_default();
+    let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
+    ask_wizard(pool, link, &reg, wizard, vec![], None).await
 }
 
 fn applicable_fields(profile: &Profile, section: &[String]) -> Vec<String> {
@@ -683,24 +663,13 @@ async fn ask_wizard(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wiz
 
     let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
     let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &key).unwrap_or(false);
-    let reply = if key == "phone" && p.profile.get("phone").is_none() {
-        let text = format!("{}\n{}", render::contact_request_text(link.locale), render::sensitive_field_note(link.locale));
-        Reply::request_contact_with_extra(
-            link.chat_id,
-            text,
-            link.locale.pick("Share my phone number", "ارسال شماره تلفن من"),
-            render::exit_wizard_button(link.locale),
-        )
-    } else {
-        ask_field_opts(link.chat_id, link.locale, &def, &[], true, true, None, skip_all, Some(&wizard.rev))
-    };
+    let reply = ask_field_opts(link.chat_id, link.locale, &def, &[], true, None, skip_all, Some(&wizard.rev));
     let reply = if key == "birth_province" {
         add_button(reply, link.locale.pick("Same as where I live", "مثل محل سکونت"), "reg:likehome")
     } else {
         reply
     };
-    let header = step_header(&wizard, &p.profile, link.locale);
-    out.push(with_header(with_note(reply, note), Some(header)));
+    out.push(with_note(reply, note));
     Ok(out)
 }
 
@@ -769,7 +738,9 @@ pub async fn text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
     let loc = link.locale;
     if text.trim() == render::exit_wizard_button(loc) {
         repo::clear_state(pool, link.chat_id).await.map_err(err)?;
-        return Ok(vec![Reply::text(link.chat_id, render::wizard_paused_text(loc))]);
+        let mut out = vec![Reply::text(link.chat_id, render::wizard_paused_text(loc))];
+        out.extend(super::home::open(pool, link, None).await?);
+        return Ok(out);
     }
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let Some(key) = state_str(&st, "current") else { return begin_wizard(pool, link).await };
@@ -802,10 +773,9 @@ async fn reprompt_invalid(pool: &SqlitePool, link: &Link, _reg: &FieldRegistry, 
     let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let applicable = applicable_fields(&p.profile, &wizard.sections[wizard.section]);
     let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &def.key).unwrap_or(false);
-    let header = step_header(&wizard, &p.profile, loc);
     Ok(vec![
         Reply::text(link.chat_id, message),
-        with_header(ask_field_opts(link.chat_id, loc, def, &[], true, true, None, skip_all, Some(&wizard.rev)), Some(header)),
+        ask_field_opts(link.chat_id, loc, def, &[], true, None, skip_all, Some(&wizard.rev)),
     ])
 }
 
@@ -850,7 +820,7 @@ async fn handle_date(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &J
             kb.push(vec![button(loc.pick("None of these", "هیچ‌کدام"), "reg:date:none")]);
             Ok(vec![Reply::with_keyboard(
                 link.chat_id,
-                loc.pick("Which date did you mean?", "کدام تاریخ را منظور داشتید؟"),
+                loc.pick("Which date did you mean?", "منظورت کدام تاریخ بود؟"),
                 kb,
             )])
         }

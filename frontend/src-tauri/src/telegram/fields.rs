@@ -69,13 +69,16 @@ pub(crate) fn parse_typed(def: &FieldDef, text: &str) -> Option<Value> {
         return matchmaking_core::jalaali::parse_date_input(t).map(Value::Text);
     }
     match &def.kind {
-        FieldKind::Number => parse_number(t).map(|mut n| {
-            // A height typed in metres (`1.79`) is accepted as centimetres.
-            if def.key == "height_cm" && n > 0.0 && n < 10.0 {
-                n *= 100.0;
-            }
-            Value::Num(n)
-        }),
+        FieldKind::Number => {
+            let parsed = if def.key == "siblings_count" { matchmaking_core::siblings_in(t) } else { parse_number(t) };
+            parsed.map(|mut n| {
+                // A height typed in metres (`1.79`) is accepted as centimetres.
+                if def.key == "height_cm" && n > 0.0 && n < 10.0 {
+                    n *= 100.0;
+                }
+                Value::Num(n)
+            })
+        }
         FieldKind::Text => (t.chars().count() <= 500).then(|| Value::Text(t.to_string())),
         FieldKind::Bool => parse_bool_word(t).map(Value::Bool),
         FieldKind::Choice(opts) => opts
@@ -118,7 +121,6 @@ pub(crate) fn ask_field_opts(
     loc: Locale,
     def: &FieldDef,
     selected: &[String],
-    warn_sensitive: bool,
     wizard: bool,
     note: Option<String>,
     skip_all: bool,
@@ -130,19 +132,26 @@ pub(crate) fn ask_field_opts(
         text.push_str(&note);
         text.push('\n');
     }
-    text.push_str(&format!("<b>{}</b>\n", render::esc(def.label_for(loc))));
+    let label = match def.key.as_str() {
+        "phone" => render::contact_request_text(loc),
+        "family_origin" => format!(
+            "{}{}",
+            def.label_for(loc),
+            loc.pick("(Lur, Fars, Kurd, Turk, Azeri, Baluch, ...)", "(لر، فارس، کرد، ترک، آذری، بلوچ،‌...)")
+        ),
+        _ => def.label_for(loc).to_string(),
+    };
+    text.push_str(&format!("<b>{}</b>\n", render::esc(&label)));
     // A short hint only where it helps.
     let hint = match def.key.as_str() {
         "date_of_birth" => Some(loc.pick("For example 1370/5/5 or 1991-07-27.", "مثلاً ۱۳۷۰/۵/۵ یا 1991-07-27.")),
         "height_cm" => Some(loc.pick("In centimetres.", "به سانتی‌متر.")),
+        "siblings_count" => Some(loc.pick("For example 2 sisters and 1 brother.", "مثلاً ۲ خواهر و ۱ برادر")),
         "partner_age_min" | "partner_height_min" => Some(loc.pick("For example 25 to 32.", "مثلاً ۲۵ تا ۳۲.")),
         _ => None,
     };
     if let Some(hint) = hint {
         text.push_str(&format!("<i>{}</i>\n", render::esc(hint)));
-    }
-    if warn_sensitive && def.sensitive {
-        text.push_str(&format!("{}\n", render::sensitive_field_note(loc)));
     }
     let partner = def.key.starts_with("partner_");
     let partner_skip = |kb: &mut Keyboard| {

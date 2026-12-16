@@ -16,6 +16,7 @@ pub(crate) mod home;
 pub mod notify;
 pub mod render;
 pub(crate) mod registration;
+pub(crate) mod template;
 pub mod supervisor;
 pub mod repo;
 pub(crate) mod status;

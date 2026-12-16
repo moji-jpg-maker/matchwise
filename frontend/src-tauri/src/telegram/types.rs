@@ -200,19 +200,6 @@ impl Reply {
     pub fn request_contact(chat_id: i64, text: impl Into<String>, button_text: impl Into<String>) -> Reply {
         Reply::RequestContact { chat_id, text: text.into(), button_text: button_text.into(), extra_button: None }
     }
-    pub fn request_contact_with_extra(
-        chat_id: i64,
-        text: impl Into<String>,
-        button_text: impl Into<String>,
-        extra_button: impl Into<String>,
-    ) -> Reply {
-        Reply::RequestContact {
-            chat_id,
-            text: text.into(),
-            button_text: button_text.into(),
-            extra_button: Some(extra_button.into()),
-        }
-    }
     pub fn remove_keyboard(chat_id: i64, text: impl Into<String>) -> Reply {
         Reply::RemoveKeyboard { chat_id, text: text.into() }
     }

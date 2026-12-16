@@ -79,7 +79,7 @@ pub(crate) async fn ask_field(pool: &SqlitePool, token: &str, chat_id: i64, loc:
     super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_edit", "profile_id": profile_id, "field": field, "multi": []})))
         .await
         .map_err(|e| e.to_string())?;
-    let reply = fields::ask_field_opts(chat_id, loc, &def, &[], false, false, None, false, &|d| format!("pf:{d}"));
+    let reply = fields::ask_field_opts(chat_id, loc, &def, &[], false, None, false, &|d| format!("pf:{d}"));
     Ok(vec![super::render::with_edit_cancel(reply, loc)])
 }
 
@@ -108,7 +108,7 @@ pub(crate) async fn field_callback(pool: &SqlitePool, chat_id: i64, loc: Locale,
                     selected.push(opt.clone());
                 }
                 let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "profile_edit", "profile_id": profile_id, "field": field, "multi": selected}))).await;
-                let reply = fields::ask_field_opts(chat_id, loc, &def, &selected, false, false, None, false, &|d| format!("pf:{d}"));
+                let reply = fields::ask_field_opts(chat_id, loc, &def, &selected, false, None, false, &|d| format!("pf:{d}"));
                 return vec![super::render::with_edit_cancel(reply, loc)];
             }
             None
@@ -136,7 +136,7 @@ pub(crate) async fn field_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st:
     };
     let Some(value) = fields::parse_typed(&def, text) else {
         return vec![super::render::with_edit_cancel(
-            fields::ask_field_opts(chat_id, loc, &def, &[], false, false, Some(loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()), false, &|d| format!("pf:{d}")),
+            fields::ask_field_opts(chat_id, loc, &def, &[], false, Some(loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()), false, &|d| format!("pf:{d}")),
             loc,
         )];
     };

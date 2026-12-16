@@ -92,7 +92,7 @@ pub async fn start(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Local
             keyboard.push(vec![button(loc.pick("Back to profile", "بازگشت به پروفایل"), format!("pr:open:{profile_id}"))]);
             let text = match loc {
                 Locale::En => "<b>Find matches</b>\nChoose a rule set.".to_string(),
-                Locale::Fa => "<b>یافتن تطبیق</b>\nیک مجموعه قوانین را انتخاب کنید.".to_string(),
+                Locale::Fa => "<b>یافتن افراد متناسب</b>\nیک مجموعه قوانین را انتخاب کنید.".to_string(),
             };
             vec![Reply::with_keyboard(chat_id, text, keyboard)]
         }
@@ -136,7 +136,7 @@ pub async fn page_view(pool: &SqlitePool, token: &str, page: usize, chat_id: i64
         .unwrap_or_else(|| cache.profile_id.chars().take(8).collect());
     let mut text = match loc {
         Locale::En => format!("<b>Matches for {}</b> — {} candidate(s), page {}/{}\n", esc(&profile_name), total, page + 1, total_pages),
-        Locale::Fa => format!("<b>تطبیق‌های {}</b> — {} نامزد، صفحهٔ {}/{}\n", esc(&profile_name), total, page + 1, total_pages),
+        Locale::Fa => format!("<b>افراد متناسب با {}</b> — {} نامزد، صفحهٔ {}/{}\n", esc(&profile_name), total, page + 1, total_pages),
     };
     let mut keyboard: Keyboard = Vec::new();
     for (offset, candidate) in slice.iter().enumerate() {
@@ -159,7 +159,7 @@ pub async fn page_view(pool: &SqlitePool, token: &str, page: usize, chat_id: i64
         }
         keyboard.push(vec![
             button(loc.pick("Score", "امتیاز"), format!("fm:s:{token}:{index}")),
-            button(loc.pick("Create match", "ایجاد تطبیق"), format!("fm:c:{token}:{index}")),
+            button(loc.pick("Create match", "ثبت فرد متناسب"), format!("fm:c:{token}:{index}")),
             button(loc.pick("Open", "باز کردن"), format!("pr:open:{}", candidate.summary.id)),
         ]);
     }

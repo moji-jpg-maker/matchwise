@@ -83,8 +83,8 @@ pub fn registration_language_text(locale: Locale) -> String {
 pub fn registration_challenge_text(locale: Locale) -> String {
     locale
         .pick(
-            "To make sure you are a person and not a bot, tap the button below.",
-            "برای اینکه مطمئن شویم شما یک انسان هستید و یک ربات نیستید، دکمه زیر را بزنید.",
+            "To make sure you are a human and not a bot, tap the button below.",
+            "برای اینکه مطمئن شویم شما آدمیزاد هستید و ربات نیستید، دکمه زیر را بزنید.",
         )
         .to_string()
 }
@@ -111,17 +111,9 @@ pub fn registration_complete_text(locale: Locale) -> String {
         .to_string()
 }
 
-/// Shown under a sensitive question in the candidate flows. The staff editor never shows it.
-pub fn sensitive_field_note(locale: Locale) -> &'static str {
-    locale.pick(
-        "We won't send this to others. Only your matchmaker sees it.",
-        "این را برای دیگران نمی‌فرستیم. فقط مشاورتان آن را می‌بیند.",
-    )
-}
-
 /// The candidate can leave the questionnaire without losing the draft.
 pub fn exit_wizard_button(locale: Locale) -> &'static str {
-    locale.pick("Never mind, I don't want to fill this in now", "ولش کن. فعلاً نمی‌خوام پر کنم")
+    locale.pick("Back to the main menu", "بازگشت به صفحه اصلی")
 }
 
 pub fn wizard_paused_text(locale: Locale) -> String {
@@ -166,27 +158,27 @@ pub fn section_title(locale: Locale, index: usize) -> &'static str {
     list.get(index).copied().unwrap_or(list[5])
 }
 
-/// The line above a registration question. `step` and `total` count only the sections that still apply, so the
-/// person sees where they are without a percentage (which fields apply depends on earlier answers).
-pub fn registration_step_header(locale: Locale, step: usize, total: usize, section: &str) -> String {
-    match locale {
-        Locale::En => format!("<i>Step {} of {} · {}</i>", step, total, esc(section)),
-        Locale::Fa => format!(
-            "<i>گام {} از {} · {}</i>",
-            number(locale, step),
-            number(locale, total),
-            esc(section)
-        ),
-    }
-}
-
 pub fn contact_request_text(locale: Locale) -> String {
     locale
         .pick(
-            "Tap the button below to share your phone number with your matchmaker, or type it instead.",
-            "برای به اشتراک گذاشتن شماره تلفن با مشاورتان دکمه زیر را بزنید، یا آن را تایپ کنید.",
+            "Type your main phone number",
+            "شماره خط اصلی خود را تایپ کنید",
         )
         .to_string()
+}
+
+/// Acknowledges a pasted profile template. It states only how many fields were read; no value is ever repeated.
+pub fn template_received_text(locale: Locale, read: usize) -> String {
+    match locale {
+        Locale::En => format!(
+            "<b>Profile received</b>\n{} fields were read from your template. I will ask the remaining questions next.",
+            number(locale, read)
+        ),
+        Locale::Fa => format!(
+            "<b>پروفایل دریافت شد</b>\n{} مورد از قالب شما خوانده شد. پرسش‌های باقی‌مانده را ادامه می‌دهم.",
+            number(locale, read)
+        ),
+    }
 }
 
 pub fn phone_invalid_text(locale: Locale) -> String {
@@ -502,20 +494,28 @@ pub fn too_many_attempts_text(locale: Locale) -> String {
 /// The Persian wording is a draft that needs legal review before release.
 pub fn consent_text(locale: Locale) -> String {
     match locale {
-        Locale::En => "<b>Before we start</b>\n\
-     • Your profile is kept in the singles database.\n\
-     • When you are introduced to someone, we do not show them your name, phone number or Telegram username.\n\
-     • Your photos are shown to the other person when you are introduced.\n\
+        Locale::En => "<b>Please note:</b>\n\
      • The information you send here is passed to your matchmaker and kept in the singles database.\n\
-     • You can stop at any time (/stop), unlink this chat (/unlink) or ask for your data to be deleted (/forget).\n\n\
+     • When you are introduced to someone, we do not show them your name, phone number or Telegram username. But we do show them your photos.\n\
+     • At any time you can stop by typing the command below\n\
+     (/stop)\n\
+     , unlink this chat\n\
+     (/unlink)\n\
+     or ask for your data to be deleted\n\
+     (/forget)\n\
+     .\n\n\
      Do you agree?"
             .to_string(),
-        Locale::Fa => "<b>پیش از شروع</b>\n\
-     • پروفایل شما در بانک اطلاعات مجردین نگهداری می‌شود.\n\
-     • هنگامی که به کسی معرفی می‌شوید نام، شماره تلفن همراه و آیدی تلگرام شما را به دیگران نشان نمی‌دهیم.\n\
-     • عکس‌های شما هنگام معرفی به طرف مقابل نشان داده می‌شود.\n\
+        Locale::Fa => "<b>بدانید که:</b>\n\
      • اطلاعاتی که اینجا می‌فرستید برای مشاورتان فرستاده می‌شوند و در بانک اطلاعات مجردین نگهداری می‌شود.\n\
-     • هر زمان بخواهید می‌توانید متوقف شوید (/stop)، اتصال این گفتگو را قطع کنید (/unlink) یا درخواست حذف اطلاعاتتان را بدهید (/forget).\n\n\
+     • هنگامی که به کسی معرفی می‌شوید نام، شماره تلفن همراه و آیدی تلگرام شما را به او نشان نمی‌دهیم. اما عکس‌های شما را به او نشان می‌دهیم.\n\
+     • هر زمان بخواهید می‌توانید با نوشتن دستور زیر متوقف شوید\n\
+     (/stop)\n\
+     ، اتصال این گفتگو را قطع کنید\n\
+     (/unlink)\n\
+     یا درخواست حذف اطلاعاتتان را بدهید\n\
+     (/forget)\n\
+     .\n\n\
      موافقید؟"
             .to_string(),
     }

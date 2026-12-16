@@ -140,7 +140,7 @@ pub async fn list_screen(pool: &SqlitePool, status: Option<MatchStatus>, page: u
     let rows = MatchRepo::page(pool, status, false, offset, PER_PAGE as i64).await.unwrap_or_default();
     let mut text = match loc {
         Locale::En => format!("<b>Matches</b> — {} · {} total, page {}/{}\n", filter_label(loc, status), total, page + 1, total_pages),
-        Locale::Fa => format!("<b>تطبیق‌ها</b> — {} · {} مورد، صفحهٔ {}/{}\n", filter_label(loc, status), total, page + 1, total_pages),
+        Locale::Fa => format!("<b>افراد متناسب</b> — {} · {} مورد، صفحهٔ {}/{}\n", filter_label(loc, status), total, page + 1, total_pages),
     };
     let mut keyboard: Keyboard = Vec::new();
     for (m, card) in &rows {
@@ -152,7 +152,7 @@ pub async fn list_screen(pool: &SqlitePool, status: Option<MatchStatus>, page: u
         keyboard.push(vec![button(loc.pick("Open", "باز کردن"), format!("mt:open:{}", m.id))]);
     }
     if rows.is_empty() {
-        text.push_str(loc.pick("No matches here.", "تطبیقی در این بخش نیست."));
+        text.push_str(loc.pick("No matches here.", "فرد متناسبی در این بخش نیست."));
     }
     // The filter row shows a count for each status that has any matches, plus All.
     let mut filters: Vec<InlineButton> = vec![button(
@@ -190,7 +190,7 @@ pub async fn list_for_profile(pool: &SqlitePool, profile_id: &str, loc: Locale) 
     let name = name_of(pool, profile_id).await;
     let mut text = match loc {
         Locale::En => format!("<b>Matches for {}</b>\n", esc(&name)),
-        Locale::Fa => format!("<b>تطبیق‌های {}</b>\n", esc(&name)),
+        Locale::Fa => format!("<b>افراد متناسب با {}</b>\n", esc(&name)),
     };
     let mut keyboard: Keyboard = Vec::new();
     for (m, card) in &rows {
@@ -206,7 +206,7 @@ pub async fn list_for_profile(pool: &SqlitePool, profile_id: &str, loc: Locale) 
         keyboard.push(vec![button(loc.pick("Open", "باز کردن"), format!("mt:open:{}", m.id))]);
     }
     if rows.is_empty() {
-        text.push_str(loc.pick("No matches yet.", "هنوز تطبیقی نیست."));
+        text.push_str(loc.pick("No matches yet.", "هنوز فرد متناسبی نیست."));
     }
     keyboard.push(vec![button(loc.pick("Back to profile", "بازگشت به پروفایل"), format!("pr:open:{profile_id}"))]);
     (text, keyboard)
@@ -352,7 +352,7 @@ pub async fn card(pool: &SqlitePool, id: &str, chat_id: i64, loc: Locale) -> Res
         button(loc.pick("AI prompt", "پرامپت هوش مصنوعی"), format!("mt:ap:{}", m.id)),
         button(loc.pick("AI analysis", "تحلیل هوش مصنوعی"), format!("mt:aa:{}", m.id)),
     ]);
-    keyboard.push(vec![button(loc.pick("All matches", "همهٔ تطبیق‌ها"), "mt:list:-")]);
+    keyboard.push(vec![button(loc.pick("All matches", "همهٔ افراد متناسب"), "mt:list:-")]);
     Ok((text, keyboard))
 }
 
@@ -393,7 +393,7 @@ pub async fn action(pool: &SqlitePool, token: &str, chat_id: i64, message_id: Op
                 let state = json!({"flow":"match_reject","match_id":match_id,"from_status":from_status});
                 let _ = super::state::set_state(pool, chat_id, Some(&state)).await;
                 let pair = pair_label(pool, &m.profile_a, &m.profile_b).await;
-                let ask = loc.pick("send the reason for rejecting this match", "دلیل رد این تطبیق را بفرستید");
+                let ask = loc.pick("send the reason for rejecting this match", "دلیل رد این فرد متناسب را بفرستید");
                 return vec![super::render::flow_prompt(chat_id, loc, format!("{pair}: {ask}"))];
             }
             let eligible = MatchRepo::latest_snapshot(pool, &match_id)
