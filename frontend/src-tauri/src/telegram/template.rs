@@ -7,7 +7,7 @@ use super::render;
 use super::repo::Link;
 use super::types::Reply;
 use crate::mm::repository::MmRepository;
-use matchmaking_core::{extract_with_rules, labelled_raw, template_intake_note, Actor, FieldKind, Provenance, RuleExtraction, Value};
+use matchmaking_core::{extract_with_rules, field_issue, labelled_raw, template_intake_note, Actor, FieldKind, Provenance, RuleExtraction, Value};
 use sqlx::SqlitePool;
 
 type R = Result<Vec<Reply>, String>;
@@ -38,7 +38,9 @@ pub(super) async fn apply(pool: &SqlitePool, link: &Link, text: &str) -> R {
         {
             continue;
         }
-        if reg.validate_value_for(&def.key, &suggestion.value, loc).is_err() {
+        if reg.validate_value_for(&def.key, &suggestion.value, loc).is_err()
+            || field_issue(&reg, &def.key, &suggestion.value).is_some()
+        {
             continue;
         }
         if stored.profile.set_with_raw(&def.key, suggestion.value, Provenance::User, Some(suggestion.evidence)) {
@@ -50,6 +52,7 @@ pub(super) async fn apply(pool: &SqlitePool, link: &Link, text: &str) -> R {
         if let Some(phone) = typed_phone(&raw) {
             let value = Value::Text(phone);
             if reg.validate_value_for("phone", &value, loc).is_ok()
+                && field_issue(&reg, "phone", &value).is_none()
                 && stored.profile.set_with_raw("phone", value, Provenance::User, Some(raw))
             {
                 derive_after_save(&mut stored.profile, "phone");

@@ -1055,7 +1055,7 @@ async fn review(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard:
     let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     let ctx = completion_ctx(pool, &link.profile_id).await?;
     let report = p.profile.completion_report(reg, &ctx);
-    let missing: std::collections::BTreeSet<&str> = report.issues.iter().map(|i| i.field.as_str()).collect();
+    let mut missing: std::collections::BTreeSet<&str> = report.issues.iter().map(|i| i.field.as_str()).collect();
     let mut text = String::from(render::review_text(loc));
     if super::candidate_jobs::used_template(pool, &link.profile_id).await? {
         text.push_str(render::template_review_notice(loc));
@@ -1068,6 +1068,11 @@ async fn review(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard:
         let mut any = false;
         for key in fields {
             let Some(def) = reg.get(key) else { continue };
+            if missing.remove(key.as_str()) {
+                text.push_str(&format!("• ⚠️ {}: {}\n", render::esc(def.label_for(loc)), loc.pick("not complete", "تکمیل نشده")));
+                any = true;
+                continue;
+            }
             if !should_ask(&p.profile, key) {
                 continue;
             }
@@ -1095,17 +1100,16 @@ async fn review(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard:
                     }
                 }
             }
-            if missing.contains(key.as_str()) {
-                text.push_str(&format!("• ⚠️ {}: {}\n", render::esc(def.label_for(loc)), loc.pick("not complete", "تکمیل نشده")));
-                any = true;
-            }
         }
         if !any {
             text.push_str(&format!("• {}\n", loc.pick("not set", "تنظیم نشده")));
         }
     }
-    let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
-    let count = photos.get(&link.profile_id).copied().unwrap_or(0);
+    for key in missing.iter().copied().filter(|key| *key != "photos") {
+        let label = reg.get(key).map_or(key, |def| def.label_for(loc));
+        text.push_str(&format!("• ⚠️ {}: {}\n", render::esc(label), loc.pick("not complete", "تکمیل نشده")));
+    }
+    let count = ctx.photo_count;
     text.push_str(&format!("\n• {}: {}\n", loc.pick("Photos", "عکس‌ها"), super::engine::normalize_digits(&count.to_string())));
     if count == 0 {
         text.push_str(&format!("• ⚠️ {}: {}\n", loc.pick("Photos", "عکس‌ها"), loc.pick("not complete", "تکمیل نشده")));
@@ -1184,19 +1188,33 @@ pub async fn confirm(pool: &SqlitePool, link: &Link, st: &Json, out: Vec<Reply>)
     let ctx = completion_ctx(pool, &link.profile_id).await?;
     let report = p.profile.completion_report(&reg, &ctx);
     if !report.is_complete() {
-        let wizard = Wizard::from_state(st);
+        let mut wizard = Wizard::from_state(st);
         if report.issues.iter().any(|i| i.field == "photos") {
             return photo_step(pool, link, &reg, wizard, out).await;
         }
-        let first = report
-            .issues
-            .iter()
-            .find(|issue| wizard.sections.iter().flatten().any(|key| key == &issue.field))
-            .map(|issue| issue.field.clone());
+        let first = report.issues.iter().find_map(|issue| {
+            let key = match issue.field.as_str() {
+                "partner_age_max" => "partner_age_min",
+                "partner_height_max" => "partner_height_min",
+                "children_count" if matches!(p.profile.get("has_children"), Some(Value::Bool(true))) => "children",
+                "children_count" => "has_children",
+                key => key,
+            };
+            let def = reg.get(key)?;
+            (editable(def) && !def.derived && !system_field(key) && should_ask(&p.profile, key)).then(|| key.to_owned())
+        });
         if let Some(key) = first {
+            if !wizard.sections.iter().flatten().any(|field| field == &key) {
+                let index = section_of(&key);
+                if wizard.sections.len() <= index {
+                    wizard.sections.resize_with(index + 1, Vec::new);
+                }
+                wizard.sections[index].push(key.clone());
+                wizard.sections[index].sort_by_key(|field| section_order(index, field));
+            }
             return jump_to(pool, link, &reg, wizard, key, out).await;
         }
-        return review(pool, link, &reg, wizard, out).await;
+        return complete(pool, link, out).await;
     }
     let mut state = st.clone();
     state["step"] = json!("confirmed");

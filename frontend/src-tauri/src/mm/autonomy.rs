@@ -11,7 +11,7 @@ use crate::ai::service::{decide_suggestion_as, Decision as SuggestionDecision};
 use crate::ai::settings::{self, GateBlock};
 use matchmaking_core::autonomy::{acceptance_check, decide, Action, Actor, AiGate, AutonomyPolicy, Decision, DecisionContext, Step};
 use matchmaking_core::profile::Entry;
-use matchmaking_core::{Locale, Provenance, Value};
+use matchmaking_core::{field_issue, Locale, Provenance, Value};
 use sqlx::SqlitePool;
 use std::collections::BTreeSet;
 
@@ -69,6 +69,13 @@ pub async fn settle_intake_with(
     let context = DecisionContext { gate, now: chrono::Utc::now().timestamp() };
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let suggestions = ai_repo::suggestions_for_run(pool, run_id).await.map_err(err)?;
+    let self_registering = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM mm_registrations WHERE profile_id = ? AND state = 'collecting')",
+    )
+    .bind(profile_id)
+    .fetch_one(pool)
+    .await
+    .map_err(err)?;
 
     // One field can have several suggestions (rules and AI). Keep the best per field: highest confidence, AI over
     // rules on a tie. Preferences are each their own value, so they are not grouped.
@@ -80,6 +87,12 @@ pub async fn settle_intake_with(
         }
         match suggestion.kind.as_str() {
             "field" => {
+                if self_registering
+                    && serde_json::from_value::<Value>(suggestion.payload.clone())
+                        .map_or(true, |value| field_issue(&reg, &suggestion.field, &value).is_some())
+                {
+                    continue;
+                }
                 let better = best_field.get(&suggestion.field).map_or(true, |current| {
                     suggestion.confidence > current.confidence
                         || (suggestion.confidence == current.confidence && suggestion.source == "ai" && current.source != "ai")

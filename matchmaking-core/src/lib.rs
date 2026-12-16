@@ -36,7 +36,7 @@ pub use field::{FieldDef, FieldKind, FieldRegistry};
 pub use intake::{parse_entries, parse_json_corpus, split_corpus, DropReason, DroppedEntry, IntakeEntry, ParsedCorpus, MAX_ENTRY_CHARS};
 pub use defaults::{default_registry, default_rule_description_fa, default_ruleset};
 pub use profile::{
-    age_from_date, CompletionContext, CompletionIssue, CompletionIssueKind, CompletionReport, Profile, Provenance, ValidationIssue, Value,
+    age_from_date, field_issue, CompletionContext, CompletionIssue, CompletionIssueKind, CompletionReport, Profile, Provenance, ValidationIssue, Value,
 };
 pub use preferences::{
     describe_preference, describe_preference_for, evaluate_mutual, evaluate_preferences, preferences_to_ruleset, validate_preference, validate_preference_for, MutualOutcome, Preference, Strength,

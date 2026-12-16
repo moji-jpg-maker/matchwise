@@ -296,6 +296,15 @@ fn is_integer(n: f64) -> bool {
     n.is_finite() && n.fract() == 0.0
 }
 
+/// Check a proposed top-level scalar using the same rules as profile completion.
+pub fn field_issue(registry: &crate::field::FieldRegistry, key: &str, value: &Value) -> Option<CompletionIssueKind> {
+    let Some(def) = registry.get(key) else { return Some(CompletionIssueKind::Invalid) };
+    match check_scalar(key, def, value, false) {
+        FieldCheck::Filled => None,
+        FieldCheck::Issue(kind, _) => Some(kind),
+    }
+}
+
 fn check_scalar(key: &str, def: &crate::field::FieldDef, v: &Value, is_child: bool) -> FieldCheck {
     use crate::field::FieldKind;
     // Type/shape first: anything that does not fit the kind is Invalid.

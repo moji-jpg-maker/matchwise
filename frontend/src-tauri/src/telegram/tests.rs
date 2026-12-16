@@ -3675,6 +3675,48 @@ async fn review_gate_lists_display_labels_and_blocks_completion_until_confirmed(
 }
 
 #[tokio::test]
+async fn review_recovers_invalid_prefilled_fields_missing_from_sections() {
+    for (key, value) in [("date_of_birth", "2020-01-01"), ("phone", "123")] {
+        let pool = test_pool().await;
+        let reg = MmRepository::registry(&pool).await.unwrap();
+        let label = reg.get(key).unwrap().label_for(matchmaking_core::Locale::En);
+        let profile = registration_through_consent(&pool, 100).await;
+        answer_to_review(&pool, 100).await;
+        let mut stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+        assert!(stored.profile.set(key, txt(value), Provenance::User));
+        MmRepository::update_profile_data(&pool, &stored.profile).await.unwrap();
+        let mut state = repo::get_state(&pool, 100).await.unwrap().unwrap();
+        for section in state["sections"].as_array_mut().unwrap() {
+            section.as_array_mut().unwrap().retain(|field| field.as_str() != Some(key));
+        }
+        repo::set_state(&pool, 100, &state).await.unwrap();
+        let review = texts(&say(&pool, 100, "/start").await);
+        assert!(review.contains(&format!("⚠️ {label}: not complete")), "{review}");
+
+        let reply = press(&pool, 100, "edit:finish").await;
+        let state = repo::get_state(&pool, 100).await.unwrap().unwrap();
+        assert_eq!(state["current"], key, "{}", texts(&reply));
+        assert!(first_keyboard(&reply).iter().flat_map(|kb| kb.iter().flatten())
+            .all(|button| !button.callback_data.ends_with(":finish")));
+    }
+}
+
+#[tokio::test]
+async fn template_leaves_invalid_phone_and_minor_birth_date_for_the_wizard() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent_in(&pool, 100, "fa").await;
+    let template = candidate_template_text().replace("۱/۱/۶۸", "۱۳۹۹/۱/۱").replace("۰۹۱۲۳۴۵۶۷۸۹", "۱۲۳");
+    say(&pool, 100, &template).await;
+    let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
+    assert!(stored.profile.get("date_of_birth").is_none());
+    assert!(stored.profile.get("phone").is_none());
+    let reply = answer(&pool, 100, "gender", txt("female")).await;
+    assert!(texts(&reply).contains("تاریخ تولد"));
+    let state = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert!(state["sections"][0].as_array().unwrap().iter().any(|field| field == "phone"));
+}
+
+#[tokio::test]
 async fn legacy_wizard_state_still_resumes() {
     let pool = test_pool().await;
     registration_through_consent(&pool, 100).await;
