@@ -22,7 +22,18 @@ pub(super) async fn apply(pool: &SqlitePool, link: &Link, text: &str) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
     let reg = MmRepository::registry(pool).await.map_err(err)?;
+    if matchmaking_core::template_filled_lines(&reg, text) == 0 {
+        let mut replies = vec![Reply::text(chat_id, loc.pick(
+            "The template was empty. Write your answers after each colon and send it again, or answer the questions.",
+            "قالب خالی رسید؛ پاسخ‌ها را بعد از هر دونقطه بنویسید و دوباره بفرستید، یا به پرسش‌ها پاسخ دهید.",
+        ))];
+        if super::registration::active(pool, chat_id).await.map_err(err)? {
+            replies.extend(super::registration::resume(pool, link).await?);
+        }
+        return Ok(replies);
+    }
     let mut stored = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let initial_field_count = stored.profile.fields.len();
     let RuleExtraction { suggestions, ambiguous } = extract_with_rules(&reg, text, None, &stored.profile);
     let mut saved: Vec<String> = vec![];
     for suggestion in suggestions {
@@ -78,9 +89,8 @@ pub(super) async fn apply(pool: &SqlitePool, link: &Link, text: &str) -> R {
         if !super::registration::template_targets(&stored.profile, &reg).is_empty()
             && matches!(crate::mm::autonomy::ai_gate(pool).await, Ok(matchmaking_core::autonomy::AiGate::Open))
         {
-            let job_id = super::candidate_jobs::enqueue(pool, link).await?;
-            out.push(Reply::CandidateJobStatus { chat_id, job_id, text: render::template_progress(loc, 15) });
-            return Ok(out);
+            let job_id = super::candidate_jobs::enqueue(pool, link, saved.len(), initial_field_count).await?;
+            return Ok(vec![Reply::CandidateJobStatus { chat_id, job_id, text: render::template_progress(loc, 15, saved.len(), None) }]);
         }
         out.extend(super::registration::continue_after_template(pool, link).await?);
     } else {

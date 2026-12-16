@@ -131,7 +131,20 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
         let replies = match existing {
             None => vec![Reply::text(chat_id, render::unlinked_text(loc))],
             Some(link) if !link.consented => unconsented(pool, &link, loc).await?,
-            Some(link) => return photo_message(pool, &link, &msg, loc, speak).await,
+            Some(link) => {
+                let caption = msg.caption.as_deref().filter(|text| incoming_image(&msg).is_some() && text.lines().count() >= 10);
+                let template_like = if let Some(text) = caption {
+                    let registry = MmRepository::registry(pool).await.map_err(err)?;
+                    matchmaking_core::candidate_template_match(&registry, text).matched >= 10
+                } else {
+                    false
+                };
+                let mut replies = photo_message(pool, &link, &msg, loc, speak, template_like).await?;
+                if let Some(text) = caption.filter(|_| template_like && repo::first_template_of_album(chat_id, msg.media_group_id.as_deref())) {
+                    replies.extend(linked(pool, &link, text).await?);
+                }
+                return Ok(replies);
+            }
         };
         return Ok(if speak { replies } else { vec![] });
     }
@@ -236,7 +249,7 @@ async fn contact_message(pool: &SqlitePool, link: &Link, contact: &super::types:
 ///
 /// An album arrives as one update per photo, and the person should hear about it once. The album's first photo
 /// leaves the single line in the inbox, and `speak` says whether this one is the one that gets the reply.
-async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Locale, speak: bool) -> R {
+async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Locale, speak: bool, skip_prompt: bool) -> R {
     let chat_id = link.chat_id;
     let say = |reply: Reply| -> R { Ok(if speak { vec![reply] } else { vec![] }) };
     let Some(image) = incoming_image(msg) else {
@@ -293,7 +306,7 @@ async fn photo_message(pool: &SqlitePool, link: &Link, msg: &Message, loc: Local
         }
     }
     // During the registration photo step, a received photo unlocks the Continue button.
-    if super::registration::collecting(pool, chat_id).await.map_err(err)? {
+    if !skip_prompt && super::registration::collecting(pool, chat_id).await.map_err(err)? {
         if let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? {
             if state_str(&st, "step").as_deref() == Some("photo") {
                 let kb = vec![vec![button(render::registration_photo_continue_button(loc), "reg:photo:done")]];
@@ -406,17 +419,41 @@ pub(super) async fn load_profile(pool: &SqlitePool, id: &str) -> Result<StoredPr
 async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     let chat_id = link.chat_id;
     if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? {
-        if state_str(&state, "flow").as_deref() == Some("template_ai")
-            && !parse_command(text).is_some_and(|(cmd, _)| matches!(cmd.as_str(), "stop" | "unlink" | "cancel"))
-        {
-            let percent = super::candidate_jobs::progress(pool, state["job"].as_i64()).await?;
-            return Ok(vec![Reply::text(chat_id, render::template_almost_done(link.locale, percent))]);
+        if state["flow"] == "template_ai" {
+            let command = parse_command(text);
+            let name = command.as_ref().map(|(name, _)| name.as_str());
+            if let Some(id) = state["job"].as_i64() {
+                if name == Some("cancel") {
+                    if super::candidate_jobs::interrupt(pool, id, "cancelled").await? {
+                        repo::clear_state(pool, chat_id).await.map_err(err)?;
+                        return Ok(vec![Reply::text(chat_id, link.locale.pick(
+                            "Reading stopped. Send /start to continue with the questions.",
+                            "خواندن متوقف شد؛ برای ادامه پرسش‌ها /start را بفرستید.",
+                        ))]);
+                    }
+                } else if name.is_none() || name == Some("start") {
+                    if super::candidate_jobs::interrupt(pool, id, "stale").await? {
+                        repo::clear_state(pool, chat_id).await.map_err(err)?;
+                        let mut replies = vec![Reply::text(chat_id, render::template_progress(link.locale, 100, 0, Some("stale")))];
+                        replies.extend(super::registration::continue_after_template(pool, link).await?);
+                        return Ok(replies);
+                    }
+                    if super::candidate_jobs::finished_outcome(pool, id).await?.is_some()
+                        && repo::get_state(pool, chat_id).await.map_err(err)?.as_ref() == Some(&state)
+                    {
+                        return super::registration::continue_after_template(pool, link).await;
+                    }
+                }
+            }
+            if !matches!(name, Some("stop" | "unlink")) {
+                return Ok(vec![Reply::text(chat_id, render::template_busy(link.locale))]);
+            }
         }
     }
     if let Some((cmd, arg)) = parse_command(text) {
         // `/start` mid-registration must not wipe the wizard: it resumes it instead.
         let resuming = cmd == "start" && super::registration::active(pool, chat_id).await.map_err(err)?;
-        if cmd != "cancel" && !resuming {
+        if !matches!(cmd.as_str(), "cancel" | "template") && !resuming {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
         }
         return command(pool, link, &cmd, &arg).await;
@@ -425,9 +462,15 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     // Anything shorter cannot be it, so ordinary messages skip the match and the registry load.
     if text.lines().count() >= 10 {
         let registry = MmRepository::registry(pool).await.map_err(err)?;
-        if matchmaking_core::candidate_template_match(&registry, text).differences() <= matchmaking_core::TEMPLATE_TOLERANCE {
-            repo::clear_state(pool, chat_id).await.map_err(err)?;
+        let comparison = matchmaking_core::candidate_template_match(&registry, text);
+        if comparison.differences() <= matchmaking_core::TEMPLATE_TOLERANCE {
             return super::template::apply(pool, link, text).await;
+        }
+        if comparison.matched >= 10 {
+            return Ok(vec![Reply::text(chat_id, link.locale.pick(
+                "This looks like a profile, but it doesn't fit the template. Please use the template below or answer the questions.",
+                "به نظر می‌رسد پروفایل فرستاده‌اید، اما با قالب جور نیست. لطفاً از قالب زیر استفاده کنید یا به پرسش‌ها پاسخ دهید.",
+            )), Reply::text(chat_id, render::profile_template_text())]);
         }
     }
     if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? {
@@ -455,6 +498,7 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
             super::home::open(pool, link, None).await
         }
         "menu" => super::home::open(pool, link, None).await,
+        "template" => Ok(vec![Reply::text(chat_id, render::profile_template_text())]),
         "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
         "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]),
         "cancel" => {
@@ -1397,6 +1441,12 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
 
     // Self-service registration buttons are pressed before consent exists, so they run before the consent gate.
     if verb == "reg" {
+        if repo::get_state(pool, chat_id).await.map_err(err)?.is_some_and(|state| state["flow"] == "template_ai") {
+            return Ok(vec![toast(&cb.id, loc.pick(
+                "I'm still reading your profile (40%). Please wait. You can send photos.",
+                "هنوز در حال خواندن پروفایل شما هستم (۴۰٪). لطفاً صبر کنید. می‌توانید عکس بفرستید.",
+            ))]);
+        }
         return super::registration::callback(pool, &link, &cb.id, rest, message_id).await;
     }
 
@@ -1472,6 +1522,9 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             if m.profile_a != link.profile_id && m.profile_b != link.profile_id {
                 // Someone pressed a button for a match that is not theirs: refuse without saying anything about it.
                 return Ok(vec![toast(&cb.id, invalid)]);
+            }
+            if crate::mm::match_commands::require_opposite_gender(pool, &m.profile_a, &m.profile_b, loc).await.is_err() {
+                return Ok(vec![toast(&cb.id, unavailable)]);
             }
             let (side, mine, other) = my_side(&m, &link.profile_id);
             if !matchmaking_core::can_record_responses(m.status) {

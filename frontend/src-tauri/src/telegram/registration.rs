@@ -295,6 +295,7 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
                     _ => ask_wizard(pool, link, &regs, wizard, vec![], None).await,
                 }
             }
+            _ if super::candidate_jobs::used_template(pool, &link.profile_id).await? => continue_after_template(pool, link).await,
             _ => begin_wizard(pool, link).await,
         },
         _ => Ok(vec![Reply::text(chat_id, render::registration_closed_text(loc))]),
@@ -592,16 +593,27 @@ pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let queue = sections.first().cloned().unwrap_or_default();
     let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
     let welcome = Reply::text(link.chat_id, render::registration_welcome_text(link.locale));
-    ask_wizard(pool, link, &reg, wizard, vec![welcome], None).await
+    ask_wizard(pool, link, &reg, wizard, vec![welcome, Reply::text(link.chat_id, render::profile_template_text())], None).await
 }
 
 /// Continue the registration wizard after a pasted template filled some answers. The sections skip every field
 /// that is already stored, so the person is asked only what is still missing.
 pub(super) async fn continue_after_template(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
-    let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
-    prefill_username(&mut p.profile, link);
-    let sections = build_sections(&p.profile, &reg, false);
+    let p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    let report = p.profile.completion_report(&reg, &Default::default());
+    let mut required: std::collections::HashSet<_> = report.issues.iter().filter_map(|issue| match issue.field.as_str() {
+        field if field == "photos" || field.starts_with("big5_") => None,
+        "age" => Some("date_of_birth"),
+        "children_count" => Some("has_children"),
+        field => Some(field),
+    }).collect();
+    if p.profile.get("has_children").is_none() && reg.get("children").is_some_and(|field| field.required) {
+        required.insert("children");
+    }
+    let sections: Vec<Vec<String>> = build_sections(&p.profile, &reg, false).into_iter()
+        .map(|section| section.into_iter().filter(|key| required.contains(key.as_str()) && p.profile.get(key).is_none()).collect())
+        .filter(|section: &Vec<String>| !section.is_empty()).collect();
     let queue = sections.first().cloned().unwrap_or_default();
     let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
     ask_wizard(pool, link, &reg, wizard, vec![], None).await

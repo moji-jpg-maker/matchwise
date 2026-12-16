@@ -189,6 +189,20 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
 pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn TelegramApi, store: &PhotoStore) -> Result<FlushStats, String> {
     let mut stats = FlushStats::default();
     for row in repo::due_bot(pool, bot, 20).await.map_err(err)? {
+        if let Some(id) = row.match_id.as_deref() {
+            let pair = crate::mm::match_repo::MatchRepo::get(pool, id).await.map_err(err)?;
+            let allowed = match pair {
+                Some(pair) => crate::mm::match_commands::require_opposite_gender(
+                    pool, &pair.profile_a, &pair.profile_b, matchmaking_core::Locale::En,
+                ).await.is_ok(),
+                None => false,
+            };
+            if !allowed {
+                repo::cancel(pool, row.id, "pair not allowed").await.map_err(err)?;
+                stats.cancelled += 1;
+                continue;
+            }
+        }
         if row.bot == repo::Bot::Staff {
             let Some(chat_id) = row.chat_id else {
                 repo::cancel(pool, row.id, "staff row without a chat").await.map_err(err)?;

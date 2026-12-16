@@ -882,6 +882,14 @@ pub fn labelled_raw(registry: &FieldRegistry, text: &str, key: &str) -> Option<S
     None
 }
 
+pub fn template_filled_lines(registry: &FieldRegistry, text: &str) -> usize {
+    let folded = fold(text);
+    let original: Vec<char> = text.chars().collect();
+    let found = headings(&folded, &label_index(registry));
+    let ignored = ignored_ranges(&folded, &found);
+    (0..found.len()).filter(|&index| heading_value(&folded, &original, &found, index, &ignored).is_some()).count()
+}
+
 pub fn template_intake_note(registry: &FieldRegistry, text: &str) -> String {
     let folded = fold(text);
     let found = headings(&folded, &label_index(registry));

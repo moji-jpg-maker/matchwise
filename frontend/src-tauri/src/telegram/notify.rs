@@ -343,6 +343,7 @@ pub(crate) async fn check_agent_introduction(
         .await
         .map_err(err)?
         .ok_or("Match not found")?;
+    crate::mm::match_commands::require_opposite_gender(pool, &m.profile_a, &m.profile_b, locale).await?;
     if m.hidden || m.hold_reason.is_some() {
         return Err(locale
             .pick(

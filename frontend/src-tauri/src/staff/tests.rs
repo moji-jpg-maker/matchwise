@@ -857,6 +857,7 @@ async fn seed_person(pool: &SqlitePool, id: &str, name: &str) {
         id,
         &[
             ("full_name", Value::Text(name.into()), Provenance::User),
+            ("gender", Value::Text(if id.ends_with('b') || id.starts_with("cand") || name == "B" { "male" } else { "female" }.into()), Provenance::User),
             ("age", Value::Num(30.0), Provenance::User),
             ("city", Value::Text("Shiraz".into()), Provenance::User),
         ],
@@ -1140,6 +1141,15 @@ async fn find_matches_pages_from_the_cache_and_create_match_works() {
         .await
         .unwrap();
     assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+async fn staff_search_explains_missing_gender_in_persian() {
+    let pool = test_pool().await;
+    seed_profile(&pool, "target", &[]).await;
+    let rule = rule_set(&pool).await;
+    let replies = super::find_matches::run(&pool, "target", &rule, 1, Locale::Fa).await;
+    assert!(replies.iter().any(|reply| matches!(reply, Reply::Send { text, .. } if text == "ابتدا جنسیت این فرد را تعیین کنید.")));
 }
 
 #[tokio::test]

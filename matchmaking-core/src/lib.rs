@@ -44,7 +44,7 @@ pub use preferences::{
 pub use search::{condition_to_expr, conditions_to_expr, search, Condition, ConditionOp, RelativeValue, SearchHit};
 pub mod rules;
 pub use rules::{evaluate_pair, evaluate_ruleset_mutual, Direction, MatchOutcome, Rule, RuleKind, RuleResult, RuleScope, RuleSet};
-pub use matching::{evaluate_match, MatchEvaluation};
+pub use matching::{evaluate_match, gender_of, opposite_gender, Gender, MatchEvaluation};
 pub use rule_validation::{validate_ruleset, validate_ruleset_for, RuleIssue};
 pub use scoring::{
     dimension_catalog, resolve_dimension, score_pair, DimStatus, DimensionDef, DimensionScore, Finding, FindingSource, HardConstraints,
@@ -66,7 +66,7 @@ pub use ai::{
 };
 pub use extract_rules::{
     candidate_template_match, extract_with_rules, labelled_field_count, labelled_raw, siblings_in, template_intake_note, RuleExtraction, TemplateMatch,
-    CANDIDATE_TEMPLATE, TEMPLATE_TOLERANCE,
+    template_filled_lines, CANDIDATE_TEMPLATE, TEMPLATE_TOLERANCE,
 };
 pub use export::{header as export_header, to_csv as rows_to_csv, ExportRow, RANKING_MINIMUM};
 pub use ranking::{classify as classify_outcome, compare, ComparisonRow, OrderingResult, Progress, RankingComparison};

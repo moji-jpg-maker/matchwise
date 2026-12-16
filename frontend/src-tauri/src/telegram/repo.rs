@@ -372,6 +372,7 @@ pub async fn clear_state(pool: &SqlitePool, chat_id: i64) -> Result<(), sqlx::Er
 struct AlbumUse {
     replied: bool,
     noted: bool,
+    template_read: bool,
     /// The acknowledgment message the album's first kept photo was answered with, so later photos join it.
     ack_message_id: Option<i64>,
 }
@@ -419,6 +420,10 @@ pub fn first_of_album(chat_id: i64, media_group_id: Option<&str>) -> bool {
 /// not use up the line the rest of the album should still leave.
 pub fn first_kept_of_album(chat_id: i64, media_group_id: Option<&str>) -> bool {
     spend_album(chat_id, media_group_id, |use_| &mut use_.noted)
+}
+
+pub(super) fn first_template_of_album(chat_id: i64, media_group_id: Option<&str>) -> bool {
+    spend_album(chat_id, media_group_id, |album| &mut album.template_read)
 }
 
 /// Remember the acknowledgment message an album was answered with. Later photos of the same album read it back and

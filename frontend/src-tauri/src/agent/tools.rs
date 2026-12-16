@@ -294,6 +294,10 @@ pub async fn execute(
             Ok(json!({"suggestion_id":id,"accepted":true}))
         }
         "find_matches" => {
+            let profile = MmRepository::get_profile(pool, target).await.map_err(|error| error.to_string())?.ok_or("Profile not found")?;
+            if matchmaking_core::gender_of(&profile.profile).is_none() {
+                return Ok(json!({"candidates":[],"blocked":"gender_missing"}));
+            }
             let rule_id = action.string("rule_set_id");
             let scored = crate::mm::rules_commands::score_candidates(pool, target, rule_id).await?;
             let mut matches: Vec<(String, Option<f64>)> = scored

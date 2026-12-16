@@ -643,6 +643,9 @@ pub async fn score_breakdown(pool: &SqlitePool, profile_id: &str, rule_set_id: &
     let Ok(config) = ScoringConfigRepo::effective_for_rule_set(pool, rule_set_id).await else {
         return failed(loc, "config");
     };
+    if let Err(error) = crate::mm::match_commands::require_opposite_gender(pool, profile_id, candidate_id, loc).await {
+        return esc(&error);
+    }
     match compute_scorecard(pool, &set, &config.definition, profile_id, candidate_id, &std::collections::BTreeMap::new()).await {
         Ok(card) => {
             let mut text = format!("<b>{}</b>\n", esc(loc.pick("Score breakdown", "جزئیات امتیاز")));

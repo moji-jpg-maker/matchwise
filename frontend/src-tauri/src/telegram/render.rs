@@ -2,19 +2,30 @@
 
 use matchmaking_core::{display_entry_in, display_value_in, localize_digits, FieldRegistry, IntroCard, Locale, MatchStatus, Profile, Provenance};
 
-pub(super) fn template_progress(locale: Locale, percent: u8) -> String {
+pub(super) fn template_progress(locale: Locale, percent: u8, count: usize, outcome: Option<&str>) -> String {
+    let digits = |number: usize| localize_digits(locale, &number.to_string());
     let cells = usize::from(percent.min(100)).div_ceil(10);
-    let title = if percent == 100 {
-        locale.pick("Profile read.", "خواندن پروفایل انجام شد.")
-    } else {
-        locale.pick("Reading your profile…", "در حال خواندن پروفایل شما…")
-    };
-    format!("{title}\n{}{} {}%", "▓".repeat(cells), "░".repeat(10 - cells), localize_digits(locale, &percent.to_string()))
+    let bar = format!("{}{} {}%", "▓".repeat(cells), "░".repeat(10 - cells), digits(percent.into()));
+    if let Some(outcome) = outcome {
+        let result = if outcome == "ok" {
+            format!("{} {} {}", locale.pick("✅ Profile read:", "✅ خواندن پروفایل تمام شد:"), digits(count), locale.pick("fields filled.", "مورد پر شد."))
+        } else {
+            locale.pick("⚠️ Some of your profile could not be read automatically. I'll ask for the remaining details.", "⚠️ بخشی از پروفایل خودکار خوانده نشد. موارد باقی‌مانده را می‌پرسم.").into()
+        };
+        return format!("{result}\n{bar}\n{}", locale.pick("If no question arrives, send /start.", "اگر پرسشی نیامد، /start را بفرستید."));
+    }
+    let mark = |ready| if ready { "✅" } else { "⏳" };
+    format!("✅ {}\n✅ {} ({})\n{} {}\n{} {}\n{bar}\n{}",
+        locale.pick("Profile received", "پروفایل دریافت شد"),
+        locale.pick("Read template", "خواندن قالب"),
+        locale.pick(&format!("{} fields", digits(count)), &format!("{} مورد", digits(count))),
+        mark(percent >= 90), locale.pick("Fill remaining details", "تکمیل موارد باقی‌مانده"),
+        mark(percent >= 95), locale.pick("Check what's missing", "بررسی موارد ناقص"),
+        locale.pick("Please wait. I'll only ask what's missing. You can send photos while you wait.", "لطفاً تا پایان صبر کنید؛ بعد فقط موارد ناقص را می‌پرسم. در این مدت می‌توانید عکس بفرستید."))
 }
 
-pub(super) fn template_almost_done(locale: Locale, percent: u8) -> String {
-    format!("{} ({}%)", locale.pick("Almost done. Please wait a moment.", "تقریباً تمام شده؛ لطفاً کمی صبر کنید."),
-        localize_digits(locale, &percent.to_string()))
+pub(super) fn template_busy(locale: Locale) -> &'static str {
+    locale.pick("I'm still reading your profile (40%). Please wait. I'll only ask what's missing. This message wasn't saved. You can send photos while you wait.", "هنوز در حال خواندن پروفایل شما هستم (۴۰٪). لطفاً تا پایان صبر کنید؛ بعد فقط موارد ناقص را می‌پرسم. این پیام ذخیره نشد. در این مدت می‌توانید عکس بفرستید.")
 }
 
 pub(super) fn template_review_notice(locale: Locale) -> &'static str {
@@ -116,10 +127,22 @@ pub fn registration_challenge_button(locale: Locale) -> &'static str {
 pub fn registration_welcome_text(locale: Locale) -> String {
     locale
         .pick(
-            "Let's build your profile.\nIf your profile is not complete, we will not introduce anyone to you.",
-            "بیایید پروفایل شما را بسازیم.\nاگر پروفایلت کامل نباشه کسی را به شما معرفی نمی‌کنیم.",
+            "<b>Let's build your profile.</b>\nYou have two options:\n1. <b>Send your full profile:</b> Copy the template in the next message, fill it in, and send it as one message. The template is in Persian; keep the labels and write your answers after each colon. Send photos in any order, before or after your profile, one at a time or together.\n2. <b>Answer questions:</b> Answer the questions one at a time and send photos whenever you like.\nIf you send a full profile, I'll only ask for missing details.\nIf your profile is incomplete, we won't introduce anyone to you.",
+            "<b>بیایید پروفایل شما را بسازیم.</b>\nدو راه دارید:\n۱. <b>ارسال پروفایل کامل:</b> قالب پیام بعدی را کپی کنید، پر کنید و در یک پیام بفرستید. عکس‌هایتان را هم به هر ترتیبی بفرستید؛ قبل یا بعد از پروفایل، تکی یا چندتایی.\n۲. <b>پاسخ به پرسش‌ها:</b> به پرسش‌هایی که در ادامه می‌آید یکی‌یکی پاسخ دهید و هر وقت خواستید عکس بفرستید.\nاگر پروفایل کامل بفرستید، فقط مواردی را می‌پرسم که در آن نیامده است.\nاگر پروفایلتان کامل نباشد کسی را به شما معرفی نمی‌کنیم.",
         )
         .to_string()
+}
+
+pub fn profile_template_text() -> String {
+    let mut lines: Vec<_> = matchmaking_core::CANDIDATE_TEMPLATE.iter().enumerate().map(|(index, label)| {
+        match index {
+            0 => format!("🌷{label} :"),
+            20 => format!("🌸{label}:"),
+            _ => format!("🌷{label}:"),
+        }
+    }).collect();
+    lines.push("🌷عکس من 👇".into());
+    lines.join("\n")
 }
 
 pub fn registration_complete_text(locale: Locale) -> String {
@@ -147,8 +170,8 @@ pub fn wizard_paused_text(locale: Locale) -> String {
 
 pub fn registration_photo_prompt(locale: Locale, has_photo: bool) -> String {
     let base = locale.pick(
-        "Please send at least one photo of yourself.",
-        "حداقل یک عکس از خودتان بفرستید.",
+        "Please send at least one photo of yourself. You can send several photos together.",
+        "حداقل یک عکس از خودتان بفرستید. می‌توانید چند عکس را با هم بفرستید.",
     );
     if has_photo {
         format!("{base}\n{}", locale.pick("Tap Continue when you are done.", "وقتی تمام شد «ادامه» را بزنید."))
@@ -454,6 +477,7 @@ pub fn help_text(locale: Locale) -> String {
     match locale {
         Locale::En => "<b>How this works</b>\n\
      Your matchmaker uses this chat to keep your profile complete and to introduce you to people who may suit you.\n\n\
+     /template - copy the profile template\n\
      /profile - see what is saved about you\n\
      /edit - complete or change your profile\n\
      /preferences - what you are looking for\n\
@@ -468,6 +492,7 @@ pub fn help_text(locale: Locale) -> String {
             .to_string(),
         Locale::Fa => "<b>این ربات چطور کار می‌کند</b>\n\
      مشاور شما از این گفتگو برای کامل نگه داشتن پروفایل شما و معرفی افرادی که ممکن است با شما سازگار باشند استفاده می‌کند.\n\n\
+     /template - دریافت قالب پروفایل\n\
      /profile - دیدن اطلاعات ذخیره‌شده درباره شما\n\
      /edit - تکمیل یا ویرایش پروفایل\n\
      /preferences - آنچه به دنبال آن هستید\n\

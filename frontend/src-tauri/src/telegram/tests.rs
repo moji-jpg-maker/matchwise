@@ -31,6 +31,9 @@ fn txt(s: &str) -> Value {
 
 async fn make_profile(pool: &SqlitePool, id: &str, fields: &[(&str, Value)]) {
     let mut p = Profile::new(id);
+    if matches!(id, "pa" | "pb") {
+        p.set("gender", txt(if id == "pa" { "female" } else { "male" }), Provenance::Matchmaker);
+    }
     for (k, v) in fields {
         p.set(k, v.clone(), Provenance::Matchmaker);
     }
@@ -325,6 +328,26 @@ async fn propose(pool: &SqlitePool, id: &str) {
 
 async fn outbox(pool: &SqlitePool, profile: &str) -> Vec<repo::OutboxRow> {
     repo::outbox_for_profile(pool, profile, 50).await.unwrap().into_iter().rev().collect()
+}
+
+#[tokio::test]
+async fn gender_edit_blocks_replies_and_cancels_queued_introductions() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[("full_name", txt("Sara"))]).await;
+    make_profile(&pool, "pb", &[("full_name", txt("Ali"))]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    let id = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &id).await;
+    let mut edited = MmRepository::get_profile(&pool, "pb").await.unwrap().unwrap().profile;
+    assert!(edited.set("gender", txt("female"), Provenance::Matchmaker));
+    MmRepository::update_profile_data(&pool, &edited).await.unwrap();
+    assert!(texts(&press(&pool, 100, &format!("intro:y:{id}")).await).contains("no longer available"));
+    assert!(crate::mm::match_commands::set_response_inner(&pool, &id, "a", Interest::Interested, Locale::En).await.is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let stats = flush_outbox(&pool, &MockApi::default(), &PhotoStore::new(dir.path().to_path_buf())).await.unwrap();
+    assert_eq!(stats.cancelled, 2);
+    assert_eq!(stats.sent, 0);
 }
 
 #[tokio::test]
@@ -2677,7 +2700,12 @@ async fn registration_through_consent_in(pool: &SqlitePool, chat: i64, lang: &st
     let nonce = challenge_nonce(&r);
     press(pool, chat, &format!("reg:human:{nonce}")).await;
     let r = press(pool, chat, "reg:consent:y").await;
-    assert!(texts(&r).contains("Let's build your profile") || texts(&r).contains("پروفایل"), "{}", texts(&r));
+    let rendered = texts(&r);
+    let option = if lang == "fa" { "پاسخ به پرسش‌ها" } else { "Answer questions:" };
+    let welcome = rendered.find(option).expect("welcome offers the wizard");
+    let template = rendered.find(&super::render::profile_template_text()).expect("welcome supplies the template");
+    assert!(welcome < template);
+    assert!(rendered[..template].contains(if lang == "fa" { "ارسال پروفایل کامل" } else { "Send your full profile:" }));
     profile
 }
 
@@ -3177,12 +3205,13 @@ async fn consent_sends_the_welcome_separately_then_the_first_question() {
             _ => None,
         })
         .collect();
-    assert_eq!(sends.len(), 2, "welcome and question are separate messages: {sends:?}");
-    assert_eq!(sends[0], "بیایید پروفایل شما را بسازیم.\nاگر پروفایلت کامل نباشه کسی را به شما معرفی نمی‌کنیم.");
-    assert!(sends[1].contains("نام و نام خانوادگی"), "{}", sends[1]);
-    assert!(!sends[1].contains("گام"), "there is no step header: {}", sends[1]);
-    assert!(!sends[1].contains("فقط مشاورتان"), "there is no sensitive note: {}", sends[1]);
-    assert!(!sends[1].contains('%'), "no percentage: {}", sends[1]);
+    assert_eq!(sends.len(), 3, "welcome, template, and question are separate: {sends:?}");
+    assert!(sends[0].contains("ارسال پروفایل کامل") && sends[0].contains("پاسخ به پرسش‌ها"));
+    assert_eq!(sends[1], super::render::profile_template_text());
+    assert!(sends[2].contains("نام و نام خانوادگی"), "{}", sends[2]);
+    assert!(!sends[2].contains("گام"), "there is no step header: {}", sends[2]);
+    assert!(!sends[2].contains("فقط مشاورتان"), "there is no sensitive note: {}", sends[2]);
+    assert!(!sends[2].contains('%'), "no percentage: {}", sends[2]);
     let kb = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"قبلی"), "{labels:?}");
@@ -3489,7 +3518,7 @@ async fn a_pasted_template_fills_the_fields_and_the_wizard_asks_only_the_rest() 
 }
 
 #[tokio::test]
-async fn a_template_with_five_differences_is_treated_as_an_ordinary_message() {
+async fn a_template_with_five_differences_prompts_for_the_template() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
     link(&pool, "p1", 100).await;
@@ -3498,11 +3527,43 @@ async fn a_template_with_five_differences_is_treated_as_an_ordinary_message() {
     let damaged = lines.iter().skip(5).copied().collect::<Vec<_>>().join("\n");
     let r = say(&pool, 100, &damaged).await;
     let text = texts(&r);
-    assert!(text.contains("I have passed your message to your matchmaker"), "{text}");
-    assert!(!text.contains("Profile received"), "{text}");
+    assert!(text.contains("doesn't fit the template"), "{text}");
+    assert!(text.contains(&super::render::profile_template_text()), "{text}");
+    assert!(inbox(&pool, "p1").await.is_empty());
     let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(stored.profile.get("full_name"), Some(&txt("Sara")));
     assert!(stored.profile.get("siblings_count").is_none(), "nothing was written from the damaged template");
+}
+
+#[tokio::test]
+async fn blank_template_round_trips_without_saving() {
+    let pool = test_pool().await;
+    let profile_id = registration_through_consent(&pool, 100).await;
+    let template = super::render::profile_template_text();
+    let registry = MmRepository::registry(&pool).await.unwrap();
+    assert_eq!(matchmaking_core::candidate_template_match(&registry, &template).differences(), 0);
+    assert_eq!(matchmaking_core::template_filled_lines(&registry, &template), 0);
+    assert!(matchmaking_core::template_filled_lines(&registry, &candidate_template_text()) > 0);
+    assert!(texts(&say(&pool, 100, "/template").await).contains(&template));
+    assert!(texts(&say(&pool, 100, &template).await).contains("The template was empty"));
+    assert!(!super::candidate_jobs::used_template(&pool, &profile_id).await.unwrap());
+    assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["current"], "full_name");
+}
+
+#[tokio::test]
+async fn template_caption_keeps_photo_and_profile_answers() {
+    for group in [None, Some("template-caption-album")] {
+        let pool = test_pool().await;
+        let profile_id = registration_through_consent(&pool, 100).await;
+        let mut update = photo(100, "template-caption-photo", group);
+        update.message.as_mut().unwrap().caption = Some(candidate_template_text());
+        let replies = handle_update(&pool, update).await.unwrap();
+        assert!(replies.iter().any(|reply| matches!(reply, Reply::PhotoAck { .. })));
+        assert!(texts(&replies).contains("Profile received"));
+        assert_eq!(photo_rows(&pool, &profile_id).await.len(), 1);
+        let stored = MmRepository::get_profile(&pool, &profile_id).await.unwrap().unwrap();
+        assert_eq!(stored.profile.get("full_name"), Some(&txt("مهسا قویمی")));
+    }
 }
 
 struct TemplateModel(&'static str);
@@ -3525,7 +3586,7 @@ async fn template_jobs_resume_the_wizard_under_auto_suggest_and_model_failures()
     use matchmaking_core::autonomy::{AutonomyPolicy, Level, Step, StepMode};
     use super::{candidate_jobs, status::StatusPump};
 
-    for outcome in ["auto", "suggest", "error", "timeout"] {
+    for outcome in ["auto", "suggest", "error", "timeout", "exhausted", "stale", "cancelled"] {
         let pool = test_pool().await;
         save_config(&pool, &AiConfig { provider: "ollama".into(), model: "scripted".into(),
             base_url: "http://localhost:11434".into(), local_include_sensitive: false }).await.unwrap();
@@ -3541,21 +3602,52 @@ async fn template_jobs_resume_the_wizard_under_auto_suggest_and_model_failures()
             _ => None,
         }).expect("initial template progress");
         assert!(initial.contains("۱۵%") && initial.contains("▓"), "{initial}");
-        assert!(texts(&say(&pool, 100, "هنوز منتظرم").await).contains("۱۵%"));
+        assert_eq!(replies.len(), 1);
+        assert!(texts(&say(&pool, 100, "هنوز منتظرم").await).contains("۴۰٪"));
+        assert!(texts(&say(&pool, 100, &candidate_template_text()).await).contains("۴۰٪"));
+        assert!(texts(&press(&pool, 100, "reg:photo:done").await).contains("۴۰٪"));
+        assert!(inbox(&pool, &profile_id).await.is_empty());
+        let photo_replies = handle_update(&pool, photo(100, "during-extraction", None)).await.unwrap();
+        assert!(photo_replies.iter().any(|reply| matches!(reply, Reply::PhotoAck { .. })));
+        assert_eq!(photo_rows(&pool, &profile_id).await.len(), 1);
         candidate_jobs::start(&pool, job_id, Some(44)).await.unwrap();
+        if matches!(outcome, "stale" | "cancelled") {
+            if outcome == "stale" {
+                sqlx::query("UPDATE mm_candidate_jobs SET updated_at=datetime('now','-181 seconds') WHERE id=?")
+                    .bind(job_id).execute(&pool).await.unwrap();
+                assert!(texts(&say(&pool, 100, "هنوز منتظرم").await).contains("خودکار خوانده نشد"));
+            } else {
+                assert!(texts(&say(&pool, 100, "/cancel").await).contains("خواندن متوقف شد"));
+                say(&pool, 100, "/start").await;
+            }
+            let recorded: String = sqlx::query_scalar("SELECT outcome FROM mm_candidate_jobs WHERE id=?")
+                .bind(job_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(recorded, outcome);
+            assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["current"], "gender");
+            continue;
+        }
+        if outcome == "exhausted" {
+            sqlx::query("UPDATE mm_candidate_jobs SET attempts=2 WHERE id=?")
+                .bind(job_id).execute(&pool).await.unwrap();
+        }
         sqlx::query("UPDATE mm_candidate_jobs SET status='running' WHERE id=?")
             .bind(job_id).execute(&pool).await.unwrap();
         candidate_jobs::recover(&pool).await.unwrap();
 
         let api = Arc::new(MockApi::default());
         let pump = StatusPump::manual(pool.clone(), api.clone(), repo::Bot::Candidate);
-        let model = TemplateModel(outcome);
+        let model = TemplateModel(if outcome == "exhausted" { "timeout" } else { outcome });
         let session = Session { backend: &model, provider: "ollama".into(), model: "scripted".into(),
             mode: Mode { is_cloud: false, include_sensitive: false }, locale: Locale::Fa, agent_config: None };
         let deadline = if outcome == "timeout" { Duration::from_secs(1) } else { Duration::from_secs(30) };
         assert!(candidate_jobs::run_next(&pool, api.as_ref(), &pump, Some(&session), deadline).await.unwrap());
         pump.process_at(std::time::Instant::now()).await;
-        assert!(api.edits.lock().unwrap().iter().any(|(_, id, text)| *id == 44 && text.contains("۱۰۰%")));
+        let expected = match outcome { "auto" => "ok", "timeout" => "timeout", "exhausted" => "exhausted", _ => "failed" };
+        let recorded: String = sqlx::query_scalar("SELECT outcome FROM mm_candidate_jobs WHERE id=?")
+            .bind(job_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(recorded, expected);
+        let final_line = if expected == "ok" { "خواندن پروفایل تمام شد" } else { "خودکار خوانده نشد" };
+        assert!(api.edits.lock().unwrap().iter().any(|(_, id, text)| *id == 44 && text.contains("۱۰۰%") && text.contains(final_line)));
         let state = repo::get_state(&pool, 100).await.unwrap().unwrap();
         let profile = MmRepository::get_profile(&pool, &profile_id).await.unwrap().unwrap().profile;
         assert_eq!(profile.get("city"), Some(&txt("تهران")));
@@ -3573,7 +3665,8 @@ async fn template_jobs_resume_the_wizard_under_auto_suggest_and_model_failures()
         }
         let inbox_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_telegram_messages")
             .fetch_one(&pool).await.unwrap();
-        assert_eq!(inbox_count, 0);
+        assert_eq!(inbox_count, 1, "only the photo went into the inbox");
+        assert!(!state["sections"].to_string().contains("partner_"));
     }
 }
 

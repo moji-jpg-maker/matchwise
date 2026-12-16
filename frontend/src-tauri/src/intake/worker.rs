@@ -267,7 +267,7 @@ pub(crate) async fn process_row_with(
             _ => String::new(),
         };
         let locale = receipt_locale(deps, row).await;
-        let (text, keyboard) = receipt::created_text(
+        let (mut text, keyboard) = receipt::created_text(
             locale,
             &profile_id,
             &name,
@@ -276,6 +276,9 @@ pub(crate) async fn process_row_with(
             saved_photos,
             duplicate,
         );
+        if matchmaking_core::gender_of(&stored.profile).is_none() {
+            text.push_str(locale.pick("\n⚠ Gender unknown — matching is unavailable until it is set.", "\n⚠ جنسیت نامشخص — تا تعیین آن تطبیق داده نمی‌شود"));
+        }
         edit_receipt(deps, row, &text, Some(&keyboard), true).await;
     }
     Ok(())

@@ -574,10 +574,10 @@ async fn registration_setup() -> (SqlitePool, String) {
 }
 
 /// Every required top-level field that applies (no children, no Big Five) in registry order.
-fn registration_answers() -> Vec<(&'static str, Value)> {
+fn registration_answers(gender: &str) -> Vec<(&'static str, Value)> {
     vec![
         ("full_name", Value::Text("Sara Karimi".into())),
-        ("gender", Value::Text("female".into())),
+        ("gender", Value::Text(gender.into())),
         ("date_of_birth", Value::Text("1995-01-01".into())),
         ("province", Value::Text("Fars".into())),
         ("city", Value::Text("Shiraz".into())),
@@ -620,7 +620,7 @@ async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
         .bind(format!("photo-{chat}")).bind(&profile_id).bind(telegram_repo::now_str()).execute(pool).await.unwrap();
 
     let registry = MmRepository::registry(pool).await.unwrap();
-    for (key, value) in registration_answers() {
+    for (key, value) in registration_answers(if chat == 100 { "female" } else { "male" }) {
         // Each test chat needs its own phone: a shared one would raise the phone-duplicate flag, and the engine
         // never pairs two flagged profiles, so the scripted match would never be created.
         let value = if key == "phone" {

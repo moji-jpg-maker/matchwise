@@ -209,6 +209,7 @@ pub async fn mm_evaluate_match(
     let b = MmRepository::get_profile(pool, &profile_b).await.map_err(err)?.ok_or("Second profile not found")?;
     let a_prefs = MmRepository::get_preferences(pool, &profile_a).await.map_err(err)?;
     let b_prefs = MmRepository::get_preferences(pool, &profile_b).await.map_err(err)?;
+    super::match_commands::check_pair_gender(&a.profile, &b.profile, Locale::Fa)?;
     evaluate_match(&set, &a.profile, &b.profile, &a_prefs, &b_prefs)
 }
 
@@ -242,6 +243,7 @@ pub async fn mm_score_pair(
     let b_prefs = MmRepository::get_preferences(pool, &profile_b).await.map_err(err)?;
     let config = ScoringConfigRepo::config_for_rule_set(pool, &rule_set_id).await.map_err(err)?;
     let locale = Locale::parse_or_default(locale.as_deref().unwrap_or_default());
+    super::match_commands::check_pair_gender(&a.profile, &b.profile, locale)?;
     let mut scorecard = score_pair(&set, &config, &a.profile, &b.profile, &a_prefs, &b_prefs)?;
     let registry = MmRepository::registry(pool).await.map_err(err)?;
     let texts = |prefs: &[matchmaking_core::Preference]| -> std::collections::BTreeMap<String, String> {
@@ -358,6 +360,9 @@ pub async fn score_candidates(
     let (_, set, _) = MmRepository::get_rule_set(pool, rule_set_id, None).await.map_err(err)?.ok_or("Rule set not found")?;
     let config = ScoringConfigRepo::effective_for_rule_set(pool, rule_set_id).await.map_err(err)?;
     let me = MmRepository::get_profile(pool, profile_id).await.map_err(err)?.ok_or("Profile not found")?;
+    if matchmaking_core::gender_of(&me.profile).is_none() {
+        return Err(super::match_commands::gender_missing_text(Locale::En).into());
+    }
     let all = MmRepository::list_profiles(pool, false).await.map_err(err)?;
     let prefs = MmRepository::all_preferences(pool).await.map_err(err)?;
     let big5 = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
@@ -367,7 +372,7 @@ pub async fn score_candidates(
     let my_prefs = prefs.get(profile_id).unwrap_or(&none);
 
     let mut out = vec![];
-    for cand in all.iter().filter(|c| c.profile.id != profile_id && !duplicates.contains(&c.profile.id)) {
+    for cand in all.iter().filter(|c| c.profile.id != profile_id && !duplicates.contains(&c.profile.id) && matchmaking_core::opposite_gender(&me.profile, &c.profile)) {
         let cand_prefs = prefs.get(&cand.profile.id).unwrap_or(&none);
         let card = score_pair(&set, &config.definition, &me.profile, &cand.profile, my_prefs, cand_prefs)?;
         let mut blocking: Vec<String> = card.hard_constraints.violations.iter().map(describe).collect();

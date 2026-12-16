@@ -267,6 +267,24 @@ async fn scorecard_json(
     serde_json::to_value(compute_scorecard(pool, set, config, a_id, b_id, weights).await?).map_err(err)
 }
 
+pub(crate) fn gender_missing_text(locale: Locale) -> &'static str {
+    locale.pick("Set this person's gender first.", "ابتدا جنسیت این فرد را تعیین کنید.")
+}
+
+pub(crate) fn check_pair_gender(first: &matchmaking_core::Profile, second: &matchmaking_core::Profile, locale: Locale) -> Result<(), String> {
+    if matchmaking_core::opposite_gender(first, second) {
+        Ok(())
+    } else {
+        Err(locale.pick("Only a woman–man pair can be matched", "فقط زوج زن و مرد را می‌توان تطبیق داد").into())
+    }
+}
+
+pub(crate) async fn require_opposite_gender(pool: &SqlitePool, first: &str, second: &str, locale: Locale) -> Result<(), String> {
+    let first = MmRepository::get_profile(pool, first).await.map_err(err)?.ok_or("Profile not found")?;
+    let second = MmRepository::get_profile(pool, second).await.map_err(err)?.ok_or("Profile not found")?;
+    check_pair_gender(&first.profile, &second.profile, locale)
+}
+
 async fn require_match(pool: &SqlitePool, id: &str, locale: Locale) -> Result<MatchRow, String> {
     MatchRepo::get(pool, id).await.map_err(err)?.ok_or_else(|| locale.pick("Match not found", "تطبیق پیدا نشد").to_string())
 }
@@ -323,6 +341,7 @@ pub(crate) async fn create_match_as(
     if profile_a == profile_b {
         return Err(locale_of(&locale).pick("A match needs two different people", "تطبیق به دو نفر متفاوت نیاز دارد").into());
     }
+    require_opposite_gender(pool, profile_a, profile_b, language).await?;
     if let Some(existing) = MatchRepo::find_by_pair(pool, &profile_a, &profile_b).await.map_err(err)? {
         return Ok(existing.id);
     }
@@ -523,6 +542,9 @@ pub(crate) async fn check_transition_as(
 ) -> Result<(MatchRow, matchmaking_core::TransitionPlan), String> {
     let m = require_match(pool, id, locale).await?;
     let snap = MatchRepo::latest_snapshot(pool, id).await.map_err(err)?;
+    if !matches!(to, MatchStatus::Rejected | MatchStatus::Declined | MatchStatus::Stopped | MatchStatus::Closed) {
+        require_opposite_gender(pool, &m.profile_a, &m.profile_b, locale).await?;
+    }
     let mut eligible = eligible_of(&snap.map(|s| s.scorecard));
     if actor.is_agent() {
         for profile_id in [&m.profile_a, &m.profile_b] {
@@ -569,6 +591,7 @@ pub(crate) async fn undo_transition(pool: &SqlitePool, event_id: i64, locale: Lo
 /// follow the same rules and trigger the same notifications. Returns the status before and after.
 pub(crate) async fn set_response_inner(pool: &SqlitePool, id: &str, side: &str, response: Interest, locale: Locale) -> Result<(MatchStatus, MatchStatus), String> {
     let m = require_match(pool, id, locale).await?;
+    require_opposite_gender(pool, &m.profile_a, &m.profile_b, locale).await?;
     if !can_record_responses(m.status) {
         return Err(locale
             .pick(

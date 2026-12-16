@@ -13,6 +13,34 @@ const BEFORE: &str = "2026-01-01T00:00:00+00:00";
 const AT: &str = "2026-01-02T00:00:00+00:00";
 const AFTER: &str = "2026-01-03T00:00:00+00:00";
 
+#[tokio::test]
+async fn gender_filters_search_and_cannot_be_overridden() {
+    use super::match_commands::{check_transition_as, create_match_as};
+    use super::rules_commands::score_candidates;
+    use matchmaking_core::{autonomy::Actor, Locale, TransitionRequest};
+
+    let pool = test_pool().await;
+    profile(&pool, "source", 30.0).await;
+    profile(&pool, "other-source", 30.0).await;
+    profile(&pool, "candidate", 30.0).await;
+    MmRepository::insert_profile(&pool, &Profile::new("unknown")).await.unwrap();
+    let rule = rule_set(&pool).await;
+    let scored = score_candidates(&pool, "source", &rule).await.unwrap();
+    assert_eq!(scored.candidates.iter().map(|candidate| candidate.summary.id.as_str()).collect::<Vec<_>>(), ["candidate"]);
+    assert_eq!(score_candidates(&pool, "unknown", &rule).await.err().unwrap(), "Set this person's gender first.");
+    for actor in [Actor::Matchmaker, Actor::Agent { run_id: 1 }, Actor::System] {
+        assert!(create_match_as(&pool, "source", "other-source", &rule, None, Locale::En, actor).await.is_err());
+    }
+
+    let id = MatchRepo::create(&pool, "source", "other-source", None, &rule, 1, None, None,
+        MatchStatus::Recommended, &json!({"eligible": false})).await.unwrap();
+    let request = TransitionRequest { override_reason: Some("Manual exception".into()), ..Default::default() };
+    assert_eq!(check_transition_as(&pool, Actor::Matchmaker, &id, MatchStatus::Approved, &request, Locale::En)
+        .await.err().unwrap(), "Only a woman–man pair can be matched");
+    assert!(check_transition_as(&pool, Actor::Matchmaker, &id, MatchStatus::Rejected, &Default::default(), Locale::En)
+        .await.is_ok());
+}
+
 async fn test_pool() -> SqlitePool {
     let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
     sqlx::query("PRAGMA foreign_keys = ON").execute(&pool).await.unwrap();
@@ -23,6 +51,8 @@ async fn test_pool() -> SqlitePool {
 
 async fn profile(pool: &SqlitePool, id: &str, age: f64) {
     let mut person = Profile::new(id);
+    let gender = if id.ends_with("source") { "female" } else { "male" };
+    person.set("gender", matchmaking_core::Value::Text(gender.into()), Provenance::Matchmaker);
     person.set("age", Value::Num(age), Provenance::Matchmaker);
     MmRepository::insert_profile(pool, &person).await.unwrap();
 }

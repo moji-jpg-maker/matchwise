@@ -194,6 +194,8 @@ fn session(backend: &ScriptedLlmBackend) -> Session<'_> {
 
 fn profile(id: &str) -> Profile {
     let mut profile = Profile::new(id);
+    let gender = if matches!(id, "target" | "intake") { "female" } else { "male" };
+    profile.set("gender", Value::Text(gender.into()), Provenance::Matchmaker);
     profile.set("age", Value::Num(30.0), Provenance::Matchmaker);
     profile.set("city", Value::Text("Shiraz".into()), Provenance::Matchmaker);
     profile
@@ -5539,6 +5541,22 @@ async fn find_matches_skips_flagged_duplicates() {
         .collect();
     assert!(!ids.contains(&"candidate"), "a flagged duplicate is never offered: {ids:?}");
     assert!(ids.contains(&"edited"), "an unflagged profile is still offered: {ids:?}");
+}
+
+#[tokio::test]
+async fn find_matches_reports_unknown_gender_without_error() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let mut target = profile("target");
+    target.fields.remove("gender");
+    MmRepository::update_profile_data(&pool, &target).await.unwrap();
+    let backend = ScriptedLlmBackend::new(vec![]);
+    let session = session(&backend);
+    let action: Action = serde_json::from_value(call("find_matches", json!({"rule_set_id":rules}))).unwrap();
+    let observation = crate::agent::tools::execute(
+        &pool, &session, "target", matchmaking_core::autonomy::Actor::agent_deterministic(), &action,
+    ).await.unwrap();
+    assert_eq!(observation, json!({"candidates":[],"blocked":"gender_missing"}));
 }
 
 #[tokio::test]

@@ -408,3 +408,9 @@ and `pr:delok` erases photos, queue rows and matches the same way.
 2. On staging, claim one forwarded profile through the invite link and confirm the review step.
 3. Self-register with a duplicate phone and check the flag in `/intake`/Inbox.
 4. Request deletion, resolve it from the staff bot, and confirm the farewell arrives.
+
+## Phase 7: template intake and pair eligibility
+
+Candidates can copy the Persian profile template from the welcome messages or use `/template`, answer the wizard directly, and send photos at any point. Template intake saves rule results first and reports the outcome of background extraction before the wizard asks for remaining required details. A stale or cancelled job keeps the answers already saved.
+
+Matching requires one woman and one man with recognized gender values on their profiles. The app checks this at search, scoring, creation, forward transitions, interest replies, introduction and delivery. Terminal transitions remain available for existing records.

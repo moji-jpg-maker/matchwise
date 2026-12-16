@@ -440,3 +440,4 @@ $env:RUST_LOG="debug"; ./clean_run_windows.bat
 
 **Whisper Integration**:
 - [frontend/src-tauri/src/whisper_engine/whisper_engine.rs](frontend/src-tauri/src/whisper_engine/whisper_engine.rs) - Whisper model management and transcription
+- Require a woman–man pair in candidate search, pair scoring, match creation, forward transitions, interest replies, agent introductions and match outbox delivery; never via rule set or prompt.

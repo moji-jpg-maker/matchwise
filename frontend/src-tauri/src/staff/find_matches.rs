@@ -102,6 +102,8 @@ pub async fn start(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Local
 pub async fn run(pool: &SqlitePool, profile_id: &str, rule_set_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let (candidates, _total) = match find_matches_with_total(pool, profile_id, rule_set_id, Some(50), false).await {
         Ok(result) => result,
+        Err(error) if error == crate::mm::match_commands::gender_missing_text(Locale::En) =>
+            return vec![Reply::text(chat_id, crate::mm::match_commands::gender_missing_text(loc))],
         Err(error) => return vec![Reply::text(chat_id, failed(loc, &error))],
     };
     let cache = FindCache { profile_id: profile_id.to_string(), rule_set_id: rule_set_id.to_string(), candidates };

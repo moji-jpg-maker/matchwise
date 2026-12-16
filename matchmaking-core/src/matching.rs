@@ -9,6 +9,55 @@ use crate::profile::Profile;
 use crate::rules::{evaluate_ruleset_mutual, MatchOutcome, RuleSet};
 use serde::Serialize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gender {
+    Male,
+    Female,
+}
+
+pub fn gender_of(profile: &Profile) -> Option<Gender> {
+    match profile.get("gender") {
+        Some(crate::Value::Text(value)) if value == "male" => Some(Gender::Male),
+        Some(crate::Value::Text(value)) if value == "female" => Some(Gender::Female),
+        _ => None,
+    }
+}
+
+pub fn opposite_gender(first: &Profile, second: &Profile) -> bool {
+    matches!((gender_of(first), gender_of(second)),
+        (Some(Gender::Male), Some(Gender::Female)) | (Some(Gender::Female), Some(Gender::Male)))
+}
+
+#[cfg(test)]
+mod gender_tests {
+    use super::*;
+    use crate::{Provenance, Value};
+
+    #[test]
+    fn only_recognized_opposite_genders_pair() {
+        let profile = |value: Option<Value>| {
+            let mut profile = Profile::new("person");
+            if let Some(value) = value {
+                profile.set("gender", value, Provenance::User);
+            }
+            profile
+        };
+        let male = profile(Some(Value::Text("male".into())));
+        let female = profile(Some(Value::Text("female".into())));
+        assert_eq!(gender_of(&male), Some(Gender::Male));
+        assert_eq!(gender_of(&female), Some(Gender::Female));
+        assert!(opposite_gender(&male, &female));
+        assert!(opposite_gender(&female, &male));
+        assert!(!opposite_gender(&male, &male));
+        assert!(!opposite_gender(&female, &female));
+        for invalid in [None, Some(Value::Text("Male".into())), Some(Value::Bool(true))] {
+            let invalid = profile(invalid);
+            assert_eq!(gender_of(&invalid), None);
+            assert!(!opposite_gender(&female, &invalid));
+        }
+    }
+}
+
 impl MatchEvaluation {
     pub fn localize(&mut self, locale: crate::locale::Locale) {
         self.rules.localize(locale);
