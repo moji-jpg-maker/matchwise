@@ -2,6 +2,26 @@
 
 use matchmaking_core::{display_entry_in, display_value_in, localize_digits, FieldRegistry, IntroCard, Locale, MatchStatus, Profile, Provenance};
 
+pub(super) fn template_progress(locale: Locale, percent: u8) -> String {
+    let cells = usize::from(percent.min(100)).div_ceil(10);
+    let title = if percent == 100 {
+        locale.pick("Profile read.", "خواندن پروفایل انجام شد.")
+    } else {
+        locale.pick("Reading your profile…", "در حال خواندن پروفایل شما…")
+    };
+    format!("{title}\n{}{} {}%", "▓".repeat(cells), "░".repeat(10 - cells), localize_digits(locale, &percent.to_string()))
+}
+
+pub(super) fn template_almost_done(locale: Locale, percent: u8) -> String {
+    format!("{} ({}%)", locale.pick("Almost done. Please wait a moment.", "تقریباً تمام شده؛ لطفاً کمی صبر کنید."),
+        localize_digits(locale, &percent.to_string()))
+}
+
+pub(super) fn template_review_notice(locale: Locale) -> &'static str {
+    locale.pick("\nSome answers were read automatically. You can edit them.\n",
+        "\nبعضی پاسخ‌ها به‌طور خودکار خوانده شده‌اند. می‌توانید آن‌ها را ویرایش کنید.\n")
+}
+
 pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }

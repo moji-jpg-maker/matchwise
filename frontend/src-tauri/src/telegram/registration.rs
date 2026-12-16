@@ -514,6 +514,12 @@ struct Wizard {
     rev: String,
 }
 
+pub(super) fn template_targets(profile: &Profile, reg: &FieldRegistry) -> Vec<String> {
+    build_sections(profile, reg, false).into_iter().flatten()
+        .filter(|key| should_ask(profile, key) && crate::ai::service::llm_eligible(reg, key))
+        .collect()
+}
+
 impl Wizard {
     fn from_state(st: &Json) -> Wizard {
         let flow = state_str(st, "flow").unwrap_or_else(|| "register".to_string());
@@ -1051,6 +1057,9 @@ async fn review(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard:
     let report = p.profile.completion_report(reg, &ctx);
     let missing: std::collections::BTreeSet<&str> = report.issues.iter().map(|i| i.field.as_str()).collect();
     let mut text = String::from(render::review_text(loc));
+    if super::candidate_jobs::used_template(pool, &link.profile_id).await? {
+        text.push_str(render::template_review_notice(loc));
+    }
     for (index, fields) in wizard.sections.iter().enumerate() {
         if fields.is_empty() {
             continue;

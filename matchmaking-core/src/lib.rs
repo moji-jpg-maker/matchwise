@@ -65,7 +65,7 @@ pub use ai::{
     FieldSuggestion, PairAnalysis, PreferenceSuggestion, SuggestionSource,
 };
 pub use extract_rules::{
-    candidate_template_match, extract_with_rules, labelled_field_count, labelled_raw, siblings_in, RuleExtraction, TemplateMatch,
+    candidate_template_match, extract_with_rules, labelled_field_count, labelled_raw, siblings_in, template_intake_note, RuleExtraction, TemplateMatch,
     CANDIDATE_TEMPLATE, TEMPLATE_TOLERANCE,
 };
 pub use export::{header as export_header, to_csv as rows_to_csv, ExportRow, RANKING_MINIMUM};

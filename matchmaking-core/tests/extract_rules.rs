@@ -59,6 +59,10 @@ fn siblings_are_summed_not_concatenated() {
     assert_eq!(value("تعداد خواهر و برادر: ۲ خواهر و ۱ برادر", "siblings_count"), num(3.0));
     assert_eq!(value("number of siblings: 2 sisters and 1 brother", "siblings_count"), num(3.0));
     assert_eq!(value("siblings count: 4", "siblings_count"), num(4.0));
+    assert_eq!(value("تعداد خواهر و برادر: دو تا آبجی و یه داداش", "siblings_count"), num(3.0));
+    assert_eq!(value("تعداد خواهر و برادر: ی کاکا و ۲ دده", "siblings_count"), num(3.0));
+    assert_eq!(value("تعداد خواهر و برادر: کاکا ۲ تا و دده ۱ تا", "siblings_count"), num(3.0));
+    assert_eq!(value("تعداد خواهر و برادر: ندارم", "siblings_count"), num(0.0));
 }
 
 #[test]
@@ -321,6 +325,31 @@ fn value_matches(want: &serde_json::Value, got: &serde_json::Value) -> bool {
         (Some(a), Some(b)) => (a - b).abs() < 1e-6,
         _ => false,
     }
+}
+
+#[test]
+fn candidate_export_keeps_answers_with_their_own_labels() {
+    let sample: Sample = serde_json::from_str(include_str!("fixtures/extraction/fa-candidate-template-export.json")).unwrap();
+    let reg = default_registry();
+    let profile = Profile::new("export");
+    let fields = |text: &str| extract_with_rules(&reg, text, None, &profile).suggestions.into_iter()
+        .map(|suggestion| (suggestion.field, serde_json::to_value(suggestion.value).unwrap()))
+        .collect::<BTreeMap<_, _>>();
+    let extracted = fields(&sample.text);
+    for (key, value) in sample.expected {
+        assert_eq!(extracted.get(&key), Some(&value), "{key}");
+    }
+    for field in ["employment_status", "occupation", "children_count", "has_children"] {
+        assert!(!extracted.contains_key(field), "{extracted:?}");
+    }
+    let inline = fields("استان و شهر محل سکونت: استان فارس، شیراز");
+    assert_eq!(inline["province"], "فارس");
+    assert_eq!(inline["city"], "شیراز");
+    for negation in ["ندارم", "استفاده ندارم", "استفاده نمی‌کنم", "نمی‌کشم"] {
+        let text = format!("میزان استفاده از سیگار: {negation}");
+        assert_eq!(fields(&text)["smoking"], "never");
+    }
+    assert!(fields("تعداد فرزند: [اگر ۲ فرزند دارید، بنویسید]").is_empty());
 }
 
 #[test]

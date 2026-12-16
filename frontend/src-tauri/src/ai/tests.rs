@@ -149,6 +149,24 @@ const GOOD: &str = r#"{"suggestions":[{"field":"smoking","value":"never","eviden
 /// What the slim prompt asks for: a bare map of the requested fields.
 const SLIM: &str = r#"{"fields":{"occupation":{"value":"Nurse","evidence":"I work as a nurse"}}}"#;
 
+#[tokio::test]
+async fn template_prompt_excludes_contact_lines_and_targets_only_missing_fields() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[("full_name", txt("مهسا")), ("city", txt("شیراز")),
+        ("phone", txt("+989121234567")), ("telegram_username", txt("private_handle"))]).await;
+    let reg = MmRepository::registry(&pool).await.unwrap();
+    let note = matchmaking_core::template_intake_note(&reg, "نام و نام خانوادگی: مهسا\nشماره خط اصلی من: ۰۹۱۲۱۲۳۴۵۶۷\nشماره تلگرام من:\n۰۹۳۵۱۲۳۴۵۶۷\nآی دی من در تلگرام: @private_handle\nشهر: شیراز");
+    let model = Mock::with(vec![r#"{"fields":{"gender":{"value":"female","evidence":"مهسا"}}}"#]);
+    let view = service::extract_profile(&pool, Some(&session(&model, false, true)), "p1", Some(&note),
+        Some(vec!["gender".into(), "city".into(), "phone".into(), "telegram_username".into()]), true).await.unwrap();
+    assert_eq!(view.asked_fields, ["gender"]);
+    let prompt = model.first_user();
+    assert!(prompt.contains("مهسا"), "{prompt}");
+    for secret in ["۰۹۱۲۱۲۳۴۵۶۷", "۰۹۳۵۱۲۳۴۵۶۷", "+989121234567", "private_handle", "شماره خط اصلی", "شماره تلگرام", "آی دی من"] {
+        assert!(!prompt.contains(secret), "{secret} was sent");
+    }
+}
+
 const SLIM_WITH_PREFERENCES: &str = r#"{"fields":{"occupation":{"value":"Nurse","evidence":"I work as a nurse"}},
  "preferences":[{"field":"smoking","op":"in","value":["never"],"strength":"deal_breaker","evidence":"does not smoke"}],
  "missing":["education"],"questions":["What is your education level?"]}"#;
@@ -1544,7 +1562,7 @@ async fn rules_ai_asks_the_model_only_for_what_the_rules_left_open() {
     let m = Mock::with(vec![SLIM]);
     let events = Mutex::new(Vec::new());
     let sink = |p: service::Progress| {
-        events.lock().unwrap().push((p.mode, p.suggestions.len()));
+        events.lock().unwrap().push((p.mode, p.suggestions.len(), p.chunk));
     };
     let view = service::extract_profile_in_mode(
         &pool,
@@ -1568,8 +1586,7 @@ async fn rules_ai_asks_the_model_only_for_what_the_rules_left_open() {
     assert_eq!((view.mode, view.rule_count, view.ai_count, view.llm_status.as_str()), (ExtractionMode::RulesAi, 1, 1, "ok"));
 
     let ev = events.lock().unwrap();
-    assert_eq!(ev.len(), 1, "the rule pass reports once");
-    assert_eq!(ev[0], (ExtractionMode::RulesAi, 1));
+    assert_eq!(*ev, [(ExtractionMode::RulesAi, 1, None), (ExtractionMode::RulesAi, 0, Some((1, 1)))]);
 }
 
 /// A provider error in `Rules + AI` keeps the rule suggestions and reports the failure honestly.

@@ -762,6 +762,13 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
         }
         return id.is_some();
     }
+    if let Reply::CandidateJobStatus { chat_id, job_id, text } = reply {
+        let message_id = api.send_message(*chat_id, text, None).await.ok();
+        if let Err(error) = super::candidate_jobs::start(pool, *job_id, message_id).await {
+            log::warn!("could not start candidate template job: {error}");
+        }
+        return message_id.is_some();
+    }
     if let Reply::Ephemeral { chat_id, text, delete_after_secs } = reply {
         let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
         return match api.send_message(*chat_id, &text, None).await {
@@ -1013,6 +1020,12 @@ impl TelegramRuntime {
         }
         let cancel = CancellationToken::new();
         let store = PhotoStore::new(photos_dir);
+        let mut pump = self.pump.clone();
+        if bot == repo::Bot::Candidate && pump.is_none() {
+            let candidate_pump = super::status::StatusPump::spawn(pool.clone(), api.clone(), bot, cancel.clone());
+            super::candidate_jobs::spawn(pool.clone(), api.clone(), candidate_pump.clone(), cancel.clone());
+            pump = Some(candidate_pump);
+        }
         let ctx = Ctx {
             status: self.status.clone(),
             admin_chat_id,
@@ -1020,7 +1033,7 @@ impl TelegramRuntime {
             store: store.clone(),
             bot,
             staff: self.staff.clone(),
-            pump: self.pump.clone(),
+            pump,
             jobs: self.jobs.clone(),
         };
         let poll = tokio::spawn(poll_loop(pool.clone(), api.clone(), store.clone(), cancel.clone(), ctx, run));

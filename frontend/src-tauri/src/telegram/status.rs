@@ -87,6 +87,16 @@ pub struct StatusPump {
 }
 
 impl StatusPump {
+    pub(super) fn reset_chat(&self, chat_id: i64) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.entries.remove(&StatusKey::Chat(chat_id));
+        }
+    }
+
+    pub(super) fn replace_chat(&self, chat_id: i64, message_id: i64, text: String) {
+        self.reset_chat(chat_id);
+        self.seed(StatusKey::Chat(chat_id), chat_id, message_id, text);
+    }
     /// Build a pump without starting its background runner. Tests drive it with [`StatusPump::process_at`].
     pub fn manual(pool: SqlitePool, api: Arc<dyn TelegramApi>, bot: Bot) -> StatusPump {
         StatusPump {
@@ -332,6 +342,11 @@ impl StatusPump {
                 if let Err(error) = crate::staff::jobs::set_message_id(&self.inner.pool, *id, message_id).await {
                     log::debug!("could not store a job status message id: {error}");
                 }
+            }
+            StatusKey::Chat(chat_id) if self.inner.bot == Bot::Candidate => {
+                let _ = sqlx::query("UPDATE mm_candidate_jobs SET message_id=? WHERE id=(
+                    SELECT id FROM mm_candidate_jobs WHERE chat_id=? ORDER BY id DESC LIMIT 1)")
+                    .bind(message_id).bind(chat_id).execute(&self.inner.pool).await;
             }
             StatusKey::Chat(_) => {}
         }

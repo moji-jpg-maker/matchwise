@@ -186,6 +186,7 @@ pub enum Reply {
     /// The one status message for a durable staff job. Sent once and its id stored on the job (`job_id`), then edited
     /// in place as the job advances. A repeat press re-shows this same message instead of starting a second job.
     JobStatus { chat_id: i64, job_id: i64, text: String, keyboard: Option<Keyboard> },
+    CandidateJobStatus { chat_id: i64, job_id: i64, text: String },
     /// A short-lived message (a revealed value) the worker records and a sweeper deletes after the delay.
     Ephemeral { chat_id: i64, text: String, delete_after_secs: i64 },
 }

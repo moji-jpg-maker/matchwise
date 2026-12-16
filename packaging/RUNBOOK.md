@@ -89,3 +89,19 @@ name = "Boss"
   stands in as an owner named `admin` (a deprecation warning is reported).
 - `matchwise doctor --deep` checks the staff token (`getMe`, and that it differs from the candidate bot's) and sends
   a test message to each owner through the staff bot.
+# Reset the live data
+
+On a standard systemd install, this stops Matchwise, makes a private backup under
+`/var/backups/matchwise`, and provisions an empty database and photo directory.
+It preserves the encryption key and existing cloud consent. If provisioning or
+the health check fails, it restores the previous data.
+
+From the checkout, build the helper against the SQLCipher archive from a Matchwise
+release build. Run these commands on the server or copy the helper and reset script
+there first:
+
+```sh
+sqlcipher=$(find target/release/build/libsqlite3-sys -name libsqlcipher.a -print -quit)
+cc -Wall -Wextra packaging/reset-consent.c "$sqlcipher" -lcrypto -ldl -lpthread -lm -o target/release/reset-consent
+sudo bash packaging/reset-data.sh "$PWD/target/release/reset-consent"
+```

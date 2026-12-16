@@ -638,6 +638,7 @@ async fn daemon(options: Options) -> i32 {
         crate::telegram::repo::Bot::Candidate,
         cancel.clone(),
     );
+    crate::telegram::candidate_jobs::spawn(pool.clone(), candidate_api.clone(), candidate_pump.clone(), cancel.clone());
     // The staff bot is enabled only when its token resolves. Its own reload handle shares the running config.
     let staff = match config.telegram_staff_token(&env) {
         Ok(Some(staff_token)) => {

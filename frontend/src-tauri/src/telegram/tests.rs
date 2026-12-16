@@ -3445,6 +3445,25 @@ async fn sibling_free_text_is_stored_as_a_number_and_keeps_the_wording() {
     assert!(texts(&r).contains("شغل پدر"), "the next question follows: {}", texts(&r));
 }
 
+#[test]
+fn sibling_typed_parser_accepts_spoken_and_regional_words() {
+    let registry = matchmaking_core::default_registry();
+    let def = registry.get("siblings_count").unwrap();
+    for (answer, expected) in [
+        ("دو تا آبجی و یه داداش", 3.0),
+        ("ی خواهر و ۲ برادر", 3.0),
+        ("۲ کاکا و ی دده", 3.0),
+        ("کاکا ۲ تا و دده ۱ تا", 3.0),
+        ("کاکاها ۲ نفر، دده‌ها ۱ نفر", 3.0),
+        ("خواهر ۲ نفر، برادر ۱ نفر", 3.0),
+        ("تک‌فرزند", 0.0),
+        ("بدون خواهر و برادر", 0.0),
+    ] {
+        assert_eq!(super::fields::parse_typed(def, answer), Some(Value::Num(expected)), "{answer}");
+    }
+    assert_eq!(super::fields::parse_typed(def, "کاکا و دده"), None);
+}
+
 #[tokio::test]
 async fn a_pasted_template_fills_the_fields_and_the_wizard_asks_only_the_rest() {
     let pool = test_pool().await;
@@ -3484,6 +3503,96 @@ async fn a_template_with_five_differences_is_treated_as_an_ordinary_message() {
     let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(stored.profile.get("full_name"), Some(&txt("Sara")));
     assert!(stored.profile.get("siblings_count").is_none(), "nothing was written from the damaged template");
+}
+
+struct TemplateModel(&'static str);
+
+#[async_trait]
+impl crate::ai::backend::LlmBackend for TemplateModel {
+    async fn complete(&self, _system: &str, _user: &str, _json: bool) -> Result<String, crate::ai::backend::AiError> {
+        match self.0 {
+            "timeout" => std::future::pending().await,
+            "error" => Err(crate::ai::backend::AiError::Server("scripted failure".into())),
+            _ => Ok(r#"{"fields":{"gender":{"value":"female","evidence":"مهسا"},"city":{"value":"شیراز","evidence":"تهران"}}}"#.into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn template_jobs_resume_the_wizard_under_auto_suggest_and_model_failures() {
+    use crate::ai::{service::Session, settings::{save_config, AiConfig, Mode}};
+    use crate::mm::autonomy_repo::AutonomyRepo;
+    use matchmaking_core::autonomy::{AutonomyPolicy, Level, Step, StepMode};
+    use super::{candidate_jobs, status::StatusPump};
+
+    for outcome in ["auto", "suggest", "error", "timeout"] {
+        let pool = test_pool().await;
+        save_config(&pool, &AiConfig { provider: "ollama".into(), model: "scripted".into(),
+            base_url: "http://localhost:11434".into(), local_include_sensitive: false }).await.unwrap();
+        let mut policy = AutonomyPolicy::preset(Level::L4Autonomous);
+        if outcome == "suggest" {
+            policy.steps.insert(Step::AcceptExtraction, StepMode::Suggest);
+        }
+        AutonomyRepo::save_policy(&pool, &policy).await.unwrap();
+        let profile_id = registration_through_consent_in(&pool, 100, "fa").await;
+        let replies = say(&pool, 100, &candidate_template_text()).await;
+        let (job_id, initial) = replies.iter().find_map(|reply| match reply {
+            Reply::CandidateJobStatus { job_id, text, .. } => Some((*job_id, text)),
+            _ => None,
+        }).expect("initial template progress");
+        assert!(initial.contains("۱۵%") && initial.contains("▓"), "{initial}");
+        assert!(texts(&say(&pool, 100, "هنوز منتظرم").await).contains("۱۵%"));
+        candidate_jobs::start(&pool, job_id, Some(44)).await.unwrap();
+        sqlx::query("UPDATE mm_candidate_jobs SET status='running' WHERE id=?")
+            .bind(job_id).execute(&pool).await.unwrap();
+        candidate_jobs::recover(&pool).await.unwrap();
+
+        let api = Arc::new(MockApi::default());
+        let pump = StatusPump::manual(pool.clone(), api.clone(), repo::Bot::Candidate);
+        let model = TemplateModel(outcome);
+        let session = Session { backend: &model, provider: "ollama".into(), model: "scripted".into(),
+            mode: Mode { is_cloud: false, include_sensitive: false }, locale: Locale::Fa, agent_config: None };
+        let deadline = if outcome == "timeout" { Duration::from_secs(1) } else { Duration::from_secs(30) };
+        assert!(candidate_jobs::run_next(&pool, api.as_ref(), &pump, Some(&session), deadline).await.unwrap());
+        pump.process_at(std::time::Instant::now()).await;
+        assert!(api.edits.lock().unwrap().iter().any(|(_, id, text)| *id == 44 && text.contains("۱۰۰%")));
+        let state = repo::get_state(&pool, 100).await.unwrap().unwrap();
+        let profile = MmRepository::get_profile(&pool, &profile_id).await.unwrap().unwrap().profile;
+        assert_eq!(profile.get("city"), Some(&txt("تهران")));
+        if outcome == "auto" {
+            assert_eq!(profile.get("gender"), Some(&txt("female")));
+            assert_eq!(profile.fields["gender"].source, Provenance::AiInferred);
+            assert_eq!(state["current"], "birth_province");
+        } else {
+            assert_eq!(profile.get("gender"), None, "{outcome}");
+            assert_eq!(state["current"], "gender", "{outcome}");
+        }
+        if outcome == "suggest" {
+            assert!(crate::ai::repo::pending_suggestions(&pool, &profile_id).await.unwrap()
+                .iter().any(|suggestion| suggestion.field == "gender"));
+        }
+        let inbox_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_telegram_messages")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(inbox_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn answering_zero_children_skips_child_details() {
+    let pool = test_pool().await;
+    let profile_id = registration_through_consent(&pool, 100).await;
+    for (key, value) in required_answers() {
+        if key == "has_children" {
+            break;
+        }
+        answer(&pool, 100, key, value).await;
+    }
+    let reply = texts(&say(&pool, 100, "0").await);
+    assert!(!reply.contains("Children (details)"), "{reply}");
+    assert!(reply.contains("Accepts a partner's children"), "{reply}");
+    let profile = MmRepository::get_profile(&pool, &profile_id).await.unwrap().unwrap().profile;
+    assert_eq!(profile.get("has_children"), Some(&Value::Bool(false)));
+    assert_eq!(profile.get("children_count"), Some(&Value::Num(0.0)));
 }
 
 #[tokio::test]

@@ -315,6 +315,9 @@ pub async fn ai_extract_profile(
     let mode = ExtractionMode::parse(extraction_mode.as_deref())?;
     let with_preferences = with_preferences.unwrap_or(false);
     let progress = |p: service::Progress| {
+        if p.chunk.is_some() {
+            return;
+        }
         let _ = app.emit(
             "ai-extraction-rules-ready",
             json!({ "profile_id": profile_id, "run_id": p.run_id, "mode": p.mode, "suggestions": p.suggestions }),

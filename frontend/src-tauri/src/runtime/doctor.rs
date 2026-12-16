@@ -332,19 +332,23 @@ async fn check_database(
             .flatten()
             .map(|(_, source)| source)
             .unwrap_or("none");
+        use matchmaking_core::autonomy::{AiGate, Step, StepMode};
+        let template_warn = matches!(crate::mm::autonomy::ai_gate(&pool).await, Ok(AiGate::Open))
+            && (policy.paused || policy.mode_of(Step::AcceptExtraction) != StepMode::Auto);
         Ok((format!(
             "{} opens; {migrations} migrations; policy v{} level {:?}{}",
             path.display(),
             policy.version,
             policy.level,
             if policy.paused { " (paused)" } else { "" }
-        ), overrides, key_source))
+        ), overrides, key_source, template_warn))
     }
     .await;
     let _ = pool.close().await;
 
     match result {
-        Ok((detail, overrides, key_source)) => vec![
+        Ok((detail, overrides, key_source, template_warn)) => {
+            let mut checks = vec![
             Check {
             name: "database",
             status: Status::Ok,
@@ -359,7 +363,16 @@ async fn check_database(
                     key_source
                 ),
             },
-        ],
+            ];
+            if template_warn {
+                checks.push(Check {
+                    name: "candidate template AI",
+                    status: Status::Warn,
+                    detail: "AI is enabled but AcceptExtraction is not automatic; candidates will still be asked to fill suggested answers.".into(),
+                });
+            }
+            checks
+        }
         Err(detail) => vec![Check {
             name: "database",
             status: Status::Fail,

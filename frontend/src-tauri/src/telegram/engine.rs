@@ -405,6 +405,14 @@ pub(super) async fn load_profile(pool: &SqlitePool, id: &str) -> Result<StoredPr
 
 async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     let chat_id = link.chat_id;
+    if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? {
+        if state_str(&state, "flow").as_deref() == Some("template_ai")
+            && !parse_command(text).is_some_and(|(cmd, _)| matches!(cmd.as_str(), "stop" | "unlink" | "cancel"))
+        {
+            let percent = super::candidate_jobs::progress(pool, state["job"].as_i64()).await?;
+            return Ok(vec![Reply::text(chat_id, render::template_almost_done(link.locale, percent))]);
+        }
+    }
     if let Some((cmd, arg)) = parse_command(text) {
         // `/start` mid-registration must not wipe the wizard: it resumes it instead.
         let resuming = cmd == "start" && super::registration::active(pool, chat_id).await.map_err(err)?;
@@ -1094,6 +1102,9 @@ pub(super) fn derive_after_save(profile: &mut Profile, key: &str) {
             if matches!(profile.get("has_children"), Some(Value::Bool(false))) {
                 profile.set("children_count", Value::Num(0.0), Provenance::User);
             }
+        }
+        "children_count" if matches!(profile.get("children_count"), Some(Value::Num(n)) if *n == 0.0) => {
+            profile.set("has_children", Value::Bool(false), Provenance::User);
         }
         _ => {}
     }

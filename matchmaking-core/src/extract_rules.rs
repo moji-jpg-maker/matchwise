@@ -329,47 +329,135 @@ fn first_number(s: &str) -> Option<f64> {
     }
 }
 
-/// «۲ خواهر و ۱ برادر» is three siblings, not twenty-one. Every sibling noun immediately preceded by a
-/// number adds that number; with no such pair the first number is the count.
-fn siblings_total(s: &str) -> Option<f64> {
-    const NOUNS: &[&str] = &["خواهر", "برادر", "sister", "brother"];
-    let mut total: u32 = 0;
-    let mut seen: Vec<usize> = vec![];
-    let mut found = false;
-    for noun in NOUNS {
-        for (b, _) in s.match_indices(noun) {
-            let prefix = s[..b].trim_end();
-            let trailing = prefix.chars().rev().take_while(|c| digit_value(*c).is_some()).count();
-            let digits: String = prefix.chars().skip(prefix.chars().count() - trailing).filter_map(digit_value).collect();
-            if digits.is_empty() || trailing > 2 {
-                continue;
-            }
-            let Ok(n) = digits.parse::<u32>() else { continue };
-            let byte_start = prefix.char_indices().nth(prefix.chars().count() - trailing).map(|(b, _)| b).unwrap_or(prefix.len());
-            if seen.contains(&byte_start) {
-                continue;
-            }
-            seen.push(byte_start);
-            total += n;
-            found = true;
-        }
-    }
-    if found {
-        Some(total as f64)
-    } else {
-        first_number(s)
-    }
+/// Tokenize a sibling answer after applying the same Persian/Arabic letter and digit normalization as
+/// extraction. ZWNJ, punctuation and whitespace become token boundaries, so «دده‌ها» and «دده ها» agree.
+fn sibling_tokens(text: &str) -> Vec<String> {
+    let folded: String = fold(text).into_iter().collect();
+    folded
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
-/// The number of siblings a free-text answer names. A count anywhere in the text wins, so «۲ خواهر دارم و برادر
-/// ندارم» is two, not zero; only when there is no count does a "no siblings" word mean zero.
+/// A count as digits or as a common spoken/written number. «ی» is deliberately accepted as one: it is a
+/// frequent colloquial shortening of «یه» in candidate messages.
+fn sibling_word_number(word: &str) -> Option<u32> {
+    if word.chars().all(|c| c.is_ascii_digit()) {
+        return word.parse::<u32>().ok();
+    }
+    const WORDS: &[(&str, u32)] = &[
+        ("صفر", 0), ("zero", 0),
+        ("ی", 1), ("یه", 1), ("یک", 1), ("یکی", 1), ("یکدونه", 1), ("one", 1),
+        ("دو", 2), ("دوتا", 2), ("two", 2),
+        ("سه", 3), ("سهتا", 3), ("three", 3),
+        ("چهار", 4), ("چار", 4), ("four", 4),
+        ("پنج", 5), ("five", 5),
+        ("شش", 6), ("شیش", 6), ("six", 6),
+        ("هفت", 7), ("seven", 7),
+        ("هشت", 8), ("eight", 8),
+        // «نه» is intentionally not mapped to nine: in sibling answers it is also a common negation
+        // («نه خواهر، نه برادر»), and treating that as 18 would be a particularly bad false positive.
+        ("nine", 9),
+        ("ده", 10), ("ten", 10),
+        ("یازده", 11), ("eleven", 11),
+        ("دوازده", 12), ("twelve", 12),
+        ("سیزده", 13), ("thirteen", 13),
+        ("چهارده", 14), ("پانزده", 15), ("پونزده", 15), ("fifteen", 15),
+        ("شانزده", 16), ("شونزده", 16), ("sixteen", 16),
+        ("هفده", 17), ("seventeen", 17),
+        ("هجده", 18), ("eighteen", 18),
+        ("نوزده", 19), ("nineteen", 19),
+        ("بیست", 20), ("twenty", 20),
+    ];
+    WORDS.iter().find_map(|(candidate, value)| (*candidate == word).then_some(*value))
+}
+
+/// Match standard and colloquial sibling nouns, including the regional «کاکا» and «دده» forms.
+fn is_sibling_noun(word: &str) -> bool {
+    const NOUNS: &[&str] = &["خواهر", "برادر", "آبجی", "داداش", "کاکا", "دده", "sister", "brother", "sibling"];
+    if NOUNS.contains(&word) {
+        return true;
+    }
+    // Informal Persian plurals/possessives and English plurals: خواهرها، خواهرا، آبجیا، داداشم، کاکاها، sisters…
+    const SUFFIXES: &[&str] = &["هاشون", "هاشان", "های", "ها", "ان", "ای", "ا", "ام", "ات", "اش", "مون", "مان", "م", "ش", "s"];
+    SUFFIXES.iter().any(|suffix| word.strip_suffix(suffix).is_some_and(|stem| NOUNS.contains(&stem)))
+}
+
+fn is_sibling_count_unit(word: &str) -> bool {
+    matches!(word, "تا" | "نفر" | "نفره" | "عدد" | "دونه" | "دانه" | "تن" | "ها" | "های" | "ان" | "ای" | "ا" | "ام" | "م" | "ش" | "s")
+}
+
+fn sibling_total_from_tokens(tokens: &[String]) -> Option<f64> {
+    let numbers: Vec<(usize, u32)> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, token)| sibling_word_number(token).map(|number| (index, number)))
+        .collect();
+    let nouns: Vec<usize> = tokens.iter().enumerate().filter_map(|(index, token)| is_sibling_noun(token).then_some(index)).collect();
+
+    // Pair each count with its nearest sibling noun. This supports both «۲ خواهر» and «خواهر ۲ نفر»,
+    // while not reusing one count for both nouns in «۲ خواهر و برادر».
+    let mut candidates: Vec<(usize, usize, usize, u32)> = Vec::new();
+    for (number_index, number) in &numbers {
+        for noun_index in &nouns {
+            let distance = number_index.abs_diff(*noun_index);
+            if distance == 0 || distance > 3 {
+                continue;
+            }
+            let start = (*number_index).min(*noun_index);
+            let end = (*number_index).max(*noun_index);
+            if tokens[start + 1..end].iter().all(|token| is_sibling_count_unit(token)) {
+                candidates.push((distance, *number_index, *noun_index, *number));
+            }
+        }
+    }
+    candidates.sort_unstable_by_key(|(distance, number_index, noun_index, _)| (*distance, *number_index, *noun_index));
+
+    let mut used_numbers = BTreeSet::new();
+    let mut used_nouns = BTreeSet::new();
+    let mut total = 0_u32;
+    for (_, number_index, noun_index, number) in candidates {
+        if !used_numbers.contains(&number_index) && !used_nouns.contains(&noun_index) {
+            used_numbers.insert(number_index);
+            used_nouns.insert(noun_index);
+            total = total.saturating_add(number);
+        }
+    }
+    if !used_numbers.is_empty() {
+        return Some(total as f64);
+    }
+
+    // A bare answer such as «۴» or «سه» is still a valid count.
+    numbers.first().map(|(_, number)| *number as f64)
+}
+
+fn siblings_total(text: &str) -> Option<f64> {
+    sibling_total_from_tokens(&sibling_tokens(text))
+}
+
+fn contains_words(tokens: &[String], phrase: &[&str]) -> bool {
+    tokens.windows(phrase.len()).any(|window| window.iter().zip(phrase).all(|(got, expected)| got.as_str() == *expected))
+}
+
+/// The number of siblings a free-text answer names. Explicit counts take precedence over a zero phrase, so
+/// «۲ خواهر دارم و برادر ندارم» is two. Recognizes colloquial numbers/nouns and clear only-child/no-sibling answers.
 pub fn siblings_in(text: &str) -> Option<f64> {
-    if let Some(total) = siblings_total(text) {
+    let tokens = sibling_tokens(text);
+    if let Some(total) = sibling_total_from_tokens(&tokens) {
         return Some(total);
     }
-    let lowered = text.trim().to_lowercase();
-    const NONE: &[&str] = &["ندارم", "ندارد", "هیچ", "تک فرزند", "none", "no siblings"];
-    if NONE.iter().any(|word| lowered.contains(word)) {
+    const ZERO_PHRASES: &[&[&str]] = &[
+        &["ندارم"], &["ندارد"], &["نداریم"], &["نداره"], &["نداشتم"], &["هیچ"],
+        &["تک", "فرزند"], &["تک", "فرزندم"], &["تک", "فرزندش"], &["تنها", "فرزند"], &["تنها", "بچه"], &["فرزند", "یگانه"], &["یگانه", "فرزند"],
+        &["بدون", "خواهر"], &["بدون", "برادر"], &["بدون", "خواهر", "و", "برادر"], &["بی", "خواهر"], &["بی", "برادر"],
+        &["نه", "خواهر", "و", "نه", "برادر"], &["نه", "خواهر", "نه", "برادر"],
+        &["none"], &["no", "siblings"], &["no", "sister"], &["no", "sisters"], &["no", "brother"], &["no", "brothers"],
+        &["only", "child"], &["single", "child"], &["without", "siblings"],
+    ];
+    if ZERO_PHRASES.iter().any(|phrase| contains_words(&tokens, phrase)) {
         return Some(0.0);
     }
     None
@@ -657,6 +745,12 @@ fn value_from_label(def: &FieldDef, raw: &str) -> Option<Value> {
     if v.is_empty() {
         return None;
     }
+    if def.key == "smoking" {
+        let normalized = v.replace('\u{200c}', "").replace("نمی ", "نمی");
+        if matches!(normalized.as_str(), "ندارم" | "استفاده ندارم" | "استفاده نمیکنم" | "نمیکشم") {
+            return Some(Value::Text("never".into()));
+        }
+    }
     match &def.kind {
         FieldKind::Number => {
             let mut n = if def.key == "siblings_count" { siblings_in(v) } else { first_number(v) }?;
@@ -786,6 +880,19 @@ pub fn labelled_raw(registry: &FieldRegistry, text: &str, key: &str) -> Option<S
         }
     }
     None
+}
+
+pub fn template_intake_note(registry: &FieldRegistry, text: &str) -> String {
+    let folded = fold(text);
+    let found = headings(&folded, &label_index(registry));
+    let mut keep = vec![true; folded.len()];
+    for (index, heading) in found.iter().enumerate() {
+        if heading.fields.iter().any(|field| matches!(field.as_str(), "phone" | "telegram_phone" | "telegram_username")) {
+            let end = next_heading_line(&found, index, folded.len());
+            keep[heading.start..end].fill(false);
+        }
+    }
+    text.chars().zip(keep).filter_map(|(ch, keep)| keep.then_some(ch)).collect()
 }
 
 /// A date of birth written in a form, as ISO Gregorian. Jalali is the default: a two-digit year means the
@@ -966,7 +1073,7 @@ struct Heading {
 /// whether it names a field is decided later.
 fn headings(chars: &[char], index: &BTreeMap<String, Vec<String>>) -> Vec<Heading> {
     let text: String = chars.iter().collect();
-    let mut out = vec![];
+    let mut out: Vec<Heading> = vec![];
     for cap in patterns().heading.captures_iter(&text) {
         let (Some(label), Some(sep)) = (cap.name("label"), cap.name("sep")) else { continue };
         let start = text[..cap.get(0).map_or(label.start(), |m| m.start())].chars().count();
@@ -974,6 +1081,17 @@ fn headings(chars: &[char], index: &BTreeMap<String, Vec<String>>) -> Vec<Headin
         let line_end = start + cap.get(0).map_or(0, |m| m.as_str().chars().count());
         let label = label.as_str().to_string();
         let fields = index.get(&clean_label(&label)).cloned().unwrap_or_default();
+        if fields.is_empty()
+            && sep.as_str() == "-"
+            && crate::provinces::match_province(&label).is_some()
+            && out.last().is_some_and(|previous| {
+                previous.fields.iter().any(|field| field == "province")
+                    && previous.fields.iter().any(|field| field == "city")
+                    && chars[previous.value_start..start].iter().all(|ch| ch.is_whitespace())
+            })
+        {
+            continue;
+        }
         out.push(Heading { start, value_start, line_end, label, fields });
     }
     out
@@ -998,7 +1116,7 @@ fn heading_value(chars: &[char], original: &[char], headings: &[Heading], i: usi
     // Everything after the label on its own line. A Colon-less dash line still leaves the text after the dash.
     let rest_start = skip_whitespace(original, heading.value_start, heading.line_end);
     let inline = trim_span(original, rest_start, heading.line_end);
-    if inline.1 > inline.0 {
+    if inline.1 > inline.0 && !bracketed_text(&original[inline.0..inline.1]) {
         let text: String = original[inline.0..inline.1].iter().collect();
         return Some(HeadingValue { text, start: inline.0, end: inline.1 });
     }
@@ -1132,6 +1250,9 @@ fn labelled(registry: &FieldRegistry, index: &BTreeMap<String, Vec<String>>, fol
     c.ignored.extend(ignored_ranges(&chars, &headings));
     for (i, heading) in headings.iter().enumerate() {
         c.labels.push((heading.start, heading.value_start));
+        if bracketed_text(&original[heading.value_start..heading.line_end]) {
+            c.labels.push((heading.value_start, heading.line_end));
+        }
         if heading.fields.iter().any(|field| field.as_str() == "partner_preferences") {
             // The partner block is ignored for every other field, but its own heading reads it. Lift just this
             // block's range so the value can be captured, then put it back before the next heading runs.
@@ -1157,6 +1278,17 @@ fn labelled(registry: &FieldRegistry, index: &BTreeMap<String, Vec<String>>, fol
         // field, so a keyword or pattern inside it must not be read as some other field.
         for key in &heading.fields {
             c.owned.push((value.start, value.end, key.clone()));
+        }
+        if heading.fields.iter().any(|field| field == "province") && heading.fields.iter().any(|field| field == "city") {
+            if let Some(places) = split_combined_place(&value.text) {
+                for (field, place) in places {
+                    let parsed = Value::Text(place);
+                    if wanted(registry, targets, field) && registry.validate_value(field, &parsed).is_ok() {
+                        c.push(field, parsed, value.start, value.end, CONFIDENCE_LABEL);
+                    }
+                }
+                continue;
+            }
         }
         // One value may name two fields (a place that is a city and a province): emit each pair once.
         let mut emitted: Vec<(String, Value)> = vec![];
@@ -1208,6 +1340,27 @@ fn label_values(registry: &FieldRegistry, key: &str, value: Value, raw: &str) ->
 
 /// The city and province a place value names. A known name is stored under its built-in spelling, so two
 /// entries that write "Tehran" and "tehran" compare equal.
+fn split_combined_place(raw: &str) -> Option<Vec<(&'static str, String)>> {
+    let separator = |ch: char| ch.is_whitespace() || matches!(ch, ',' | '،' | '/' | '-' | '–' | ':');
+    let raw = raw.trim_matches(separator);
+    let raw = raw.strip_prefix("استان").unwrap_or(raw).trim_start_matches(separator);
+    let ends = std::iter::once(raw.len()).chain(raw.char_indices().rev().filter_map(|(index, ch)| separator(ch).then_some(index)));
+    for end in ends {
+        if let Some(province) = crate::provinces::match_province(raw[..end].trim_end_matches(separator)) {
+            let remainder = raw[end..].trim_matches(separator);
+            let city = remainder.strip_prefix("شهر ").unwrap_or(remainder).trim_matches(separator);
+            let mut values = vec![("province", province.to_string())];
+            if !city.is_empty() {
+                values.push(("city", pick_city(city).unwrap_or(city).to_string()));
+            } else if let Some(city) = pick_city(raw) {
+                values.push(("city", city.to_string()));
+            }
+            return Some(values);
+        }
+    }
+    None
+}
+
 fn place_labels(raw: &str) -> Vec<(&'static str, String)> {
     let parts: Vec<&str> = raw.split([',', '،', '/']).map(str::trim).filter(|p| !p.is_empty()).collect();
     if let [first, second, ..] = parts.as_slice() {
@@ -1554,6 +1707,15 @@ mod tests {
     fn siblings_total_adds_each_sister_and_brother_count() {
         assert_eq!(siblings_total("۲ خواهر و ۱ برادر"), Some(3.0));
         assert_eq!(siblings_total("2 sisters and 1 brother"), Some(3.0));
+        assert_eq!(siblings_total("دو تا خواهر و یه داداش"), Some(3.0));
+        assert_eq!(siblings_total("ی خواهر و ۲ برادر"), Some(3.0));
+        assert_eq!(siblings_total("سه خواهر و یک برادر"), Some(4.0));
+        assert_eq!(siblings_total("two sisters and one brother"), Some(3.0));
+        assert_eq!(siblings_total("۲ کاکا و ی دده"), Some(3.0));
+        assert_eq!(siblings_total("کاکا ۲ تا و دده ۱ تا"), Some(3.0));
+        assert_eq!(siblings_total("کاکاها ۲ نفر، دده‌ها ۱ نفر"), Some(3.0));
+        assert_eq!(siblings_total("خواهر ۲ نفر، برادر ۱ نفر"), Some(3.0));
+        assert_eq!(siblings_total("۳"), Some(3.0));
         assert_eq!(siblings_total("۶"), Some(6.0));
         assert_eq!(siblings_total("4"), Some(4.0));
         assert_eq!(siblings_total("none"), None);
@@ -1566,8 +1728,15 @@ mod tests {
         assert_eq!(siblings_in("ندارم"), Some(0.0));
         assert_eq!(siblings_in("هیچ"), Some(0.0));
         assert_eq!(siblings_in("تک فرزند"), Some(0.0));
+        assert_eq!(siblings_in("من تک‌فرزندم"), Some(0.0));
+        assert_eq!(siblings_in("تنها فرزند خانواده هستم"), Some(0.0));
+        assert_eq!(siblings_in("بدون خواهر و برادر"), Some(0.0));
+        assert_eq!(siblings_in("نه خواهر و نه برادر"), Some(0.0));
         assert_eq!(siblings_in("none"), Some(0.0));
         assert_eq!(siblings_in("no siblings"), Some(0.0));
+        assert_eq!(siblings_in("no brothers or sisters"), Some(0.0));
+        assert_eq!(siblings_in("۲ خواهر دارم و برادر ندارم"), Some(2.0));
+        assert_eq!(siblings_in("کاکا و دده"), None);
         assert_eq!(siblings_in("۴"), Some(4.0));
     }
 

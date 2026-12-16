@@ -369,6 +369,9 @@ pub(crate) async fn run_batch_with_options(
         // With the rules in play, their suggestions are reported as soon as they are stored; in every mode the
         // finished entry is reported once more below.
         let progress = |p: service::Progress| {
+            if p.chunk.is_some() {
+                return;
+            }
             if let Some(emit) = emit {
                 let rule_count = p.suggestions.iter().filter(|s| s.source == "rule").count();
                 emit(&IntakeEntryReport {

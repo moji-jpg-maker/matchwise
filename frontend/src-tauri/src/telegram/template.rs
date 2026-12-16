@@ -7,7 +7,7 @@ use super::render;
 use super::repo::Link;
 use super::types::Reply;
 use crate::mm::repository::MmRepository;
-use matchmaking_core::{extract_with_rules, labelled_raw, Actor, FieldKind, Provenance, RuleExtraction, Value};
+use matchmaking_core::{extract_with_rules, labelled_raw, template_intake_note, Actor, FieldKind, Provenance, RuleExtraction, Value};
 use sqlx::SqlitePool;
 
 type R = Result<Vec<Reply>, String>;
@@ -57,14 +57,28 @@ pub(super) async fn apply(pool: &SqlitePool, link: &Link, text: &str) -> R {
             }
         }
     }
+    if matches!(stored.profile.get("marital_status"), Some(Value::Text(status)) if status == "never_married")
+        && stored.profile.get("has_children").is_none()
+        && stored.profile.set("has_children", Value::Bool(false), Provenance::RuleExtracted)
+    {
+        saved.push("has_children".into());
+    }
     if !saved.is_empty() {
         MmRepository::update_profile_data(pool, &stored.profile).await.map_err(err)?;
         for key in &saved {
             MmRepository::audit_as(pool, Actor::Candidate, "update", "profile", &link.profile_id, Some(key)).await;
         }
     }
+    super::candidate_jobs::store_note(pool, &link.profile_id, &template_intake_note(&reg, text)).await?;
     let mut out = vec![Reply::text(chat_id, render::template_received_text(loc, saved.len()))];
     if stored.status == "draft" && super::registration::collecting(pool, chat_id).await.map_err(err)? {
+        if !super::registration::template_targets(&stored.profile, &reg).is_empty()
+            && matches!(crate::mm::autonomy::ai_gate(pool).await, Ok(matchmaking_core::autonomy::AiGate::Open))
+        {
+            let job_id = super::candidate_jobs::enqueue(pool, link).await?;
+            out.push(Reply::CandidateJobStatus { chat_id, job_id, text: render::template_progress(loc, 15) });
+            return Ok(out);
+        }
         out.extend(super::registration::continue_after_template(pool, link).await?);
     } else {
         out.push(Reply::text(chat_id, render::profile_summary(loc, &stored.profile, &reg)));

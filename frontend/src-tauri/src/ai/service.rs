@@ -81,6 +81,7 @@ impl ExtractionMode {
 /// The rule tier's suggestions, handed to the caller as soon as they are stored so the panel can show them while
 /// the model is still reading. Owning the rows keeps the sink free of borrow gymnastics; the caller serializes them.
 pub struct Progress {
+    pub chunk: Option<(usize, usize)>,
     pub run_id: i64,
     pub mode: ExtractionMode,
     pub suggestions: Vec<SuggestionRow>,
@@ -231,7 +232,7 @@ fn eligible(registry: &FieldRegistry, key: &str) -> bool {
 }
 
 /// Fields the model may be asked for. It never sees a name, so asking for one only invites an invention.
-fn llm_eligible(registry: &FieldRegistry, key: &str) -> bool {
+pub(crate) fn llm_eligible(registry: &FieldRegistry, key: &str) -> bool {
     eligible(registry, key) && !NEVER_SHARED.contains(&key)
 }
 
@@ -389,16 +390,20 @@ async fn ask_model_fields(
     fields: &[String],
     with_preferences: bool,
     actor: matchmaking_core::autonomy::Actor,
+    on_chunk: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Extraction, String> {
     if s.provider == "builtin" && fields.len() > BUILTIN_CHUNK_FIELDS {
         let mut merged = Extraction::default();
-        for chunk in fields.chunks(BUILTIN_CHUNK_FIELDS) {
+        let total = fields.len().div_ceil(BUILTIN_CHUNK_FIELDS) + usize::from(with_preferences);
+        for (index, chunk) in fields.chunks(BUILTIN_CHUNK_FIELDS).enumerate() {
             let ex = ask_extraction_chunk(pool, s, profile_id, reg, profile, text, chunk, false, actor).await?;
             merge_extraction(&mut merged, ex);
+            on_chunk(index + 1, total);
         }
         if with_preferences {
             let ex = ask_extraction_chunk(pool, s, profile_id, reg, profile, text, &[], true, actor).await?;
             merge_extraction(&mut merged, ex);
+            on_chunk(total, total);
         }
         return Ok(merged);
     }
@@ -418,6 +423,7 @@ async fn ask_model_fields(
             }
         }
     }
+    on_chunk(1, 1);
     Ok(extraction)
 }
 
@@ -559,7 +565,7 @@ pub async fn extract_profile_in_mode(
                 let payload = serde_json::to_value(&sug.value).map_err(err)?;
                 repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, "rules", "rule").await.map_err(err)?;
             }
-            progress(Progress { run_id, mode, suggestions: repo::suggestions_for_run(pool, run_id).await.map_err(err)? });
+            progress(Progress { run_id, mode, suggestions: repo::suggestions_for_run(pool, run_id).await.map_err(err)?, chunk: None });
 
             ExtractionView {
                 run_id,
@@ -616,7 +622,8 @@ pub async fn extract_profile_in_mode(
             if !(fields.is_empty() && !with_preferences) {
                 view.asked_fields = fields.clone();
                 let llm_started = std::time::Instant::now();
-                let outcome = ask_model_fields(pool, s, profile_id, &reg, &profile, &text, &fields, with_preferences, actor).await;
+                let on_chunk = |done, total| progress(Progress { run_id, mode, suggestions: vec![], chunk: Some((done, total)) });
+                let outcome = ask_model_fields(pool, s, profile_id, &reg, &profile, &text, &fields, with_preferences, actor, &on_chunk).await;
                 if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
                     crate::agent::ensure_open(pool, s).await?;
                 }
@@ -670,7 +677,7 @@ pub async fn extract_profile_in_mode(
                 let payload = serde_json::to_value(&sug.value).map_err(err)?;
                 repo::insert_suggestion(pool, profile_id, run_id, "field", &sug.field, &payload, &sug.evidence, sug.confidence, sug.conflict, "rules", "rule").await.map_err(err)?;
             }
-            progress(Progress { run_id, mode, suggestions: repo::suggestions_for_run(pool, run_id).await.map_err(err)? });
+            progress(Progress { run_id, mode, suggestions: repo::suggestions_for_run(pool, run_id).await.map_err(err)?, chunk: None });
 
             let mut view = ExtractionView {
                 run_id,
@@ -700,7 +707,8 @@ pub async fn extract_profile_in_mode(
                 } else {
                     view.asked_fields = fields.clone();
                     let llm_started = std::time::Instant::now();
-                    let outcome = ask_model_fields(pool, s, profile_id, &reg, &profile, &text, &fields, with_preferences, actor).await;
+                    let on_chunk = |done, total| progress(Progress { run_id, mode, suggestions: vec![], chunk: Some((done, total)) });
+                    let outcome = ask_model_fields(pool, s, profile_id, &reg, &profile, &text, &fields, with_preferences, actor, &on_chunk).await;
                     if matches!(actor, matchmaking_core::autonomy::Actor::Agent { .. }) {
                         crate::agent::ensure_open(pool, s).await?;
                     }
