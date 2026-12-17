@@ -62,7 +62,7 @@ pub async fn start(
     batch_id: Option<&str>,
     trigger: Option<&str>,
 ) -> Result<i64, String> {
-    let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|error| error.to_string())?;
     let id = sqlx::query("INSERT INTO mm_agent_runs (org_id, profile_id, batch_id, status, trigger, actor, created_at) VALUES (?, ?, ?, 'running', ?, 'system', ?)")
         .bind(ORG).bind(profile_id).bind(batch_id).bind(trigger).bind(Utc::now().to_rfc3339()).execute(&mut *transaction).await.map_err(|error| error.to_string())?.last_insert_rowid();
     sqlx::query("UPDATE mm_agent_runs SET actor = ? WHERE id = ?")

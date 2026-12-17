@@ -244,6 +244,21 @@ pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn Teleg
             continue;
         }
         let profile_id = row.profile_id.clone().unwrap_or_default();
+        let expected = match row.kind.as_str() {
+            "both_interested" | "chat_extended" => Some("open"),
+            "chat_awaiting_payment" => Some("awaiting_payment"),
+            "chat_contacts" => Some("shared"),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_match_chats c JOIN mm_matches m ON m.id=c.match_id WHERE c.match_id=? AND c.status=? AND (c.status!='open' OR c.window_until>?) AND m.hidden=0 AND m.hold_reason IS NULL)")
+                .bind(row.match_id.as_deref()).bind(expected).bind(chrono::Utc::now().timestamp()).fetch_one(pool).await.map_err(err)?;
+            if !current {
+                repo::cancel(pool, row.id, "introduction chat changed").await.map_err(err)?;
+                stats.cancelled += 1;
+                continue;
+            }
+        }
         if row.actor.starts_with("agent:") {
             let policy = crate::mm::autonomy_repo::AutonomyRepo::load_policy(pool).await.map_err(err)?;
             if policy.paused || crate::mm::autonomy::ai_gate(pool).await? != matchmaking_core::autonomy::AiGate::Open {
@@ -272,7 +287,7 @@ pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn Teleg
                 continue;
             }
         }
-        let link = repo::link_by_profile(pool, &profile_id).await.map_err(err)?.filter(|l| l.consented && l.notifications_enabled);
+        let link = repo::link_by_profile(pool, &profile_id).await.map_err(err)?.filter(|l| l.consented && (l.notifications_enabled || row.kind == "chat_contacts"));
         let Some(link) = link else {
             repo::cancel(pool, row.id, "recipient not reachable").await.map_err(err)?;
             if row.kind == "request_info" { super::agent_message::clear_info(pool, row.id).await?; }
@@ -494,7 +509,8 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     // toast and a renewed chat action, and the handler's own answer is dropped later.
     let callback_id = update.callback_query.as_ref().map(|c| c.id.clone());
     let callback_chat = update.callback_query.as_ref().map(|c| c.from.id);
-    let handler = async move {
+    let photo = update.message.as_ref().is_some_and(|message| message.photo.is_some() || message.document.as_ref().and_then(|document| document.mime_type.as_deref()).is_some_and(|mime| mime.starts_with("image/")));
+    let handler = || async {
         if let Some(post) = &update.channel_post {
             // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
             if ctx.bot == repo::Bot::Staff {
@@ -507,9 +523,21 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         } else {
             match super::admin::intercept(pool, &update, ctx).await {
                 Some(replies) => Ok(replies),
-                None => engine::handle_update_with_store(pool, update, Some(&ctx.store)).await,
+                None => engine::handle_update_with_store(pool, update.clone(), Some(&ctx.store)).await,
             }
         }
+    };
+    let handler = async {
+        for delay in [200, 500, 1000] {
+            match handler().await {
+                Err(error) if {
+                    let error = error.to_ascii_lowercase();
+                    error.contains("database is locked") || error.contains("busy")
+                } => tokio::time::sleep(Duration::from_millis(delay)).await,
+                result => return result,
+            }
+        }
+        handler().await
     };
     let (handled, early_answered) = match (callback_id.as_ref(), callback_chat) {
         (Some(callback), Some(chat_id)) => {
@@ -523,7 +551,7 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         Err(e) => {
             log::error!("Telegram update failed: {e}");
             match chat {
-                Some(c) => vec![Reply::text(c, render::generic_error(error_locale(pool, ctx, c).await))],
+                Some(c) => vec![Reply::text(c, if photo { render::photo_save_error().to_string() } else { render::generic_error(error_locale(pool, ctx, c).await) })],
                 None => vec![],
             }
         }
@@ -1192,6 +1220,11 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoSt
                 break;
             }
             Err(e) => touch(&status, |s| s.last_error = Some(e)),
+        }
+        if bot == repo::Bot::Candidate {
+            if let Err(error) = super::match_chat::expire(&pool).await {
+                log::warn!("Could not expire introduction chats: {error}");
+            }
         }
         // A farewell is the one message sent after a person's data is erased; it carries no profile data.
         if bot == repo::Bot::Candidate {

@@ -259,7 +259,7 @@ pub(crate) async fn queue_staff_message(pool: &SqlitePool, recipient: &str, text
     let link = notify::reachable_link(pool, recipient)
         .await?
         .ok_or("Recipient unreachable")?;
-    let mut transaction = pool.begin().await.map_err(err)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     screen_on(&mut transaction, text).await?;
     repo::enqueue_on_as(
         &mut transaction,
@@ -283,7 +283,7 @@ pub(crate) async fn queue_staff_info(pool: &SqlitePool, recipient: &str, field: 
     let link = notify::reachable_link(pool, recipient)
         .await?
         .ok_or("Recipient unreachable")?;
-    let mut transaction = pool.begin().await.map_err(err)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     screen_on(&mut transaction, text).await?;
     info_field_on(&mut transaction, recipient, field).await?;
     let outbox_id = repo::enqueue_on_as(
@@ -331,7 +331,7 @@ async fn queue_message(
     let link = notify::reachable_link(pool, recipient)
         .await?
         .ok_or("Recipient unreachable")?;
-    let mut transaction = pool.begin().await.map_err(err)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     let admitted = if field.is_some() {
         sqlx::query("UPDATE mm_profiles SET updated_at=updated_at WHERE id=? AND org_id=? AND status='active'")
             .bind(target).bind(ORG).execute(&mut *transaction).await.map_err(err)?

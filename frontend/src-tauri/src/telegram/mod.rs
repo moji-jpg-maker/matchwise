@@ -15,6 +15,7 @@ pub(crate) mod fields;
 pub(crate) mod follow_up;
 pub(crate) mod home;
 pub mod notify;
+pub(crate) mod match_chat;
 pub mod render;
 pub(crate) mod registration;
 pub(crate) mod template;

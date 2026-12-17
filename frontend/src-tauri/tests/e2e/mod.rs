@@ -463,16 +463,17 @@ async fn flow(live: Option<(AiConfig, String)>, token: Option<String>) {
         eprintln!("Accept the introduction from both test accounts.");
         wait_for("both introduction callbacks", || async {
             MatchRepo::get(&pool, id).await.unwrap().unwrap().status
-                == MatchStatus::ContactExchanged
+                == MatchStatus::BothInterested
         })
         .await;
     }
     let pair = MatchRepo::get(&pool, id).await.unwrap().unwrap();
-    assert_eq!(pair.status, MatchStatus::ContactExchanged);
+    assert_eq!(pair.status, MatchStatus::BothInterested);
     assert_eq!(
         (pair.a_response, pair.b_response),
         (Interest::Interested, Interest::Interested)
     );
+    confirm_test_payments(&pool, id).await;
     let reply = "We met for coffee for the first time";
     if let Some(bot) = &bot {
         wait_update(&pool, bot.enqueue(200, reply, None)).await;
@@ -974,13 +975,14 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
     } else {
         eprintln!("Accept the introduction from both test accounts.");
         wait_for("both introduction callbacks", || async {
-            MatchRepo::get(&pool, &id).await.unwrap().unwrap().status == MatchStatus::ContactExchanged
+            MatchRepo::get(&pool, &id).await.unwrap().unwrap().status == MatchStatus::BothInterested
         })
         .await;
     }
     let pair = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
-    assert_eq!(pair.status, MatchStatus::ContactExchanged);
+    assert_eq!(pair.status, MatchStatus::BothInterested);
     assert_eq!((pair.a_response, pair.b_response), (Interest::Interested, Interest::Interested));
+    confirm_test_payments(&pool, &id).await;
 
     let reply = "We met for coffee for the first time";
     if let Some(bot) = &bot {
@@ -1039,4 +1041,13 @@ async fn registration_flow(live: Option<(AiConfig, String)>, token: Option<Strin
     assert_eq!(pair.outcome, Some(Outcome::FirstMeeting));
     assert_eq!(pair.outcome_by, Some(format!("agent:{close_run}")));
     runtime.stop().await;
+}
+
+async fn confirm_test_payments(pool: &sqlx::SqlitePool, id: &str) {
+    sqlx::query("UPDATE mm_match_chats SET window_until=0 WHERE match_id=? AND status='open'").bind(id).execute(pool).await.unwrap();
+    crate::telegram::match_chat::expire(pool).await.unwrap();
+    for side in ["a", "b"] {
+        crate::telegram::match_chat::staff_action(pool, 900, matchmaking_core::autonomy::Actor::Matchmaker, id, side).await.unwrap();
+    }
+    assert_eq!(MatchRepo::get(pool, id).await.unwrap().unwrap().status, MatchStatus::ContactExchanged);
 }

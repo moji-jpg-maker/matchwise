@@ -126,6 +126,37 @@ async fn redacted_profile(
     Ok(json!({"profile_id":id,"fields":fields,"requestable_fields":requestable_fields}))
 }
 
+pub(crate) async fn outcome_evidence(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    outcome: Outcome,
+) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mm_matches m WHERE m.id=? AND (
+            m.status='feedback' OR EXISTS(
+                SELECT 1 FROM mm_telegram_messages t
+                 WHERE t.profile_id IN (m.profile_a,m.profile_b) AND t.direction='in'
+                   AND (t.match_id IS NULL OR t.match_id=m.id)
+                   AND t.created_at > COALESCE((SELECT e.at FROM mm_match_events e WHERE e.match_id=m.id AND e.to_status IS NOT NULL ORDER BY e.id DESC LIMIT 1),m.created_at)
+            ) OR EXISTS(
+                SELECT 1 FROM mm_match_events b WHERE b.match_id=m.id AND b.kind='outcome_button'
+                  AND b.at > COALESCE((SELECT e.at FROM mm_match_events e WHERE e.match_id=m.id AND e.to_status IS NOT NULL ORDER BY e.id DESC LIMIT 1),m.created_at)
+            ) OR (? AND EXISTS(
+                SELECT 1 FROM mm_agent_steps s JOIN mm_agent_runs r ON r.id=s.run_id
+                 WHERE r.org_id=m.org_id AND r.profile_id IN (m.profile_a,m.profile_b)
+                   AND s.kind='checkpoint' AND s.status='executing' AND s.due_at<=?
+                   AND json_extract(s.observation,'$.kind')='close' AND json_extract(s.observation,'$.match_id')=m.id
+            ))
+        ))",
+    ).bind(id).bind(outcome == Outcome::Unknown).bind(chrono::Utc::now().timestamp())
+        .fetch_one(conn).await.map_err(|error| error.to_string())
+}
+
+pub(crate) async fn can_close_with_outcome(pool: &SqlitePool, id: &str) -> Result<bool, String> {
+    sqlx::query_scalar("SELECT outcome IS NOT NULL AND (COALESCE(outcome_by,'') NOT LIKE 'agent:%' OR agent_outcome_evidenced=1) FROM mm_matches WHERE id=?")
+        .bind(id).fetch_one(pool).await.map_err(|error| error.to_string())
+}
+
 /// Validate scope and lifecycle before a proposal is recorded, and before a tool executes.
 pub async fn check_match_action(
     pool: &SqlitePool,
@@ -143,7 +174,10 @@ pub async fn check_match_action(
     }
     if action.tool == "record_outcome" {
         let outcome: Outcome = action.string("outcome").parse()?;
-        let _ = outcome;
+        let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
+        if !outcome_evidence(&mut conn, id, outcome).await? {
+            return Err("No evidence for an outcome".into());
+        }
         if !can_record_outcome(pair.status) {
             return Err("An outcome can be recorded once contact has been exchanged, or when a person declined".into());
         }
@@ -163,6 +197,9 @@ pub async fn check_match_action(
     }
     if action.tool == "transition_match" {
         let to: MatchStatus = action.string("to_status").parse()?;
+        if to == MatchStatus::Closed && !can_close_with_outcome(pool, id).await? {
+            return Err("No evidence for an outcome".into());
+        }
         check_transition_as(
             pool,
             Actor::agent_deterministic(),
@@ -365,9 +402,13 @@ pub async fn execute(
             check_match_action(pool, target, action, session.locale).await?;
             let id = action.string("match_id");
             let outcome: Outcome = action.string("outcome").parse()?;
-            MatchRepo::set_outcome_as(pool, actor, id, outcome)
-                .await
-                .map_err(|error| error.to_string())?;
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|error| error.to_string())?;
+            if !outcome_evidence(&mut tx, id, outcome).await? {
+                return Err("No evidence for an outcome".into());
+            }
+            MatchRepo::set_outcome_on(&mut tx, actor, id, outcome, true)
+                .await.map_err(|error| error.to_string())?;
+            tx.commit().await.map_err(|error| error.to_string())?;
             MmRepository::audit_as(pool, actor, "match_outcome", "match", id, Some(outcome.as_str())).await;
             Ok(json!({"match_id":id,"outcome":outcome.as_str()}))
         }

@@ -2678,3 +2678,15 @@ async fn a_new_job_pump_delivers_an_undelivered_final_stage() {
     let dirty: i64 = sqlx::query_scalar("SELECT message_dirty FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
     assert_eq!(dirty, 0);
 }
+
+#[tokio::test]
+async fn stranger_cannot_confirm_introduction_payment() {
+    let pool = test_pool().await;
+    let (staff, _) = runtime(vec![owner(1), matchmaker(2)]);
+    let ctx = ctx_with(staff);
+    let replies = handle_update(&pool, &tap(1, 500, "pc:a:some-match"), &ctx).await.unwrap();
+    assert!(replies.iter().all(|reply| matches!(reply, Reply::AnswerCallback { .. })));
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_audit_log WHERE action='chat_pay_a'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(audits, 0);
+}

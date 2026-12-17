@@ -68,13 +68,6 @@ async fn after_status_change_inner(pool: &SqlitePool, match_id: &str, from: Matc
                 repo::enqueue_with_media(pool, me, "introduction", &text, Some(&kb), Some(&m.id), &photos).await.map_err(err)?;
             }
         }
-        MatchStatus::BothInterested => {
-            for me in [&m.profile_a, &m.profile_b] {
-                let Some(link) = reachable_link(pool, me).await? else { continue };
-                let name = anonymous_name(link.locale).to_string();
-                repo::enqueue(pool, me, "both_interested", &render::both_interested_text(link.locale, &name), None, Some(&m.id)).await.map_err(err)?;
-            }
-        }
         MatchStatus::ContactExchanged => {
             // The introduction has been delivered and contact is open: offer the candidate's current-state buttons.
             for me in [&m.profile_a, &m.profile_b] {
@@ -246,7 +239,7 @@ pub(crate) async fn schedule_checkpoint(
         .await
         .map_err(err)?;
     let now = chrono::Utc::now();
-    let mut tx = pool.begin().await.map_err(err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     let count = schedule_checkpoints_on(&mut tx, actor, &m, now, &policy).await?;
     tx.commit().await.map_err(err)?;
     Ok(count)
@@ -434,7 +427,7 @@ pub(crate) async fn queue_agent_introduction(
         messages.push((me.clone(), text, keyboard, photos));
     }
     let now = chrono::Utc::now();
-    let mut tx = pool.begin().await.map_err(err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     // Acquire the write lock and reject stale status/hold/visibility before reserving anything.
     let admitted = sqlx::query("UPDATE mm_matches SET updated_at = updated_at WHERE id = ? AND status = ? AND hidden = 0 AND hold_reason IS NULL")
         .bind(id).bind(m.status.as_str()).execute(&mut *tx).await.map_err(err)?;

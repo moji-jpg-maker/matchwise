@@ -12,6 +12,7 @@ use super::config::RuntimeConfig;
 
 /// Every key a bot save may override. A value's JSON shape is the same as the field's TOML type.
 pub const KEYS: &[&str] = &[
+    "introductions.chat_window_hours",
     "ai.provider",
     "ai.model",
     "ai.base_url",
@@ -131,6 +132,11 @@ fn parse<T: serde::de::DeserializeOwned>(key: &str, value: &Value) -> Result<T, 
 /// Apply one override value to `config`. Type mismatches are errors, never silent no-ops.
 pub fn apply(config: &mut RuntimeConfig, key: &str, value: &Value) -> Result<(), String> {
     match key {
+        "introductions.chat_window_hours" => {
+            let hours: u32 = parse(key, value)?;
+            if hours == 0 { return Err(format!("{key} must be positive")); }
+            config.introductions.chat_window_hours = hours;
+        }
         "ai.provider" => config.ai.provider = parse(key, value)?,
         "ai.model" => config.ai.model = parse(key, value)?,
         "ai.base_url" => config.ai.base_url = parse(key, value)?,
@@ -162,6 +168,7 @@ pub fn apply(config: &mut RuntimeConfig, key: &str, value: &Value) -> Result<(),
 /// The value one key has in `config`, as JSON. Used to show the effective value and to compare a reset.
 pub fn value_of(config: &RuntimeConfig, key: &str) -> Option<Value> {
     let value = match key {
+        "introductions.chat_window_hours" => Value::from(config.introductions.chat_window_hours),
         "ai.provider" => Value::String(config.ai.provider.clone()),
         "ai.model" => Value::String(config.ai.model.clone()),
         "ai.base_url" => Value::String(config.ai.base_url.clone()),

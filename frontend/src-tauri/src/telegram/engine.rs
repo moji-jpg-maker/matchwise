@@ -115,6 +115,13 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     };
     let existing = repo::link_by_chat(pool, chat_id).await.map_err(err)?;
     let loc = existing.as_ref().map_or_else(|| Locale::parse_or_default(from.language_code.as_deref().unwrap_or("")), |link| link.locale);
+    if let Some(link) = existing.as_ref().filter(|link| link.consented) {
+        if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? {
+            if state["flow"] == "match_chat" {
+                return super::match_chat::relay(pool, link, &msg, state["match_id"].as_str().unwrap_or_default()).await;
+            }
+        }
+    }
     // Open registration is the only unauthenticated surface: bound how fast one chat can talk, and drop blocked chats.
     let registering = super::registration::active(pool, chat_id).await.map_err(err)?;
     if (existing.is_none() || registering) && super::registration::throttled(pool, chat_id).await.map_err(err)? {
@@ -619,7 +626,11 @@ pub(super) async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
         let (_, mine, other) = my_side(m, &link.profile_id);
         let name = other_name(pool, &other, link.locale).await?;
         text.push_str(&format!("{}. {} - {}\n", num(loc, i + 1), render::user_text(loc, &name), render::friendly_status(loc, m.status, mine != Interest::Unknown, &name)));
-        buttons.push(button(format!("{} {}", loc.pick("Open", "باز کردن"), num(loc, i + 1)), format!("match:open:{}", m.id)));
+        if m.status == MatchStatus::BothInterested && super::match_chat::is_open(pool, &m.id).await.map_err(err)? {
+            buttons.push(button(format!("گفتگو با طرف مقابل ({})", num(loc, i + 1)), format!("chat:{}", m.id)));
+        } else {
+            buttons.push(button(format!("{} {}", loc.pick("Open", "باز کردن"), num(loc, i + 1)), format!("match:open:{}", m.id)));
+        }
     }
     Ok(vec![Reply::with_keyboard(link.chat_id, text, rows(buttons, 3))])
 }
@@ -650,6 +661,8 @@ async fn open_match(pool: &SqlitePool, link: &Link, m: &MatchRow) -> R {
     }
     let keyboard = if awaiting {
         Some(notify::intro_keyboard(loc, &m.id))
+    } else if m.status == MatchStatus::BothInterested {
+        Some(super::match_chat::keyboard(&m.id, super::match_chat::is_open(pool, &m.id).await.map_err(err)?))
     } else if matches!(
         m.status,
         MatchStatus::ContactExchanged | MatchStatus::Conversation | MatchStatus::Meeting | MatchStatus::Feedback
@@ -1270,7 +1283,7 @@ async fn requested_answer(pool: &SqlitePool, link: &Link, state: Json, text: &st
     }
     let key = state["field"].as_str().ok_or("Request field missing")?;
     let reg = MmRepository::registry(pool).await.map_err(err)?;
-    let mut transaction = pool.begin().await.map_err(err)?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     let claimed = sqlx::query("DELETE FROM mm_telegram_state WHERE chat_id=? AND state=?")
         .bind(link.chat_id).bind(state.to_string()).execute(&mut *transaction).await.map_err(err)?;
     if claimed.rows_affected() != 1 { return Ok(vec![]) }
@@ -1516,6 +1529,13 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
     }
 
     match verb {
+        "chat" => {
+            if super::match_chat::enter(pool, &link, rest).await? {
+                Ok(vec![done(&cb.id), Reply::text(chat_id, "پیام خود را بفرستید. برای خروج /cancel را بزنید.")])
+            } else {
+                Ok(vec![toast(&cb.id, unavailable)])
+            }
+        }
         "intro" => {
             let Some((answer, match_id)) = rest.split_once(':') else { return Ok(vec![toast(&cb.id, invalid)]) };
             let Some(m) = MatchRepo::get(pool, match_id).await.map_err(err)? else { return Ok(vec![toast(&cb.id, unavailable)]) };
@@ -1540,18 +1560,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             if mine == response {
                 return Ok(vec![toast(&cb.id, loc.pick("Already recorded.", "قبلاً ثبت شده است."))]);
             }
-            let (_, mut new_status) = set_response_inner(pool, &m.id, side, response, loc).await?;
-            // Agent introductions complete the mutual-interest workflow only after real
-            // Telegram buttons from both participants. No contact values are sent.
-            if new_status == MatchStatus::BothInterested {
-                let agent_introduction: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_match_events WHERE match_id=? AND to_status='introduction_proposed' AND actor LIKE 'agent:%'")
-                    .bind(&m.id).fetch_one(pool).await.map_err(err)?;
-                if agent_introduction > 0 {
-                    crate::mm::match_commands::transition_match_as(pool, matchmaking_core::autonomy::Actor::System,
-                        &m.id, MatchStatus::ContactExchanged, None, None, None, loc).await?;
-                    new_status = MatchStatus::ContactExchanged;
-                }
-            }
+            let (_, new_status) = set_response_inner(pool, &m.id, side, response, loc).await?;
             out.push(done(&cb.id));
             out.extend(clear(None));
             match (response, new_status) {
@@ -1586,6 +1595,11 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             let Some(m) = MatchRepo::get(pool, match_id).await.map_err(err)? else { return Ok(vec![toast(&cb.id, unavailable)]) };
             if m.profile_a != link.profile_id && m.profile_b != link.profile_id {
                 return Ok(vec![toast(&cb.id, invalid)]);
+            }
+            if code == "no" && m.status == MatchStatus::BothInterested {
+                let (side, _, _) = my_side(&m, &link.profile_id);
+                set_response_inner(pool, &m.id, side, Interest::NotInterested, loc).await?;
+                return Ok(vec![done(&cb.id), Reply::text(chat_id, render::not_going_ahead_text(loc))]);
             }
             let to = match code {
                 "met" => MatchStatus::Meeting,

@@ -194,9 +194,22 @@ impl Default for Intake {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Introductions {
+    pub chat_window_hours: u32,
+}
+
+impl Default for Introductions {
+    fn default() -> Self {
+        Self { chat_window_hours: 72 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
+    pub introductions: Introductions,
     pub server: Server,
     pub ai: Ai,
     pub telegram: Telegram,
@@ -344,6 +357,12 @@ fn env_parse<T: std::str::FromStr>(
 impl RuntimeConfig {
     /// Apply `MATCHWISE_*` variables. Every parse failure is recorded: a bad override must never be ignored.
     pub fn apply_env(&mut self, env: &BTreeMap<String, String>, issues: &mut Vec<ConfigIssue>) {
+        if let Some(value) = env_str(env, "MATCHWISE_CHAT_WINDOW_HOURS") {
+            match value.parse::<u32>() {
+                Ok(hours) if hours > 0 => self.introductions.chat_window_hours = hours,
+                _ => issues.push(ConfigIssue::error("chat_window_hours", "MATCHWISE_CHAT_WINDOW_HOURS must be a positive integer")),
+            }
+        }
         if let Some(value) = env_str(env, "MATCHWISE_DATA_DIR") {
             self.server.data_dir = PathBuf::from(value);
         }
@@ -527,6 +546,9 @@ impl RuntimeConfig {
     /// valid. `doctor` and the daemon pass `true` once the database has been opened.
     pub fn validate_with_key(&self, env: &BTreeMap<String, String>, stored_ai_key: bool) -> Vec<ConfigIssue> {
         let mut issues = Vec::new();
+        if self.introductions.chat_window_hours == 0 {
+            issues.push(ConfigIssue::error("chat_window_hours", "[introductions].chat_window_hours must be positive"));
+        }
 
         if self.server.data_dir.as_os_str().is_empty() {
             issues.push(ConfigIssue::error(

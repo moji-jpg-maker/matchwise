@@ -229,7 +229,7 @@ pub(crate) async fn queue(
         .ok_or("Follow-up is not eligible for target")?;
     let policy = AutonomyRepo::load_policy(pool).await.map_err(err)?;
     let now = chrono::Utc::now();
-    let mut tx = pool.begin().await.map_err(err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     // Acquire SQLite's write lock before reading receipts. Snapshot checks also
     // reject edits/deactivation made while the templates were being prepared.
     for profile in &prepared.profiles {

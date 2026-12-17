@@ -118,7 +118,7 @@ impl DatabaseManager {
         F: FnOnce(&mut Transaction<'_, Sqlite>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = f(&mut tx).await;
 
         match result {

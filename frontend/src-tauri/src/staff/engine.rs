@@ -1008,6 +1008,22 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
             out.extend(super::inbox::create_invite(pool, id, chat_id, loc).await);
             Ok(out)
         }
+        ["ib", "pc"] => {
+            if !can(role, Area::Inbox) {
+                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+            }
+            let (text, keyboard) = super::inbox::paid_chats(pool, loc).await?;
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["pc", action, id] => {
+            let actor = match role {
+                Role::Owner => matchmaking_core::autonomy::Actor::Operator,
+                Role::Matchmaker => matchmaking_core::autonomy::Actor::Matchmaker,
+            };
+            let mut out = vec![toast(&cb.id, None)];
+            out.extend(crate::telegram::match_chat::staff_action(pool, chat_id, actor, id, action).await?);
+            Ok(out)
+        }
         ["ib", "o", id] => {
             if !can(role, Area::Inbox) {
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);

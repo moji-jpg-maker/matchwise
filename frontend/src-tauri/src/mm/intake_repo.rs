@@ -34,7 +34,7 @@ impl IntakeRepo {
         note_text: &str,
         label: &str,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         MmRepository::insert_profile(&mut *tx, profile).await?;
         sqlx::query("INSERT INTO mm_intake_notes (profile_id, org_id, batch_id, note_text, label, created_at) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&profile.id)

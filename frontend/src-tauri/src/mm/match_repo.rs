@@ -219,7 +219,7 @@ impl MatchRepo {
         let (a, b) = pair_key(x, y);
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO mm_matches (id, org_id, profile_a, profile_b, source_profile, rule_set_id, rule_set_version, scoring_config_id, scoring_config_version, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(&id).bind(ORG).bind(&a).bind(&b).bind(source_profile).bind(rule_set_id).bind(rule_set_version as i64)
             .bind(scoring_config_id).bind(scoring_config_version.map(|v| v as i64)).bind(status.as_str()).bind(&now).bind(&now)
@@ -272,7 +272,7 @@ impl MatchRepo {
     ) -> Result<(), sqlx::Error> {
         let actor_text = actor.as_text();
         let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO mm_match_snapshots (match_id, rule_set_id, rule_set_version, scoring_config_id, scoring_config_version, trigger, scorecard, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(id).bind(rule_set_id).bind(rule_set_version as i64).bind(scoring_config_id).bind(scoring_config_version.map(|v| v as i64))
             .bind(trigger).bind(scorecard.to_string()).bind(&now)
@@ -303,7 +303,7 @@ impl MatchRepo {
         override_reason: Option<&str>,
         detail: Option<&str>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::record_transition_on(&mut tx, actor, id, from, to, outcome, override_reason, detail).await?;
         tx.commit().await?;
         Ok(())
@@ -318,6 +318,16 @@ impl MatchRepo {
     ) -> Result<(), sqlx::Error> {
         let actor_text = actor.as_text();
         let now = Utc::now().to_rfc3339();
+        if to == MatchStatus::ContactExchanged {
+            let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_match_chats WHERE match_id=? AND status!='shared')")
+                .bind(id).fetch_one(&mut *connection).await?;
+            if pending { return Err(bad("Both payments must be confirmed before sharing contacts")); }
+        }
+        if to == MatchStatus::Closed && actor.is_agent() {
+            let evidenced: bool = sqlx::query_scalar("SELECT outcome IS NOT NULL AND (COALESCE(outcome_by,'') NOT LIKE 'agent:%' OR agent_outcome_evidenced=1) FROM mm_matches WHERE id=?")
+                .bind(id).fetch_one(&mut *connection).await?;
+            if !evidenced { return Err(bad("No evidence for an outcome")); }
+        }
         let prior = sqlx::query("SELECT override_reason, override_by FROM mm_matches WHERE id = ?")
             .bind(id).fetch_one(&mut *connection).await?;
         let updated = sqlx::query("UPDATE mm_matches SET status = ?, outcome = COALESCE(?, outcome), outcome_by = CASE WHEN ? IS NOT NULL THEN ? ELSE outcome_by END, override_reason = COALESCE(?, override_reason), override_by = CASE WHEN ? IS NOT NULL THEN ? ELSE override_by END, updated_at = ? WHERE id = ? AND status = ?")
@@ -327,6 +337,15 @@ impl MatchRepo {
         let event = sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, 'status_changed', ?, ?, ?)")
             .bind(id).bind(&now).bind(&actor_text).bind(from.as_str()).bind(to.as_str()).bind(detail)
             .execute(&mut *connection).await?;
+        if actor == Actor::Candidate && matches!(to, MatchStatus::Conversation | MatchStatus::Meeting | MatchStatus::Feedback | MatchStatus::Stopped) {
+            sqlx::query("INSERT INTO mm_match_events (match_id,at,actor,kind) VALUES (?,?,?,\'outcome_button\')")
+                .bind(id).bind(Utc::now().to_rfc3339()).bind(&actor_text).execute(&mut *connection).await?;
+        }
+        if to == MatchStatus::BothInterested {
+            crate::telegram::match_chat::open_on(connection, id).await?;
+        } else if to == MatchStatus::Declined {
+            crate::telegram::match_chat::end_on(connection, id).await?;
+        }
         if actor.is_agent() && matches!((from, to),
             (MatchStatus::Identified, MatchStatus::Recommended) | (MatchStatus::Recommended, MatchStatus::Reviewed)) {
             sqlx::query("INSERT INTO mm_agent_transition_undo (event_id, prior_override_reason, prior_override_by) VALUES (?, ?, ?)")
@@ -338,7 +357,7 @@ impl MatchRepo {
 
     /// Restore only the latest lifecycle event, atomically. A later move away and back still invalidates the receipt.
     pub async fn undo_agent_transition(pool: &SqlitePool, event_id: i64) -> Result<String, sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query("SELECT e.match_id, e.from_status, e.to_status, u.prior_override_reason, u.prior_override_by FROM mm_match_events e JOIN mm_agent_transition_undo u ON u.event_id = e.id JOIN mm_matches m ON m.id = e.match_id WHERE e.id = ? AND u.undone_at IS NULL AND m.status = e.to_status AND NOT EXISTS (SELECT 1 FROM mm_match_events later WHERE later.match_id = e.match_id AND later.id > e.id AND later.to_status IS NOT NULL)")
             .bind(event_id).fetch_optional(&mut *tx).await?.ok_or_else(|| bad("Transition is no longer undoable"))?;
         let id: String = row.get("match_id");
@@ -372,32 +391,69 @@ impl MatchRepo {
         new_status: Option<MatchStatus>,
         who: &str,
     ) -> Result<(), sqlx::Error> {
-        let actor_text = actor.as_text();
-        let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
-        sqlx::query("UPDATE mm_matches SET a_response = ?, b_response = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ?")
-            .bind(a.as_str()).bind(b.as_str()).bind(new_status.map(|s| s.as_str())).bind(&now).bind(id)
-            .execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, 'response_recorded', NULL, NULL, ?)")
-            .bind(id).bind(&now).bind(&actor_text).bind(format!("{who}: a={}, b={}", a.as_str(), b.as_str()))
-            .execute(&mut *tx).await?;
-        if let Some(to) = new_status {
-            sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, 'system', 'status_changed', ?, ?, 'follows from the responses')")
-                .bind(id).bind(&now).bind(from.as_str()).bind(to.as_str())
-                .execute(&mut *tx).await?;
-        }
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::record_responses_on(&mut tx, actor, id, from, a, b, new_status, who).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub async fn set_outcome_as(pool: &SqlitePool, actor: Actor, id: &str, outcome: Outcome) -> Result<(), sqlx::Error> {
+    pub(crate) async fn record_one_response(pool: &SqlitePool, id: &str, side: &str, response: Interest) -> Result<(MatchStatus, MatchStatus), sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(&format!("SELECT {COLS} FROM mm_matches WHERE id=? AND org_id=?"))
+            .bind(id).bind(ORG).fetch_one(&mut *tx).await?;
+        let pair = row_to_match(&row)?;
+        if !matchmaking_core::can_record_responses(pair.status) { return Err(bad("Match status changed")); }
+        let (first, second) = match side {
+            "a" => (response, pair.b_response),
+            "b" => (pair.a_response, response),
+            _ => return Err(bad("Unknown match side")),
+        };
+        let next = matchmaking_core::apply_responses(pair.status, first, second);
+        Self::record_responses_on(&mut tx, Actor::Matchmaker, id, pair.status, first, second, next, side).await?;
+        tx.commit().await?;
+        Ok((pair.status, next.unwrap_or(pair.status)))
+    }
+
+    async fn record_responses_on(
+        conn: &mut sqlx::SqliteConnection, actor: Actor, id: &str, from: MatchStatus,
+        a: Interest, b: Interest, new_status: Option<MatchStatus>, who: &str,
+    ) -> Result<(), sqlx::Error> {
         let actor_text = actor.as_text();
         let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
-        sqlx::query("UPDATE mm_matches SET outcome = ?, outcome_by = ?, updated_at = ? WHERE id = ?").bind(outcome.as_str()).bind(&actor_text).bind(&now).bind(id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, 'outcome_recorded', NULL, NULL, ?)")
-            .bind(id).bind(&now).bind(&actor_text).bind(outcome.as_str()).execute(&mut *tx).await?;
+        let updated = sqlx::query("UPDATE mm_matches SET a_response = ?, b_response = ?, status = COALESCE(?, status), updated_at = ? WHERE id = ? AND status=?")
+            .bind(a.as_str()).bind(b.as_str()).bind(new_status.map(|s| s.as_str())).bind(&now).bind(id).bind(from.as_str())
+            .execute(&mut *conn).await?;
+        if updated.rows_affected() != 1 { return Err(bad("Match status changed")); }
+        sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, 'response_recorded', NULL, NULL, ?)")
+            .bind(id).bind(&now).bind(&actor_text).bind(format!("{who}: a={}, b={}", a.as_str(), b.as_str()))
+            .execute(&mut *conn).await?;
+        if let Some(to) = new_status {
+            if to == MatchStatus::BothInterested {
+                crate::telegram::match_chat::open_on(conn, id).await?;
+            } else if to == MatchStatus::Declined {
+                crate::telegram::match_chat::end_on(conn, id).await?;
+            }
+            sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, 'system', 'status_changed', ?, ?, 'follows from the responses')")
+                .bind(id).bind(&now).bind(from.as_str()).bind(to.as_str())
+                .execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_outcome_as(pool: &SqlitePool, actor: Actor, id: &str, outcome: Outcome) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::set_outcome_on(&mut tx, actor, id, outcome, false).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn set_outcome_on(conn: &mut sqlx::SqliteConnection, actor: Actor, id: &str, outcome: Outcome, evidenced: bool) -> Result<(), sqlx::Error> {
+        let actor_text = actor.as_text();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE mm_matches SET outcome=?,outcome_by=?,updated_at=?,agent_outcome_evidenced=? WHERE id=?")
+            .bind(outcome.as_str()).bind(&actor_text).bind(&now).bind(evidenced).bind(id).execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, 'outcome_recorded', NULL, NULL, ?)")
+            .bind(id).bind(&now).bind(&actor_text).bind(outcome.as_str()).execute(conn).await?;
         Ok(())
     }
 
@@ -405,7 +461,7 @@ impl MatchRepo {
     pub async fn set_hold_as(pool: &SqlitePool, actor: Actor, id: &str, reason: Option<&str>) -> Result<(), sqlx::Error> {
         let actor_text = actor.as_text();
         let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE mm_matches SET hold_reason = ?, updated_at = ? WHERE id = ?").bind(reason).bind(&now).bind(id).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, ?, NULL, NULL, ?)")
             .bind(id).bind(&now).bind(&actor_text).bind(if reason.is_some() { "info_requested" } else { "hold_cleared" }).bind(reason)
@@ -417,7 +473,7 @@ impl MatchRepo {
     pub async fn set_hidden_as(pool: &SqlitePool, actor: Actor, id: &str, hidden: bool) -> Result<(), sqlx::Error> {
         let actor_text = actor.as_text();
         let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE mm_matches SET hidden = ?, updated_at = ? WHERE id = ?").bind(hidden).bind(&now).bind(id).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO mm_match_events (match_id, at, actor, kind, from_status, to_status, detail) VALUES (?, ?, ?, ?, NULL, NULL, NULL)")
             .bind(id).bind(&now).bind(&actor_text).bind(if hidden { "hidden" } else { "unhidden" }).execute(&mut *tx).await?;
@@ -428,7 +484,7 @@ impl MatchRepo {
     pub async fn add_note_as(pool: &SqlitePool, actor: Actor, id: &str, text: &str) -> Result<(), sqlx::Error> {
         let actor_text = actor.as_text();
         let now = Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO mm_match_notes (match_id, text, created_at) VALUES (?, ?, ?)").bind(id).bind(text).bind(&now).execute(&mut *tx).await?;
         sqlx::query("UPDATE mm_matches SET updated_at = ? WHERE id = ?").bind(&now).bind(id).execute(&mut *tx).await?;
         // the event deliberately carries no text

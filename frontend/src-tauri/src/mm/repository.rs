@@ -260,7 +260,7 @@ impl MmRepository {
             .unwrap_or(0);
         if seeded < FIELD_SEED_VERSION {
             let defaults = matchmaking_core::default_registry();
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             for (i, def) in defaults.defs().enumerate() {
                 let json = serde_json::to_string(def).map_err(|e| bad(e.to_string()))?;
                 sqlx::query("INSERT OR IGNORE INTO mm_field_definitions (org_id, key, definition, sort_order) VALUES (?, ?, ?, ?)")
@@ -671,7 +671,7 @@ impl MmRepository {
         def.name = name.to_string();
         def.version = 1;
         let json = serde_json::to_string(&def).map_err(|e| bad(e.to_string()))?;
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO mm_rule_sets (id, org_id, name, description, current_version, archived, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 0, ?, ?)")
             .bind(&id).bind(ORG).bind(name).bind(description).bind(&now).bind(&now)
             .execute(&mut *tx).await?;
@@ -691,7 +691,7 @@ impl MmRepository {
         def: &RuleSet,
         note: Option<&str>,
     ) -> Result<u32, sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: Option<i64> = sqlx::query_scalar("SELECT current_version FROM mm_rule_sets WHERE id = ? AND org_id = ?")
             .bind(id).bind(ORG).fetch_optional(&mut *tx).await?;
         let next = current.ok_or_else(|| bad("Rule set not found"))? as u32 + 1;

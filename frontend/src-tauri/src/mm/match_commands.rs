@@ -3,7 +3,7 @@ use super::repository::MmRepository;
 use super::scoring_config_repo::ScoringConfigRepo;
 use crate::state::AppState;
 use matchmaking_core::{
-    apply_responses, can_record_outcome, can_record_responses, score_pair, validate_text_for, validate_transition_by_for, Interest, MatchStatus,
+    can_record_outcome, can_record_responses, score_pair, validate_text_for, validate_transition_by_for, Interest, MatchStatus,
     Outcome, RuleSet, ScoringConfig, TransitionContext, TransitionRequest,
     describe_preference_for, localize_scorecard_json, FindingSource, Locale,
 };
@@ -600,19 +600,15 @@ pub(crate) async fn set_response_inner(pool: &SqlitePool, id: &str, side: &str, 
             )
             .into());
     }
-    let (a, b) = match side {
-        "a" => (response, m.b_response),
-        "b" => (m.a_response, response),
-        _ => return Err(locale.pick("side must be 'a' or 'b'", "سمت باید «a» یا «b» باشد").into()),
-    };
-    let next = apply_responses(m.status, a, b);
-    MatchRepo::record_responses(pool, id, m.status, a, b, next, side).await.map_err(err)?;
-    MmRepository::audit(pool, "match_response", "match", id, next.map(|s| s.as_str())).await;
-    let new_status = next.unwrap_or(m.status);
-    if new_status != m.status {
-        crate::telegram::notify::after_status_change(pool, id, m.status, new_status).await;
+    if !matches!(side, "a" | "b") {
+        return Err(locale.pick("side must be 'a' or 'b'", "سمت باید «a» یا «b» باشد").into());
     }
-    Ok((m.status, new_status))
+    let (previous, new_status) = MatchRepo::record_one_response(pool, id, side, response).await.map_err(err)?;
+    MmRepository::audit(pool, "match_response", "match", id, Some(new_status.as_str())).await;
+    if new_status != previous {
+        crate::telegram::notify::after_status_change(pool, id, previous, new_status).await;
+    }
+    Ok((previous, new_status))
 }
 
 /// Record whether a person is interested in the introduction. Two "yes" answers advance the match; a "no" ends it.

@@ -393,10 +393,10 @@ async fn introduction_flow_both_say_yes() {
     assert!(!texts(&r).contains("will let you know"), "no duplicate chatter");
     let row = MatchRepo::get(&pool, &m).await.unwrap().unwrap();
     assert_eq!(row.status, MatchStatus::BothInterested);
-    for (who, other) in [("pa", "Someone"), ("pb", "Someone")] {
+    for who in ["pa", "pb"] {
         let msgs = outbox(&pool, who).await;
         let good = msgs.iter().find(|r| r.kind == "both_interested").expect("both-interested notice");
-        assert!(good.text.contains(other) && !good.text.contains("+989") && !good.text.contains("sara_k"));
+        assert!(good.text.contains("anonymously") && !good.text.contains("+989") && !good.text.contains("sara_k"));
     }
     // a person may still change their mind before contact is exchanged: that ends the introduction, neutrally for the other
     let r = press(&pool, 100, &format!("intro:n:{m}")).await;
@@ -1722,7 +1722,7 @@ async fn agent_template_conversations_accept_with_buttons_or_decline_neutrally_i
             .await;
             let row = MatchRepo::get(&pool, &m).await.unwrap().unwrap();
             if accept {
-                assert_eq!(row.status, MatchStatus::ContactExchanged);
+                assert_eq!(row.status, MatchStatus::BothInterested);
                 assert_eq!(
                     (row.a_response, row.b_response),
                     (Interest::Interested, Interest::Interested)
@@ -1748,15 +1748,13 @@ async fn agent_template_conversations_accept_with_buttons_or_decline_neutrally_i
                         && e.actor == "agent:51"));
                 assert!(events
                     .iter()
-                    .any(|e| e.to_status.as_deref() == Some("contact_exchanged")
+                    .any(|e| e.to_status.as_deref() == Some("both_interested")
                         && e.actor == "system"));
                 press(&pool, 200, &format!("intro:y:{m}")).await;
                 let pa_messages = outbox(&pool, "pa").await;
-                assert_eq!(pa_messages.len(), 3, "introduction, both-interested, and the outcome prompt");
-                let outcome = pa_messages.iter().find(|msg| msg.kind == "match_outcome").expect("an outcome prompt");
-                let kb = outcome.keyboard.as_ref().expect("outcome buttons");
-                assert!(kb.iter().flatten().any(|b| b.callback_data == format!("outcome:met:{m}")));
-                assert!(kb.iter().flatten().any(|b| b.callback_data == format!("outcome:no:{m}")));
+                assert_eq!(pa_messages.len(), 2);
+                assert!(pa_messages.iter().all(|msg| msg.kind != "match_outcome"));
+                assert!(super::match_chat::is_open(&pool, &m).await.unwrap());
             } else {
                 assert_eq!(row.status, MatchStatus::Declined);
                 let notice = outbox(&pool, "pa")
@@ -1955,7 +1953,7 @@ async fn agent_follow_up_templates_deliver_and_buttons_preserve_candidate_author
             .await;
             let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
             if accept {
-                assert_eq!(m.status, MatchStatus::ContactExchanged);
+                assert_eq!(m.status, MatchStatus::BothInterested);
                 assert_eq!(
                     (m.a_response, m.b_response),
                     (Interest::Interested, Interest::Interested)
@@ -4574,4 +4572,121 @@ async fn registration_questions_show_only_their_label() {
         assert!(!texts(&last).contains("Step "), "{}", texts(&last));
     }
     assert!(!texts(&last).contains("Step "), "{}", texts(&last));
+}
+
+#[tokio::test]
+async fn paid_introduction_chat_relays_and_releases_only_after_both_payments() {
+    use super::match_chat;
+    use matchmaking_core::autonomy::Actor;
+
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[("full_name", txt("Sara Karimi"))]).await;
+    make_profile(&pool, "pb", &[("full_name", txt("Ali Rezaei"))]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    sqlx::query("UPDATE mm_telegram_links SET username=CASE chat_id WHEN 100 THEN 'sara_k' ELSE NULL END")
+        .execute(&pool).await.unwrap();
+    let id = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &id).await;
+    for chat in [100, 200] {
+        press(&pool, chat, &format!("intro:y:{id}")).await;
+    }
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::BothInterested);
+    assert!(match_chat::is_open(&pool, &id).await.unwrap());
+    for (sender, recipient) in [(100, 200), (200, 100)] {
+        press(&pool, sender, &format!("chat:{id}")).await;
+        let replies = say(&pool, sender, "سلام <دوست>").await;
+        assert!(matches!(&replies[..], [Reply::Send { chat_id, text, .. }]
+            if *chat_id == recipient && text == "<b>پیام از طرف مقابل</b>\nسلام &lt;دوست&gt;"));
+    }
+    for contact in ["۰۹۱۲ ۳۴۵ ۶۷۸۹", "@handle", "example.com", "test@example.org", "واتساپ آیدی"] {
+        let replies = say(&pool, 100, contact).await;
+        assert!(matches!(&replies[..], [Reply::Send { chat_id: 100, text, .. }] if text.contains("برای امنیت هر دو نفر")));
+    }
+    for (field, payload) in [
+        ("voice", serde_json::json!({"file_id":"voice-id"})),
+        ("photo", serde_json::json!([{"file_id":"photo-id"}])),
+    ] {
+        let mut message = serde_json::json!({"message_id":42,"from":{"id":100},"chat":{"id":100,"type":"private"}});
+        message[field] = payload;
+        let update = serde_json::from_value(serde_json::json!({"update_id":42,"message":message})).unwrap();
+        let replies = super::engine::handle_update(&pool, update).await.unwrap();
+        assert!(matches!(&replies[..], [Reply::RelayMedia { chat_id: 200, voice, file_id, .. }]
+            if *voice == (field == "voice") && file_id == &format!("{field}-id")));
+    }
+    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_match_chat_messages WHERE match_id=? AND blocked=1")
+        .bind(&id).fetch_one(&pool).await.unwrap();
+    assert_eq!(blocked, 5);
+    let deadline: i64 = sqlx::query_scalar("SELECT window_until FROM mm_match_chats WHERE match_id=?").bind(&id).fetch_one(&pool).await.unwrap();
+    match_chat::staff_action(&pool, 900, Actor::Matchmaker, &id, "e").await.unwrap();
+    let extended: i64 = sqlx::query_scalar("SELECT window_until FROM mm_match_chats WHERE match_id=?").bind(&id).fetch_one(&pool).await.unwrap();
+    assert_eq!(extended - deadline, 72 * 3600);
+    sqlx::query("UPDATE mm_match_chats SET window_until=0 WHERE match_id=?").bind(&id).execute(&pool).await.unwrap();
+    match_chat::expire(&pool).await.unwrap();
+    match_chat::expire(&pool).await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM mm_match_chats WHERE match_id=?").bind(&id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "awaiting_payment");
+    let notices = outbox(&pool, "pa").await;
+    assert_eq!(notices.iter().filter(|notice| notice.kind == "chat_awaiting_payment").count(), 1);
+    match_chat::staff_action(&pool, 900, Actor::Matchmaker, &id, "a").await.unwrap();
+    assert!(outbox(&pool, "pa").await.iter().all(|notice| notice.kind != "chat_contacts"));
+    match_chat::staff_action(&pool, 900, Actor::Matchmaker, &id, "b").await.unwrap();
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::ContactExchanged);
+    let first = outbox(&pool, "pa").await.into_iter().find(|notice| notice.kind == "chat_contacts").unwrap();
+    let second = outbox(&pool, "pb").await.into_iter().find(|notice| notice.kind == "chat_contacts").unwrap();
+    assert!(first.text.contains("tg://user?id=200") && !first.text.contains('@'));
+    assert!(second.text.contains("@sara_k") && second.text.contains("tg://user?id=100"));
+}
+
+#[tokio::test]
+async fn declining_an_open_chat_ends_the_relay() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[]).await;
+    make_profile(&pool, "pb", &[]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    let id = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &id).await;
+    for chat in [100, 200] {
+        press(&pool, chat, &format!("intro:y:{id}")).await;
+        if chat == 200 { press(&pool, chat, &format!("chat:{id}")).await; }
+    }
+    press(&pool, 100, &format!("outcome:no:{id}")).await;
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::Declined);
+    assert!(matches!(&say(&pool, 200, "سلام").await[..], [Reply::Send { chat_id: 200, .. }]));
+    assert!(outbox(&pool, "pb").await.iter().any(|notice| notice.kind == "not_going_ahead"));
+}
+
+#[tokio::test]
+async fn photo_write_retries_and_uses_a_photo_specific_message_on_persistent_contention() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    let api = ScriptApi::default();
+    let context = ctx(900);
+    sqlx::query("CREATE TRIGGER photo_lock BEFORE INSERT ON mm_profile_photos BEGIN SELECT RAISE(ABORT, 'database is locked'); END")
+        .execute(&pool).await.unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sqlx::query("DROP TRIGGER photo_lock").execute(&pool).await.unwrap();
+    };
+    let mut first = photo(100, "retry-photo", Some("retry-test-album"));
+    first.update_id = 701;
+    let (result, ()) = tokio::join!(super::worker::process_update(&pool, &api, first.clone(), &context), release);
+    result.unwrap();
+    super::worker::process_update(&pool, &api, first, &context).await.unwrap();
+    let mut second = photo(100, "second-photo", Some("retry-test-album"));
+    second.update_id = 702;
+    super::worker::process_update(&pool, &api, second, &context).await.unwrap();
+    assert_eq!(photo_rows(&pool, "p1").await.len(), 2);
+    assert_eq!(api.sent.lock().unwrap().len(), 1);
+    sqlx::query("CREATE TRIGGER photo_lock BEFORE INSERT ON mm_profile_photos BEGIN SELECT RAISE(ABORT, 'database is locked'); END")
+        .execute(&pool).await.unwrap();
+    let mut failed = photo(100, "unsaved-photo", None);
+    failed.update_id = 703;
+    super::worker::process_update(&pool, &api, failed, &context).await.unwrap();
+    assert_eq!(photo_rows(&pool, "p1").await.len(), 2);
+    let replies = api.sent.lock().unwrap();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[1].1, super::render::photo_save_error());
 }

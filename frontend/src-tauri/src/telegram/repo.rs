@@ -239,7 +239,7 @@ pub async fn set_notifications(pool: &SqlitePool, profile_id: &str, enabled: boo
 /// Remove the link, pending messages and conversation state. The profile itself is untouched.
 pub async fn delete_link(pool: &SqlitePool, profile_id: &str) -> Result<(), sqlx::Error> {
     let chat: Option<i64> = sqlx::query_scalar("SELECT chat_id FROM mm_telegram_links WHERE profile_id = ?").bind(profile_id).fetch_optional(pool).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE mm_outbox SET status = 'cancelled' WHERE profile_id = ? AND status = 'pending'").bind(profile_id).execute(&mut *tx).await?;
     if let Some(c) = chat {
         sqlx::query("DELETE FROM mm_telegram_state WHERE chat_id = ?").bind(c).execute(&mut *tx).await?;
@@ -285,7 +285,7 @@ pub async fn create_invite(pool: &SqlitePool, profile_id: &str) -> Result<Invite
     }
     let now = Utc::now();
     let expires = (now + Duration::hours(INVITE_HOURS)).to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE mm_telegram_invites SET revoked = 1 WHERE profile_id = ? AND used_at IS NULL").bind(profile_id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO mm_telegram_invites (profile_id, code_hash, created_at, expires_at) VALUES (?, ?, ?, ?)")
         .bind(profile_id).bind(hash_code(&code)).bind(now.to_rfc3339()).bind(&expires)

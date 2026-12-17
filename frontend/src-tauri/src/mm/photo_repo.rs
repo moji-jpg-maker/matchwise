@@ -225,7 +225,7 @@ impl PhotoRepo {
     /// Append a photo in the next free slot. Returns `None` when the profile already has ten photos; the limit and
     /// the position are read inside one transaction so two additions cannot take the same slot.
     pub async fn append(pool: &SqlitePool, photo: &PhotoRow) -> Result<Option<PhotoRow>, sqlx::Error> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_profile_photos WHERE profile_id = ? AND org_id = ?")
             .bind(&photo.profile_id)
             .bind(ORG)

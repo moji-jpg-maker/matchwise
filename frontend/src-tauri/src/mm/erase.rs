@@ -15,7 +15,7 @@ use sqlx::SqlitePool;
 pub async fn erase_profile(pool: &SqlitePool, store: &PhotoStore, profile_id: &str) -> Result<u64, String> {
     let err = |e: sqlx::Error| e.to_string();
     let link = crate::telegram::repo::link_by_profile(pool, profile_id).await.map_err(err)?;
-    let mut tx = pool.begin().await.map_err(err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     if let Some(link) = &link {
         // Queue the farewell first: once the link is gone there is no chat id left to address.
         sqlx::query("INSERT INTO mm_candidate_farewells (chat_id, locale, created_at) VALUES (?, ?, ?)")

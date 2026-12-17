@@ -43,6 +43,9 @@ fn kind_label(loc: Locale, kind: &str) -> String {
         "data_request" => loc.pick("Data request", "درخواست داده").to_string(),
         "invite_needed" => loc.pick("Invite needed", "نیازمند دعوت‌نامه").to_string(),
         "duplicate" => loc.pick("Possible duplicate", "احتمال تکرار").to_string(),
+        "mutual_interest" => loc.pick("Mutual interest", "علاقه متقابل").to_string(),
+        "awaiting_payment" => loc.pick("Awaiting payment", "در انتظار پرداخت").to_string(),
+        "contact_link_only" => loc.pick("Telegram username missing; shared profile link only", "نام کاربری تلگرام موجود نبود؛ فقط پیوند پروفایل ارسال شد").to_string(),
         _ => kind.to_string(),
     }
 }
@@ -74,6 +77,22 @@ pub async fn screen(pool: &SqlitePool, loc: Locale) -> (String, Keyboard) {
         back(loc),
     ];
     (text, keyboard)
+}
+
+pub async fn paid_chats(pool: &SqlitePool, loc: Locale) -> Result<(String, Keyboard), String> {
+    let events: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT e.id,e.kind,e.profile_id FROM mm_staff_inbox_events e
+         JOIN mm_match_chats c ON c.match_id=e.ref_id
+         WHERE (e.kind='awaiting_payment' AND c.status='awaiting_payment')
+            OR (e.kind='mutual_interest' AND c.status='open')
+            OR (e.kind='contact_link_only' AND c.status='shared')
+         GROUP BY e.ref_id,e.kind HAVING e.id=max(e.id) ORDER BY e.id DESC LIMIT 30")
+        .fetch_all(pool).await.map_err(|error| error.to_string())?;
+    let mut keyboard: Keyboard = events.iter().map(|(id, kind, profile)| {
+        vec![button(format!("{}: {}", kind_label(loc, kind), short(profile)), format!("ib:o:{id}"))]
+    }).collect();
+    keyboard.push(back(loc));
+    Ok((loc.pick("Paid introductions", "معرفی‌های دارای پرداخت").into(), keyboard))
 }
 
 pub async fn messages_list(pool: &SqlitePool, loc: Locale) -> (String, Keyboard) {
@@ -467,6 +486,10 @@ pub async fn open_event(pool: &SqlitePool, event_id: i64, chat_id: i64, loc: Loc
         return vec![Reply::text(chat_id, stale_button(loc))];
     };
     match event.kind.as_str() {
+        "mutual_interest" | "awaiting_payment" | "contact_link_only" => {
+            let Some(id) = event.ref_id else { return vec![Reply::text(chat_id, stale_button(loc))] };
+            vec![Reply::with_keyboard(chat_id, kind_label(loc, &event.kind), crate::telegram::match_chat::staff_keyboard(&id))]
+        }
         "message" => thread(pool, &event.profile_id, chat_id, loc).await,
         "data_request" => {
             let (text, keyboard) = requests_list(pool, loc).await;

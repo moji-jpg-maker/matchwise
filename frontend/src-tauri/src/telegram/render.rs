@@ -39,6 +39,10 @@ pub fn esc(s: &str) -> String {
 
 /// The one text shown when an update fails for a reason we cannot explain to the person. Persian-first, since both
 /// bots serve Persian speakers by default.
+pub fn photo_save_error() -> &'static str {
+    "این عکس ذخیره نشد؛ لطفاً دوباره بفرستید."
+}
+
 pub fn generic_error(locale: Locale) -> String {
     locale
         .pick(
@@ -727,10 +731,10 @@ pub fn friendly_status(locale: Locale, status: MatchStatus, my_answer_given: boo
     }
 }
 
-pub fn both_interested_text(locale: Locale, other_name: &str) -> String {
+pub fn both_interested_text(locale: Locale, hours: u32) -> String {
     match locale {
-        Locale::En => format!("Good news: you and <b>{}</b> are both interested. Your matchmaker will be in touch to arrange the next step.", esc(other_name)),
-        Locale::Fa => format!("خبر خوب: شما و <b>{}</b> هر دو علاقه‌مند هستید. مشاورتان برای هماهنگی مرحله بعد با شما تماس می‌گیرد.", user_text(locale, other_name)),
+        Locale::En => format!("You’re both interested. You can talk here anonymously for {hours} hours. Matchmakers can review the conversation."),
+        Locale::Fa => format!("هر دو علاقه‌مند هستید. می‌توانید تا {} ساعت اینجا ناشناس گفتگو کنید. مشاوران می‌توانند گفتگو را بررسی کنند.", matchmaking_core::localize_digits(locale, &hours.to_string())),
     }
 }
 

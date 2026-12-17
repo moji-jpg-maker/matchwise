@@ -400,6 +400,7 @@ pub(crate) async fn next_action(
     }
     for (pair, _) in &target_matches {
         if pair.outcome.is_some()
+            && tools::can_close_with_outcome(pool, &pair.id).await?
             && matches!(
                 pair.status,
                 MatchStatus::ContactExchanged
@@ -464,10 +465,11 @@ async fn checkpoint_action(pool: &SqlitePool, target: &str) -> Result<Option<Val
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT s.observation, s.subject_key FROM mm_agent_steps s
          JOIN mm_agent_runs r ON r.id=s.run_id
-         WHERE r.org_id=? AND s.kind='checkpoint' AND s.status='executing'
+         WHERE r.org_id=? AND s.kind='checkpoint' AND s.status='executing' AND s.due_at<=?
          ORDER BY s.due_at, s.id",
     )
     .bind(crate::mm::repository::ORG)
+    .bind(chrono::Utc::now().timestamp())
     .fetch_all(pool)
     .await
     .map_err(|error| error.to_string())?;
@@ -504,6 +506,7 @@ async fn checkpoint_action(pool: &SqlitePool, target: &str) -> Result<Option<Val
             continue;
         }
         if pair.outcome.is_some()
+            && tools::can_close_with_outcome(pool, &pair.id).await?
             && matches!(
                 pair.status,
                 MatchStatus::ContactExchanged
@@ -516,7 +519,7 @@ async fn checkpoint_action(pool: &SqlitePool, target: &str) -> Result<Option<Val
                 "match_id":match_id,"to_status":"closed"
             }})));
         }
-        if can_record_outcome(pair.status) {
+        if checkpoint == "close" && can_record_outcome(pair.status) {
             return Ok(Some(json!({"tool":"record_outcome","args":{
                 "match_id":match_id,"outcome":"unknown"
             }})));

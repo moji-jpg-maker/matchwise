@@ -4667,11 +4667,17 @@ async fn l4_full_flow_introduces_messages_and_closes_with_agent_outcome() {
     );
     telegram_press(&pool, 200, &format!("intro:y:{id}")).await;
     let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
-    assert_eq!(m.status, MatchStatus::ContactExchanged);
+    assert_eq!(m.status, MatchStatus::BothInterested);
     assert_eq!(
         (m.a_response, m.b_response),
         (Interest::Interested, Interest::Interested)
     );
+    sqlx::query("UPDATE mm_match_chats SET window_until=0 WHERE match_id=?").bind(&id).execute(&pool).await.unwrap();
+    crate::telegram::match_chat::expire(&pool).await.unwrap();
+    for side in ["a", "b"] {
+        crate::telegram::match_chat::staff_action(&pool, 900, matchmaking_core::autonomy::Actor::Matchmaker, &id, side).await.unwrap();
+    }
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::ContactExchanged);
 
     // A free-text feedback reply is queued as untrusted input, never as Interest.
     telegram_say(&pool, 200, "We met for coffee and want to keep talking").await;
@@ -5592,4 +5598,17 @@ async fn an_approved_pair_with_an_unlinked_side_is_held_for_invite() {
     assert!(open >= 1, "an invite-needed item is raised");
     let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_outbox WHERE bot='candidate'").fetch_one(&pool).await.unwrap();
     assert_eq!(outbox, 0, "nothing is sent while the introduction is held");
+}
+
+#[tokio::test]
+async fn agent_outcome_requires_participant_evidence_after_contact() {
+    let _serial = serial().await;
+    let (pool, rules) = setup(Level::L2Supervised).await;
+    let id = pair_at(&pool, &rules, MatchStatus::ContactExchanged).await;
+    let action = serde_json::from_value::<Action>(call("record_outcome", json!({"match_id":id,"outcome":"first_meeting"}))).unwrap();
+    assert_eq!(super::tools::check_match_action(&pool, "target", &action, Locale::En).await.unwrap_err(), "No evidence for an outcome");
+    sqlx::query("UPDATE mm_matches SET outcome='interested',outcome_by='agent:12' WHERE id=?").bind(&id).execute(&pool).await.unwrap();
+    assert!(!super::tools::can_close_with_outcome(&pool, &id).await.unwrap());
+    crate::telegram::repo::add_inbound_message(&pool, "target", "We met", Some(&id)).await.unwrap();
+    super::tools::check_match_action(&pool, "target", &action, Locale::En).await.unwrap();
 }

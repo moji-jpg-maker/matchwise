@@ -332,7 +332,9 @@ pub async fn open_database(
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(!existing)
-        .pragma("key", key_pragma_value(&key));
+        .pragma("key", key_pragma_value(&key))
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(5));
     SqlitePool::connect_with(options).await
 }
 

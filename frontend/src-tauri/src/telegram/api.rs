@@ -72,6 +72,15 @@ pub trait TelegramApi: Send + Sync {
         self.send_message(chat_id, html, None).await
     }
     /// Send one photo already known to Telegram by its `file_id`.
+    async fn send_voice(&self, _chat_id: i64, _file_id: &str, _caption: &str) -> Result<(), TgError> {
+        Err(TgError::Other("Voice delivery is unavailable".into()))
+    }
+
+    async fn send_relay_photo(&self, chat_id: i64, file_id: &str, caption: &str) -> Result<(), TgError> {
+        self.send_message(chat_id, caption, None).await?;
+        self.send_photo(chat_id, file_id).await
+    }
+
     async fn send_photo(&self, chat_id: i64, file_id: &str) -> Result<(), TgError> {
         let _ = (chat_id, file_id);
         Ok(())
@@ -128,6 +137,13 @@ pub trait TelegramApi: Send + Sync {
 /// Perform one reply. Errors for purely cosmetic actions (a toast, button clean-up) are ignored by the caller.
 pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
     match reply {
+        Reply::RelayMedia { chat_id, voice, file_id, caption } => {
+            if *voice {
+                api.send_voice(*chat_id, file_id, caption).await
+            } else {
+                api.send_relay_photo(*chat_id, file_id, caption).await
+            }
+        }
         Reply::Send { chat_id, text, keyboard } => {
             api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), keyboard.as_ref()).await.map(|_| ())
         }
@@ -338,6 +354,14 @@ impl TelegramApi for HttpTelegramApi {
 
     async fn send_photo(&self, chat_id: i64, file_id: &str) -> Result<(), TgError> {
         self.call("sendPhoto", json!({ "chat_id": chat_id, "photo": file_id })).await.map(|_| ())
+    }
+
+    async fn send_voice(&self, chat_id: i64, file_id: &str, caption: &str) -> Result<(), TgError> {
+        self.call("sendVoice", json!({ "chat_id": chat_id, "voice": file_id, "caption": caption, "parse_mode": "HTML" })).await.map(|_| ())
+    }
+
+    async fn send_relay_photo(&self, chat_id: i64, file_id: &str, caption: &str) -> Result<(), TgError> {
+        self.call("sendPhoto", json!({ "chat_id": chat_id, "photo": file_id, "caption": caption, "parse_mode": "HTML" })).await.map(|_| ())
     }
 
     async fn send_photo_bytes(&self, chat_id: i64, bytes: Vec<u8>, mime: &str) -> Result<(), TgError> {

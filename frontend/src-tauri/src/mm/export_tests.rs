@@ -107,6 +107,8 @@ async fn a_finished_match_shows_its_outcome_and_an_overridden_one_is_marked() {
     )
     .await
     .unwrap();
+    sqlx::query("UPDATE mm_match_chats SET status='shared', a_paid_at=created_at, b_paid_at=created_at, a_paid_by=1, b_paid_by=1 WHERE match_id=?")
+        .bind(&id).execute(&pool).await.unwrap();
     MatchRepo::record_transition(&pool, &id, MatchStatus::BothInterested, MatchStatus::ContactExchanged, None, None, None).await.unwrap();
     MatchRepo::set_outcome(&pool, &id, Outcome::FirstMeeting).await.unwrap();
     MatchRepo::record_transition(&pool, &id, MatchStatus::ContactExchanged, MatchStatus::Stopped, None, None, None).await.unwrap();

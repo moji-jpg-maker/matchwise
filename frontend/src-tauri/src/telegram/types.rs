@@ -29,6 +29,12 @@ pub struct Message {
     #[serde(default)]
     pub photo: Option<Vec<PhotoSize>>,
     #[serde(default)]
+    pub voice: Option<Voice>,
+    #[serde(default)]
+    pub entities: Vec<MessageEntity>,
+    #[serde(default)]
+    pub caption_entities: Vec<MessageEntity>,
+    #[serde(default)]
     pub document: Option<Document>,
     /// Text that came with a photo or document. Photos are stored as they are, so captions are not read.
     #[serde(default)]
@@ -56,6 +62,17 @@ pub struct ForwardOrigin {
     pub message_id: Option<i64>,
     #[serde(default)]
     pub date: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Voice {
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageEntity {
+    #[serde(rename = "type")]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,6 +169,7 @@ pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton 
 /// What the bot wants to do in response to an update. The caller performs these against the real API (or a test double).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
+    RelayMedia { chat_id: i64, voice: bool, file_id: String, caption: String },
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
     /// A message with a reply keyboard whose first button shares the person's phone number. `extra_button`, when
     /// set, is a second plain reply button (the wizard's exit).

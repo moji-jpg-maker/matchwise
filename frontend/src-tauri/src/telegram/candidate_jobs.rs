@@ -52,7 +52,7 @@ pub(super) async fn used_template(pool: &SqlitePool, profile_id: &str) -> Result
 }
 
 pub(super) async fn enqueue(pool: &SqlitePool, link: &Link, read_count: usize, initial_field_count: usize) -> Result<i64, String> {
-    let mut tx = pool.begin().await.map_err(err)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO mm_candidate_jobs (chat_id, profile_id, status, read_count, created_at, updated_at)
         VALUES (?, ?, 'starting', ?, datetime('now'), datetime('now')) RETURNING id",

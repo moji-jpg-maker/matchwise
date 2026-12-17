@@ -94,7 +94,7 @@ impl ExposureRepo {
         // One reading for the whole batch: the rows are the single list that was on screen at that moment.
         // Successive searches can share an instant; `id` is the tiebreaker for their order.
         let now = chrono::Utc::now().to_rfc3339();
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         for r in rows {
             sqlx::query(
                 "INSERT INTO mm_exposure (search_id, profile_id, candidate_id, rule_set_id, rule_set_version,

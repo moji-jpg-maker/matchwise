@@ -331,6 +331,7 @@ pub async fn reload_config(
     if let Err(error) = provision::apply_config(pool, &new, level).await {
         return Err(ReloadError::Failed(error));
     }
+    crate::telegram::match_chat::configure(loaded.config.introductions.chat_window_hours);
     match staff_chat_id {
         Some(chat) => {
             crate::mm::repository::MmRepository::audit_as_staff(
@@ -538,6 +539,7 @@ async fn daemon(options: Options) -> i32 {
 
     // Merge the bot-written overrides on top of the file before anything reads the configuration. A reload does the
     // same, so what the bot saved survives a restart and a reload.
+    crate::telegram::match_chat::configure(config.introductions.chat_window_hours);
     let config = match super::overrides::effective(&config, &pool).await {
         Ok(config) => config,
         Err(error) => {
