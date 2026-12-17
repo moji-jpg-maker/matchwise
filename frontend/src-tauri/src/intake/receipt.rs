@@ -36,7 +36,7 @@ pub fn collecting_text(locale: Locale, photos: usize, has_text: bool) -> String 
 }
 
 pub fn queued_text(locale: Locale, position: Option<i64>) -> String {
-    match (locale, position) {
+    match (locale, position.filter(|n| *n >= 1)) {
         (Locale::En, Some(n)) => format!("📥 Queued to build the profile — #{n} in line. This message updates when it is ready."),
         (Locale::En, None) => "📥 Queued to build the profile. This message updates when it is ready.".to_string(),
         (Locale::Fa, Some(n)) => format!(
@@ -55,6 +55,84 @@ pub fn orphan_text(locale: Locale) -> String {
             "⚠️ این عکس ذخیره نشد: متنی همراهش نبود، پس معلوم نیست مال کدام پروفایل است. برای پروفایل موجود: پروفایل را پیدا کنید › عکس‌ها › افزودن عکس. برای پروفایل تازه: عکس را همراه متن معرفی دوباره بفرستید.",
         )
         .to_string()
+}
+
+pub async fn render(
+    pool: &sqlx::SqlitePool, row: &QueueRow, locale: Locale, max: i64, held: Option<&str>,
+) -> (String, Option<Keyboard>, bool) {
+    use crate::mm::{repository::MmRepository, photo_repo::PhotoRepo};
+    use super::repo;
+    let attempt = localized(locale, row.attempts);
+    let reason = || failure(locale, Failure::classify(row.error.as_deref().unwrap_or("")));
+    let (text, keyboard, final_) = match row.status.as_str() {
+        "collecting" => (collecting_text(locale, row.photos.len(), !row.text.trim().is_empty()), None, false),
+        "queued" if row.error.as_deref() == Some("restart_resume") =>
+            (locale.pick("🔁 Resuming after restart…", "🔁 ادامه پس از راه‌اندازی دوباره…").into(), None, false),
+        "queued" if row.next_attempt_at > 0 => {
+            let next = localized(locale, row.attempts + 1);
+            let secs = localized(locale, (row.next_attempt_at - chrono::Utc::now().timestamp()).max(0));
+            let reason = reason();
+            let text = match locale {
+                Locale::En => format!("⚠️ Attempt {attempt} failed: {reason}\n🔁 Attempt {next} in about {secs} seconds."),
+                Locale::Fa => format!("⚠️ تلاش {attempt} ناموفق بود: {reason}\n🔁 تلاش {next} حدود {secs} ثانیه دیگر."),
+            };
+            (text, None, false)
+        }
+        "queued" => (match held {
+            Some(reason) => held_text(locale, reason),
+            None => queued_text(locale, repo::queue_position(pool, row).await.ok()),
+        }, None, false),
+        "processing" => {
+            let mut text = locale.pick("⚙️ Building the profile…", "⚙️ در حال ساخت پروفایل…").to_string();
+            if row.attempts > 1 {
+                text.push_str(&format!(" ({attempt} {} {})", locale.pick("of", "از"), localized(locale, max)));
+            }
+            (text, None, false)
+        }
+        "failed" => {
+            let reason = reason();
+            let text = match locale {
+                Locale::En => format!("⚠️ Intake failed after {attempt} attempt(s): {reason}"),
+                Locale::Fa => format!("⚠️ ساخت پس از {attempt} تلاش ناموفق بود: {reason}"),
+            };
+            (text, Some(vec![vec![button(locale.pick("🔄 Try again", "🔄 تلاش دوباره"), format!("in:rr:{}", row.id))]]), true)
+        }
+        "duplicate" => {
+            let profile: Option<String> = sqlx::query_scalar(
+                "SELECT profile_id FROM mm_intake_queue WHERE org_id=? AND text_hash=? AND status='done' AND profile_id IS NOT NULL ORDER BY id LIMIT 1"
+            ).bind(crate::mm::repository::ORG).bind(&row.text_hash).fetch_optional(pool).await.ok().flatten();
+            let keyboard = profile.map(|id| vec![vec![button(locale.pick("Open", "باز کردن"), format!("pr:open:{id}"))]]);
+            (locale.pick("Already received; nothing was rebuilt.", "قبلاً دریافت شده؛ چیزی دوباره ساخته نشد.").into(), keyboard, true)
+        }
+        "done" => {
+            if let Some(id) = &row.profile_id {
+                if let Ok(Some(stored)) = MmRepository::get_profile(pool, id).await {
+                    let name = match stored.profile.get("full_name") {
+                        Some(matchmaking_core::Value::Text(name)) => name.as_str(),
+                        _ => "",
+                    };
+                    let saved = PhotoRepo::list(pool, id).await.map(|photos| photos.len()).unwrap_or(0);
+                    let duplicate = repo::flags_for_profile(pool, id).await.is_ok_and(|flags| !flags.is_empty());
+                    let (mut text, kb) = created_text(locale, id, name, stored.profile.fields.len(), row.photos.len(), saved, duplicate);
+                    if matchmaking_core::gender_of(&stored.profile).is_none() {
+                        text.push_str(locale.pick("\n⚠ Gender unknown — matching is unavailable until it is set.", "\n⚠ جنسیت نامشخص — تا تعیین آن تطبیق داده نمی‌شود"));
+                    }
+                    return (text, Some(kb), true);
+                }
+            }
+            (locale.pick("Profile built.", "پروفایل ساخته شد.").into(), None, true)
+        }
+        "orphan" => (orphan_text(locale), closed_keyboard(locale, row), true),
+        "cancelled" if row.error.as_deref() == Some("profile_deleted") =>
+            (locale.pick("🗑 Profile deleted; building stopped", "🗑 پروفایل حذف شد؛ ساخت متوقف شد").into(), None, true),
+        _ => (locale.pick("Intake cancelled.", "ساخت لغو شد.").into(), None, true),
+    };
+    (text, keyboard, final_)
+}
+
+pub async fn reply(pool: &sqlx::SqlitePool, row: &QueueRow, chat_id: i64, locale: Locale) -> crate::telegram::types::Reply {
+    let (text, keyboard, final_) = render(pool, row, locale, 3, None).await;
+    crate::telegram::types::Reply::Receipt { chat_id, queue_id: row.id, message_id: row.receipt_message_id, text, keyboard, final_ }
 }
 
 /// The text for a row that just closed: the orphan explanation when it has no text, otherwise the queued receipt,

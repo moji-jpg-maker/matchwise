@@ -84,13 +84,25 @@ struct Accumulated {
 async fn accumulate(pool: &SqlitePool, cfg: &SegmentConfig, unit: &Unit, chat_id: i64) -> Result<Accumulated, String> {
     let eff = unit.origin.as_ref().and_then(|o| o.date).unwrap_or(unit.date);
     let has_text = unit.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
+    let mut key = source_key_for(cfg, unit);
+    if let Some(existing) = repo::find_by_source_key(pool, &key).await? {
+        if cfg.source == SourceKind::Forward && key.starts_with("ch:")
+            && (existing.chat_id != Some(chat_id) || existing.source_message_id != Some(unit.message_id)) {
+            key = format!("fw:{chat_id}:{}", unit.message_id);
+        } else {
+            return Ok(Accumulated { row_id: existing.id, new: false, closed: None });
+        }
+    }
+    if let Some(existing) = repo::find_by_source_key(pool, &key).await? {
+        return Ok(Accumulated { row_id: existing.id, new: false, closed: None });
+    }
     let open = repo::open_collecting(pool, cfg.source, chat_id).await?;
 
     let start_new = |closed: Option<repo::QueueRow>| {
         let cfg = cfg.clone();
         let unit = unit.clone();
+        let key = key.clone();
         async move {
-            let key = source_key_for(&cfg, &unit);
             let text = unit.text.clone().unwrap_or_default();
             let id = repo::insert_collecting(pool, cfg.source, &key, chat_id, &text, &unit.photos, eff).await?;
             Ok::<Accumulated, String>(Accumulated { row_id: id, new: true, closed })
@@ -187,14 +199,7 @@ pub async fn collect_staff_text(
     let key = source_key_for(&cfg, &unit);
     if let Some(existing) = repo::find_by_source_key(pool, &key).await? {
         let locale = crate::staff::state::locale(pool, chat_id).await.unwrap_or(Locale::Fa);
-        return Ok(vec![Reply::Receipt {
-            chat_id,
-            queue_id: existing.id,
-            message_id: existing.receipt_message_id,
-            text: receipt::collecting_text(locale, existing.photos.len(), !existing.text.trim().is_empty()),
-            keyboard: None,
-            final_: false,
-        }]);
+        return Ok(vec![receipt::reply(pool, &existing, chat_id, locale).await]);
     }
     collect(pool, &cfg, chat_id, &unit).await
 }
@@ -232,28 +237,16 @@ pub async fn handle_channel_post(
 
 async fn collect(pool: &SqlitePool, cfg: &SegmentConfig, chat_id: i64, unit: &Unit) -> Result<Vec<Reply>, String> {
     let outcome = accumulate(pool, cfg, unit, chat_id).await?;
+    if outcome.new {
+        sqlx::query("UPDATE mm_intake_queue SET source_message_id=? WHERE id=? AND source_message_id IS NULL")
+            .bind(unit.message_id).bind(outcome.row_id).execute(pool).await.map_err(|error| error.to_string())?;
+    }
     let locale = crate::staff::state::locale(pool, chat_id).await.unwrap_or(Locale::Fa);
     let mut replies = Vec::new();
     if let Some(closed) = outcome.closed {
-        let position = repo::queue_position(pool, &closed).await.ok();
-        replies.push(Reply::Receipt {
-            chat_id,
-            queue_id: closed.id,
-            message_id: closed.receipt_message_id,
-            text: receipt::closed_text(locale, &closed, position),
-            keyboard: receipt::closed_keyboard(locale, &closed),
-            final_: closed.status == "orphan",
-        });
+        replies.push(receipt::reply(pool, &closed, chat_id, locale).await);
     }
     let row = repo::get(pool, outcome.row_id).await?.ok_or_else(|| "the collecting row vanished".to_string())?;
-    replies.push(Reply::Receipt {
-        chat_id,
-        queue_id: row.id,
-        message_id: row.receipt_message_id,
-        text: receipt::collecting_text(locale, row.photos.len(), !row.text.trim().is_empty()),
-        keyboard: None,
-        final_: false,
-    });
-    let _ = outcome.new;
+    replies.push(receipt::reply(pool, &row, chat_id, locale).await);
     Ok(replies)
 }

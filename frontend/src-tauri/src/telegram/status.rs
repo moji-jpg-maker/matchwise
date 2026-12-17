@@ -49,6 +49,7 @@ struct Pending {
     keyboard: Option<Keyboard>,
     /// A final state is never dropped by the edit interval; it is only held back by the rate limits.
     final_: bool,
+    revision: Option<i64>,
 }
 
 struct Entry {
@@ -56,6 +57,10 @@ struct Entry {
     message_id: Option<i64>,
     /// The last text Telegram accepted for this message.
     last_text: Option<String>,
+    last_keyboard: Option<Keyboard>,
+    permanent_errors: u8,
+    gone: bool,
+    abandoned: Option<Pending>,
     last_edit_at: Option<Instant>,
     pending: Option<Pending>,
     /// Set after a 429 (or an unexpected error) so the same text is not retried immediately.
@@ -139,6 +144,13 @@ impl StatusPump {
         keyboard: Option<Keyboard>,
         final_: bool,
     ) {
+        self.set_revision(key, chat_id, message_id, text, keyboard, final_, None);
+    }
+
+    pub(crate) fn set_revision(
+        &self, key: StatusKey, chat_id: i64, message_id: Option<i64>, text: String,
+        keyboard: Option<Keyboard>, final_: bool, revision: Option<i64>,
+    ) {
         let mut state = match self.inner.state.lock() {
             Ok(state) => state,
             Err(_) => return,
@@ -147,18 +159,30 @@ impl StatusPump {
             chat_id,
             message_id,
             last_text: None,
+            last_keyboard: None,
+            permanent_errors: 0,
+            gone: false,
+            abandoned: None,
             last_edit_at: None,
             pending: None,
             not_before: None,
         });
-        if entry.message_id.is_none() {
+        if entry.message_id.is_none() && !entry.gone {
             entry.message_id = message_id;
         }
         // Identical to what is already queued: nothing to do.
-        if entry.pending.as_ref().is_some_and(|p| p.text == text && p.keyboard == keyboard && p.final_ == final_) {
+        if entry.pending.as_ref().is_some_and(|p| p.text == text && p.keyboard == keyboard && p.final_ == final_ && p.revision == revision) {
             return;
         }
-        entry.pending = Some(Pending { text, keyboard, final_ });
+        if entry.abandoned.as_ref().is_some_and(|p| p.text == text && p.keyboard == keyboard && p.final_ == final_) {
+            return;
+        }
+        if entry.pending.as_ref().and_then(|pending| pending.revision).zip(revision)
+            .is_some_and(|(pending, incoming)| pending > incoming) {
+            return;
+        }
+        entry.abandoned = None;
+        entry.pending = Some(Pending { text, keyboard, final_, revision });
         drop(state);
         self.inner.notify.notify_one();
     }
@@ -176,6 +200,10 @@ impl StatusPump {
                 chat_id,
                 message_id: Some(message_id),
                 last_text: Some(text),
+                last_keyboard: None,
+                permanent_errors: 0,
+                gone: false,
+                abandoned: None,
                 last_edit_at: Some(Instant::now()),
                 pending: None,
                 not_before: None,
@@ -196,13 +224,13 @@ impl StatusPump {
                 return 0;
             }
             let PumpState { entries, last_send_at, .. } = &mut *state;
-            let mut out: Vec<(StatusKey, i64, Option<i64>, Pending)> = Vec::new();
+            let mut out: Vec<(StatusKey, i64, Option<i64>, bool, Pending)> = Vec::new();
             for (key, entry) in entries.iter_mut() {
                 let Some(pending) = entry.pending.clone() else { continue };
                 if entry.not_before.is_some_and(|at| at > now) {
                     continue;
                 }
-                if entry.message_id.is_some() && entry.last_text.as_deref() == Some(pending.text.as_str()) {
+                if entry.message_id.is_some() && entry.last_text.as_deref() == Some(pending.text.as_str()) && entry.last_keyboard == pending.keyboard && (!pending.final_ || matches!(key, StatusKey::Chat(_))) {
                     entry.pending = None;
                     metrics::inc_telegram_status_edit(self.inner.bot.as_str(), "unchanged");
                     continue;
@@ -213,7 +241,7 @@ impl StatusPump {
                             metrics::inc_telegram_status_edit(self.inner.bot.as_str(), "coalesced");
                             continue;
                         }
-                        out.push((key.clone(), entry.chat_id, Some(id), pending));
+                        out.push((key.clone(), entry.chat_id, Some(id), false, pending));
                     }
                     None => {
                         if last_send_at
@@ -223,14 +251,14 @@ impl StatusPump {
                             metrics::inc_telegram_status_edit(self.inner.bot.as_str(), "coalesced");
                             continue;
                         }
-                        out.push((key.clone(), entry.chat_id, None, pending));
+                        out.push((key.clone(), entry.chat_id, None, entry.gone, pending));
                     }
                 }
             }
             out
         };
         let mut attempted = 0;
-        for (key, chat_id, message_id, pending) in work {
+        for (key, chat_id, message_id, gone, pending) in work {
             // Re-check the bot-wide budget before each call, in case the previous one filled it.
             {
                 let mut state = match self.inner.state.lock() {
@@ -241,24 +269,44 @@ impl StatusPump {
                 if state.call_times.len() >= MAX_CALLS_PER_SEC {
                     break;
                 }
+                if message_id.is_none() && state.last_send_at.get(&chat_id).is_some_and(|at|
+                    now.saturating_duration_since(*at) < MIN_SEND_INTERVAL_PER_CHAT) {
+                    continue;
+                }
                 state.call_times.push(now);
             }
+            let revision = if pending.final_ { pending.revision.or(self.revision(&key).await) } else { None };
             attempted += 1;
+            let html = super::render::fit_html(&pending.text, super::render::MAX_MESSAGE_CHARS);
             let result = match message_id {
                 Some(id) => self
                     .inner
                     .api
-                    .edit_message_text(chat_id, id, &pending.text, pending.keyboard.as_ref())
+                    .edit_message_text(chat_id, id, &html, pending.keyboard.as_ref())
                     .await
                     .map(|_| None),
-                None => self
-                    .inner
-                    .api
-                    .send_message(chat_id, &pending.text, pending.keyboard.as_ref())
-                    .await
-                    .map(Some),
+                None => {
+                    let reply_to = if let (true, StatusKey::Receipt(id)) = (gone, &key) {
+                        crate::intake::repo::get(&self.inner.pool, *id).await.ok().flatten()
+                            .and_then(|row| {
+                                if let Some(id) = row.source_message_id { return Some(id); }
+                                let source = row.source_key.strip_prefix("fw:")?;
+                                let (chat, msg) = source.split_once(':')?;
+                                (chat.parse::<i64>().ok()? == chat_id).then_some(msg.parse::<i64>().ok()?)
+                            })
+                    } else { None };
+                    match reply_to {
+                        Some(id) => self.inner.api.send_reply(chat_id, &html, pending.keyboard.as_ref(), id).await,
+                        None => self.inner.api.send_message(chat_id, &html, pending.keyboard.as_ref()).await,
+                    }.map(Some)
+                }
             };
-            self.finish(key, chat_id, message_id, pending, result, now).await;
+            let result = match result {
+                Err(TgError::BadRequest(message)) if self.inner.bot == Bot::Staff && message_id.is_some()
+                    && message.to_ascii_lowercase().contains("message is not modified") => Ok(None),
+                result => result,
+            };
+            self.finish(key, chat_id, message_id, pending, result, now, revision).await;
         }
         attempted
     }
@@ -271,13 +319,19 @@ impl StatusPump {
         pending: Pending,
         result: Result<Option<i64>, TgError>,
         now: Instant,
+        revision: Option<i64>,
     ) {
         match result {
             Ok(sent_id) => {
                 let mut new_message_id = None;
+                let mut delivered = false;
                 if let Ok(mut state) = self.inner.state.lock() {
                     let PumpState { entries, last_send_at, .. } = &mut *state;
                     if let Some(entry) = entries.get_mut(&key) {
+                        entry.last_keyboard = pending.keyboard.clone();
+                        entry.permanent_errors = 0;
+                        entry.not_before = None;
+                        entry.gone = false;
                         entry.last_text = Some(pending.text.clone());
                         // A fresh message counts as an edit for pacing, so an immediate follow-up edit is coalesced.
                         entry.last_edit_at = Some(now);
@@ -287,14 +341,18 @@ impl StatusPump {
                             new_message_id = Some(id);
                         }
                         // Only drop the pending text if no newer one arrived while the call was in flight.
-                        if entry.pending.as_ref().is_some_and(|p| p.text == pending.text && p.keyboard == pending.keyboard) {
+                        if entry.pending.as_ref().is_some_and(|p| p.text == pending.text && p.keyboard == pending.keyboard && p.final_ == pending.final_ && p.revision == pending.revision) {
                             entry.pending = None;
+                            delivered = true;
                         }
                     }
                 }
                 metrics::inc_telegram_status_edit(self.inner.bot.as_str(), "sent");
                 if let Some(id) = new_message_id {
                     self.persist(&key, id).await;
+                }
+                if delivered && pending.final_ {
+                    if let Some(revision) = revision { self.clear_dirty(&key, revision).await; }
                 }
             }
             Err(TgError::RateLimited { retry_after_secs }) => {
@@ -309,6 +367,7 @@ impl StatusPump {
                 // The message was deleted or can no longer be edited: send a fresh one next time and remember it.
                 if let Ok(mut state) = self.inner.state.lock() {
                     if let Some(entry) = state.entries.get_mut(&key) {
+                        entry.gone = true;
                         entry.message_id = None;
                         entry.last_text = None;
                     }
@@ -319,10 +378,43 @@ impl StatusPump {
                 log::debug!("a status message could not be delivered: {error}");
                 if let Ok(mut state) = self.inner.state.lock() {
                     if let Some(entry) = state.entries.get_mut(&key) {
+                        if self.inner.bot == Bot::Staff && matches!(error, TgError::BadRequest(_) | TgError::Forbidden) {
+                            entry.permanent_errors += 1;
+                            if entry.permanent_errors >= 5 {
+                                log::warn!("giving up delivering status {key:?}: {error}");
+                                metrics::inc_telegram_status_edit(self.inner.bot.as_str(), "gave_up");
+                                entry.abandoned = entry.pending.take();
+                                entry.permanent_errors = 0;
+                            }
+                        }
                         entry.not_before = Some(now + RETRY_AFTER_ERROR);
                     }
                 }
             }
+        }
+    }
+
+    async fn revision(&self, key: &StatusKey) -> Option<i64> {
+        if let StatusKey::Batch(prefix) = key {
+            return sqlx::query_scalar("SELECT COALESCE(SUM(receipt_revision),0) FROM mm_intake_queue WHERE org_id=? AND substr(source_key,1,length(?))=?")
+                .bind(crate::mm::repository::ORG).bind(prefix).bind(prefix).fetch_one(&self.inner.pool).await.ok();
+        }
+        let (sql, id) = match key {
+            StatusKey::Receipt(id) => ("SELECT receipt_revision FROM mm_intake_queue WHERE id=? AND status IN ('done','failed','duplicate','orphan','cancelled')", id),
+            StatusKey::Job(id) => ("SELECT message_revision FROM mm_staff_jobs WHERE id=? AND status NOT IN ('queued','running')", id),
+            _ => return None,
+        };
+        sqlx::query_scalar(sql).bind(id).fetch_optional(&self.inner.pool).await.ok().flatten()
+    }
+
+    async fn clear_dirty(&self, key: &StatusKey, revision: i64) {
+        let (sql, id) = match key {
+            StatusKey::Receipt(id) => ("UPDATE mm_intake_queue SET receipt_dirty=0 WHERE id=? AND receipt_revision=? AND status IN ('done','failed','duplicate','orphan','cancelled')", id),
+            StatusKey::Job(id) => ("UPDATE mm_staff_jobs SET message_dirty=0 WHERE id=? AND message_revision=? AND status NOT IN ('queued','running')", id),
+            _ => return,
+        };
+        if let Err(error) = sqlx::query(sql).bind(id).bind(revision).execute(&self.inner.pool).await {
+            log::warn!("could not record delivery of status {key:?}: {error}");
         }
     }
 
@@ -382,6 +474,7 @@ mod tests {
     struct FakeApi {
         edits: Mutex<Vec<(i64, i64, String)>>,
         sends: Mutex<Vec<(i64, String)>>,
+        replies: Mutex<Vec<(i64, i64)>>,
         edit_script: Mutex<VecDeque<Result<(), TgError>>>,
         next_id: AtomicI64,
     }
@@ -413,6 +506,10 @@ mod tests {
             self.sends.lock().unwrap().push((chat_id, html.to_string()));
             Ok(self.next_id.fetch_add(1, Ordering::SeqCst))
         }
+        async fn send_reply(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>, reply_to: i64) -> Result<i64, TgError> {
+            self.replies.lock().unwrap().push((chat_id, reply_to));
+            self.send_message(chat_id, html, keyboard).await
+        }
         async fn answer_callback(&self, _i: &str, _t: Option<&str>) -> Result<(), TgError> {
             Ok(())
         }
@@ -439,6 +536,49 @@ mod tests {
 
     async fn pool() -> SqlitePool {
         SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn unchanged_edit_succeeds_and_permanent_errors_stop_after_five() {
+        let api = Arc::new(FakeApi::new());
+        let pump = StatusPump::manual(pool().await, api.clone(), Bot::Staff);
+        let now = Instant::now();
+        api.script_edit(Err(TgError::BadRequest("message is not modified".into())));
+        pump.set(StatusKey::Chat(1), 1, Some(55), "same".into(), None, true);
+        assert_eq!(pump.process_at(now).await, 1);
+        assert_eq!(pump.process_at(now + Duration::from_secs(6)).await, 0);
+        for _ in 0..5 {
+            api.script_edit(Err(TgError::BadRequest("can't parse entities".into())));
+        }
+        pump.set(StatusKey::Chat(1), 1, Some(55), "invalid".into(), None, true);
+        for attempt in 1..=5 {
+            assert_eq!(pump.process_at(now + Duration::from_secs(6 * attempt)).await, 1);
+        }
+        assert_eq!(pump.process_at(now + Duration::from_secs(36)).await, 0);
+        assert!(api.sends().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gone_receipt_replies_to_the_forward_and_edits_its_replacement() {
+        let pool = pool().await;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let id = crate::intake::repo::insert_collecting(
+            &pool, crate::intake::segment::SourceKind::Forward, "fw:1:44", 1, "intro", &[], 0
+        ).await.unwrap();
+        crate::intake::repo::set_receipt(&pool, id, 55).await.unwrap();
+        let api = Arc::new(FakeApi::new());
+        api.script_edit(Err(TgError::BadRequest("message to edit not found".into())));
+        let pump = StatusPump::manual(pool.clone(), api.clone(), Bot::Staff);
+        let now = Instant::now();
+        pump.set(StatusKey::Receipt(id), 1, Some(55), "queued".into(), None, false);
+        pump.process_at(now).await;
+        pump.process_at(now + Duration::from_secs(1)).await;
+        assert_eq!(*api.replies.lock().unwrap(), vec![(1, 44)]);
+        let row = crate::intake::repo::get(&pool, id).await.unwrap().unwrap();
+        assert_eq!(row.receipt_message_id, Some(100));
+        pump.set(StatusKey::Receipt(id), 1, row.receipt_message_id, "working".into(), None, false);
+        pump.process_at(now + Duration::from_secs(10)).await;
+        assert_eq!(api.edits(), vec![(1, 100, "working".into())]);
     }
 
     #[tokio::test]
@@ -502,4 +642,19 @@ mod tests {
         assert!(pump.message_id(&StatusKey::Chat(1)).is_some(), "a fresh message id is remembered");
         assert_eq!(api.sends().len(), 1);
     }
+
+    #[tokio::test]
+    async fn two_receipts_in_one_chat_keep_their_own_message_ids() {
+        let api = Arc::new(FakeApi::new());
+        let pump = StatusPump::manual(pool().await, api.clone(), Bot::Staff);
+        let now = Instant::now();
+        pump.set(StatusKey::Receipt(1), 1, Some(41), "first".into(), None, false);
+        pump.set(StatusKey::Receipt(2), 1, Some(42), "second".into(), None, false);
+        assert_eq!(pump.process_at(now).await, 2);
+        let mut edits = api.edits();
+        edits.sort();
+        assert_eq!(edits, vec![(1, 41, "first".into()), (1, 42, "second".into())]);
+        assert!(api.sends().is_empty());
+    }
+
 }

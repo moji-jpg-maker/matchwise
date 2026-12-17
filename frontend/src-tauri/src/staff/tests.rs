@@ -329,7 +329,7 @@ async fn seed_profile(pool: &SqlitePool, id: &str, fields: &[(&str, Value, Prove
 
 fn find_button(replies: &[Reply], prefix: &str) -> Option<String> {
     for reply in replies {
-        if let Reply::Send { keyboard: Some(kb), .. } = reply {
+        if let Reply::Send { keyboard: Some(kb), .. } | Reply::Menu { keyboard: kb, .. } = reply {
             for row in kb {
                 for b in row {
                     if b.callback_data.starts_with(prefix) {
@@ -498,7 +498,7 @@ async fn the_field_prompt_offers_one_cancel_and_no_skip() {
     let labels = prompt
         .iter()
         .filter_map(|r| match r {
-            Reply::Send { keyboard: Some(kb), .. } => Some(kb.iter().flatten().map(|b| b.text.clone()).collect::<Vec<_>>()),
+            Reply::Send { keyboard: Some(kb), .. } | Reply::Menu { keyboard: kb, .. } => Some(kb.iter().flatten().map(|b| b.text.clone()).collect::<Vec<_>>()),
             _ => None,
         })
         .flatten()
@@ -2627,4 +2627,54 @@ fn the_heartbeat_has_no_percentage_and_mentions_long_runs() {
     assert!(long.contains("taking longer than usual"), "{long}");
     assert!(long.contains("keep using the bot"), "{long}");
     assert!(!long.contains('%'), "{long}");
+}
+
+#[tokio::test]
+async fn navigation_edits_screens_but_preserves_receipts_and_operations() {
+    let pool = test_pool().await;
+    let (rt, _) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(rt);
+    english(&pool, 1).await;
+    seed_profile(&pool, "p1", &[("city", Value::Text("Shiraz".into()), Provenance::User)]).await;
+    let intake = crate::intake::repo::insert_collecting(
+        &pool, crate::intake::segment::SourceKind::Forward, "fw:1:10", 1, "intro", &[], 0
+    ).await.unwrap();
+    crate::intake::repo::close_collecting(&pool, intake).await.unwrap();
+    sqlx::query("INSERT INTO mm_staff_jobs(chat_id, kind, status, created_at, updated_at) VALUES (1, 'agent_run', 'queued', '', '')")
+        .execute(&pool).await.unwrap();
+    let area = handle_update(&pool, &tap(1, 1, "home:open:profiles"), &ctx).await.unwrap();
+    assert!(matches!(&area[1], Reply::Menu { message_id: Some(77), .. }));
+    assert!(find_button(&area, "home:back").is_some());
+    crate::intake::repo::set_receipt(&pool, intake, 77).await.unwrap();
+    let card = handle_update(&pool, &tap(2, 1, "pr:open:p1"), &ctx).await.unwrap();
+    assert!(card.iter().any(|reply| matches!(reply, Reply::Send { keyboard: Some(_), .. })));
+    assert!(!card.iter().any(|reply| matches!(reply, Reply::Menu { .. })));
+    for update in [tap(3, 1, "home:back"), msg(4, 1, "/menu")] {
+        let picker = handle_update(&pool, &tap(5, 1, "pr:edit:p1"), &ctx).await.unwrap();
+        let field = find_button(&picker, "pr:ef:").unwrap();
+        handle_update(&pool, &tap(6, 1, &field), &ctx).await.unwrap();
+        let home = handle_update(&pool, &update, &ctx).await.unwrap();
+        assert!(texts(&home).contains("unfinished step"));
+        assert!(find_button(&home, "home:back").is_none());
+        assert!(crate::staff::state::get(&pool, 1).await.unwrap().unwrap().state.is_none());
+    }
+    assert_eq!(crate::intake::repo::get(&pool, intake).await.unwrap().unwrap().status, "queued");
+    let job_status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs").fetch_one(&pool).await.unwrap();
+    assert_eq!(job_status, "queued");
+}
+
+#[tokio::test]
+async fn a_new_job_pump_delivers_an_undelivered_final_stage() {
+    let pool = test_pool().await;
+    let api = Arc::new(FakeApi::default());
+    let pump = crate::telegram::status::StatusPump::manual(pool.clone(), api.clone(), crate::telegram::repo::Bot::Staff);
+    let runner = crate::staff::jobs::JobRunner::manual(pool.clone(), api.clone(), Some(pump.clone()), Default::default());
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO mm_staff_jobs (chat_id,kind,status,stage,message_id,created_at,updated_at)
+         VALUES (1,'agent_run','failed','Please try this again',77,'','') RETURNING id"
+    ).fetch_one(&pool).await.unwrap();
+    runner.restore_messages().await;
+    assert_eq!(pump.process_at(std::time::Instant::now()).await, 1);
+    let dirty: i64 = sqlx::query_scalar("SELECT message_dirty FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(dirty, 0);
 }

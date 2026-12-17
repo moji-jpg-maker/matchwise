@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use matchmaking_core::autonomy::Actor;
-use matchmaking_core::{Locale, Profile, Value};
+use matchmaking_core::{Locale, Profile};
 use sqlx::SqlitePool;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -79,10 +79,12 @@ impl IntakeRuntime {
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
         let concurrency = deps.config.concurrency.max(1);
-        for index in 0..concurrency {
+        update_receipts(&deps, block_reason(&deps).await, true).await;
+        tasks.push(tokio::spawn(housekeeping(deps.clone(), cancel.clone())));
+        for _ in 0..concurrency {
             let deps = deps.clone();
             let token = cancel.clone();
-            tasks.push(tokio::spawn(worker_loop(deps, token, index == 0)));
+            tasks.push(tokio::spawn(worker_loop(deps, token)));
         }
         *inner = Some((cancel, tasks));
     }
@@ -102,36 +104,16 @@ impl IntakeRuntime {
     }
 }
 
-async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bool) {
+async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken) {
     let mut tick = tokio::time::interval(deps.config.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_block: Option<Blocked> = None;
     loop {
         tokio::select! {
             biased;
             _ = token.cancelled() => break,
             _ = tick.tick() => {}
         }
-        if leader {
-            let now = chrono::Utc::now().timestamp();
-            if let Ok(closed) = repo::close_quiet(&deps.pool, deps.config.quiet_secs, now).await {
-                for id in closed {
-                    if let Ok(Some(row)) = repo::get(&deps.pool, id).await {
-                        let locale = receipt_locale(&deps, &row).await;
-                        let position = repo::queue_position(&deps.pool, &row).await.ok();
-                        let text = receipt::closed_text(locale, &row, position);
-                        let keyboard = receipt::closed_keyboard(locale, &row);
-                        let final_ = row.status == "orphan";
-                        edit_receipt(&deps, &row, &text, keyboard.as_ref(), final_).await;
-                    }
-                }
-            }
-        }
         let blocked = block_reason(&deps).await;
-        if leader && last_block != Some(blocked) {
-            update_held_receipts(&deps, blocked).await;
-            last_block = Some(blocked);
-        }
         match blocked {
             Blocked::Ready => {}
             Blocked::Paused => {
@@ -161,6 +143,7 @@ async fn worker_loop(deps: Arc<WorkerDeps>, token: CancellationToken, leader: bo
             }
         };
         let Some(row) = claimed else { continue };
+        render_current(&deps, row.id, Blocked::Ready).await;
         match process_row(&deps, &row).await {
             Ok(()) => {}
             Err(error) => handle_failure(&deps, &row, &error).await,
@@ -244,7 +227,7 @@ pub(crate) async fn process_row_with(
             IntakeRepo::insert_profile_with_note(pool, &profile, &batch_id, &row.text, "Intake")
                 .await
                 .map_err(|e| e.to_string())?;
-            repo::set_profile(pool, row.id, &profile.id).await?;
+            if !repo::set_profile(pool, row.id, &profile.id).await? { return Ok(()); }
             profile.id
         }
     };
@@ -252,36 +235,31 @@ pub(crate) async fn process_row_with(
     // Rules + AI over every eligible field, preferences on, as the system actor.
     let session = Session { backend, provider: config.provider.clone(), model: config.model.clone(), mode, locale: Locale::En, agent_config: None };
     let view = service::extract_profile_in_mode(pool, Some(&session), ExtractionMode::RulesAi, &profile_id, None, None, true, Actor::System, &|_| {}).await?;
+    if !is_processing(pool, row.id).await? { return Ok(()); }
     settle_intake(pool, &profile_id, view.run_id).await?;
 
-    let saved_photos = attach_photos(deps, row, &profile_id).await?;
-    let duplicate = flag_duplicates(pool, &profile_id).await?;
+    if !is_processing(pool, row.id).await? { return Ok(()); }
+    attach_photos(deps, row, &profile_id).await?;
+    if !is_processing(pool, row.id).await? { return Ok(()); }
+    flag_duplicates(pool, &profile_id).await?;
 
     // The profile is created active; hand it to the matching scheduler.
     scheduler::enqueue(pool, &profile_id, Trigger::IntakeBatch).await?;
-    repo::mark_done(pool, row.id, &profile_id).await?;
-
-    if let Some(stored) = MmRepository::get_profile(pool, &profile_id).await.map_err(|e| e.to_string())? {
-        let name = match stored.profile.get("full_name") {
-            Some(Value::Text(text)) => text.clone(),
-            _ => String::new(),
-        };
-        let locale = receipt_locale(deps, row).await;
-        let (mut text, keyboard) = receipt::created_text(
-            locale,
-            &profile_id,
-            &name,
-            stored.profile.fields.len(),
-            row.photos.len(),
-            saved_photos,
-            duplicate,
-        );
-        if matchmaking_core::gender_of(&stored.profile).is_none() {
-            text.push_str(locale.pick("\n⚠ Gender unknown — matching is unavailable until it is set.", "\n⚠ جنسیت نامشخص — تا تعیین آن تطبیق داده نمی‌شود"));
+    if repo::mark_done(pool, row.id, &profile_id).await? {
+        render_current(deps, row.id, Blocked::Ready).await;
+        if let Some(hash) = &row.text_hash {
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM mm_intake_queue WHERE org_id=? AND text_hash=? AND status='duplicate'")
+                .bind(crate::mm::repository::ORG).bind(hash).fetch_all(pool).await.map_err(|error| error.to_string())?;
+            for id in ids {
+                render_current(deps, id, Blocked::Ready).await;
+            }
         }
-        edit_receipt(deps, row, &text, Some(&keyboard), true).await;
     }
     Ok(())
+}
+
+async fn is_processing(pool: &SqlitePool, id: i64) -> Result<bool, String> {
+    Ok(repo::get(pool, id).await?.is_some_and(|row| row.status == "processing"))
 }
 
 /// Attach the row's photos and return how many were actually stored this time.
@@ -303,6 +281,7 @@ async fn attach_photos(deps: &WorkerDeps, row: &QueueRow, profile_id: &str) -> R
                     Err(error) => log::warn!("an intake photo could not be downloaded: {error}"),
                 }
             }
+            if !is_processing(&deps.pool, row.id).await? { return Ok(0); }
             let outcome = photo_repo::add_bytes(&deps.pool, &deps.store, profile_id, &items).await?;
             Ok(outcome.photos.len())
         }
@@ -320,16 +299,18 @@ async fn flag_duplicates(pool: &SqlitePool, profile_id: &str) -> Result<bool, St
 }
 
 pub(crate) async fn handle_failure(deps: &WorkerDeps, row: &QueueRow, error: &str) {
-    log::warn!("intake row {} failed: {error}", row.id);
-    let locale = receipt_locale(deps, row).await;
-    let final_attempt = row.attempts >= deps.config.max_attempts;
-    let text = receipt::failed_text(locale, crate::staff::render::Failure::classify(error), final_attempt);
-    if final_attempt {
-        let _ = repo::mark_failed(&deps.pool, row.id, error).await;
-        edit_receipt(deps, row, &text, None, true).await;
+    let result = if row.attempts >= deps.config.max_attempts {
+        repo::mark_failed(&deps.pool, row.id, error).await
     } else {
-        let _ = repo::requeue(&deps.pool, row.id, error).await;
-        edit_receipt(deps, row, &text, None, false).await;
+        repo::requeue(&deps.pool, row.id, error).await
+    };
+    match result {
+        Ok(true) => {
+            log::warn!("intake row {} attempt {} failed: {error}", row.id, row.attempts);
+            render_current(deps, row.id, Blocked::Ready).await;
+        }
+        Ok(false) => {}
+        Err(error) => log::warn!("could not record failure for intake row {} attempt {}: {error}", row.id, row.attempts),
     }
 }
 
@@ -341,38 +322,49 @@ async fn receipt_locale(deps: &WorkerDeps, row: &QueueRow) -> Locale {
     }
 }
 
-/// Edit every open receipt and batch summary once when the queue starts or stops being held, so nobody is left
-/// looking at "Queued" while nothing is moving.
-async fn update_held_receipts(deps: &WorkerDeps, blocked: Blocked) {
+pub(super) async fn housekeeping(deps: Arc<WorkerDeps>, token: CancellationToken) {
+    let mut tick = tokio::time::interval(deps.config.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = None;
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => break,
+            _ = tick.tick() => {}
+        }
+        let blocked = block_reason(&deps).await;
+        if let Ok(ids) = repo::close_quiet(&deps.pool, deps.config.quiet_secs, chrono::Utc::now().timestamp()).await {
+            for id in ids {
+                render_current(&deps, id, blocked).await;
+            }
+        }
+        update_receipts(&deps, blocked, previous != Some(blocked)).await;
+        previous = Some(blocked);
+    }
+}
+
+async fn update_receipts(deps: &WorkerDeps, blocked: Blocked, include_open: bool) {
     let Ok(rows) = repo::open_receipts(&deps.pool).await else { return };
-    let mut seen = std::collections::HashSet::new();
     for row in rows {
-        if let Some(message_id) = row.receipt_message_id {
-            if !seen.insert(message_id) {
-                continue;
-            }
+        if include_open || (row.receipt_dirty && (row.source_kind == SourceKind::Document.as_str() || !matches!(row.status.as_str(), "collecting" | "queued" | "processing"))) {
+            render_current(deps, row.id, blocked).await;
         }
-        let locale = receipt_locale(deps, &row).await;
-        match blocked {
-            Blocked::Ready => {
-                let text = if row.status == "collecting" {
-                    receipt::collecting_text(locale, row.photos.len(), !row.text.trim().is_empty())
-                } else {
-                    let position = repo::queue_position(&deps.pool, &row).await.ok();
-                    receipt::queued_text(locale, position)
-                };
-                edit_receipt(deps, &row, &text, None, false).await;
-            }
-            Blocked::Paused | Blocked::GateClosed | Blocked::Budget | Blocked::StepOff => {
-                let reason = match blocked {
-                    Blocked::Paused => "paused",
-                    Blocked::Budget => "budget",
-                    _ => "gate",
-                };
-                let text = receipt::held_text(locale, reason);
-                edit_receipt(deps, &row, &text, None, false).await;
-            }
-        }
+    }
+}
+
+pub(super) async fn render_current(deps: &WorkerDeps, id: i64, blocked: Blocked) {
+    let Ok(Some(row)) = repo::get(&deps.pool, id).await else { return };
+    if row.chat_id.is_none() { return; }
+    let held = match blocked {
+        Blocked::Ready => None,
+        Blocked::Paused => Some("paused"),
+        Blocked::Budget => Some("budget"),
+        _ => Some("gate"),
+    };
+    let locale = receipt_locale(deps, &row).await;
+    let (text, keyboard, final_) = receipt::render(&deps.pool, &row, locale, deps.config.max_attempts, held).await;
+    if repo::get(&deps.pool, id).await.ok().flatten().is_some_and(|current|
+        current.receipt_revision == row.receipt_revision) {
+        edit_receipt(deps, &row, &text, keyboard.as_ref(), final_).await;
     }
 }
 
@@ -383,12 +375,13 @@ async fn edit_receipt(
     keyboard: Option<&crate::telegram::types::Keyboard>,
     final_: bool,
 ) {
-    let (Some(_api), Some(chat_id), Some(message_id)) = (deps.staff_api.as_ref(), row.chat_id, row.receipt_message_id) else {
+    let (Some(_api), Some(chat_id), message_id) = (deps.staff_api.as_ref(), row.chat_id, row.receipt_message_id) else {
         return;
     };
     // A document batch shares one summary message. Recompute the whole batch's counts rather than showing this
     // row's own Created or Failed text, so the summary always reflects every entry in the file.
     if row.source_kind == SourceKind::Document.as_str() {
+        if message_id.is_none() { return; }
         let Some(prefix) = row.source_key.rsplit_once(':').map(|(head, _)| format!("{head}:")) else {
             return;
         };
@@ -399,10 +392,10 @@ async fn edit_receipt(
         let handles = crate::staff::batch::batch_handles(&deps.pool, chat_id, &prefix, &counts).await;
         let keyboard = receipt::batch_keyboard(locale, &handles);
         let final_ = counts.total_open() == 0;
-        deliver_status(deps, StatusKey::Batch(prefix), chat_id, message_id, summary, keyboard, final_).await;
+        deliver_status(deps, StatusKey::Batch(prefix), chat_id, message_id, summary, keyboard, final_, None).await;
         return;
     }
-    deliver_status(deps, StatusKey::Receipt(row.id), chat_id, message_id, text.to_string(), keyboard.cloned(), final_).await;
+    deliver_status(deps, StatusKey::Receipt(row.id), chat_id, message_id, text.to_string(), keyboard.cloned(), final_, Some(row.receipt_revision)).await;
 }
 
 /// Hand a status update to the pump when one is attached, or edit directly in tests. A missing message id means the
@@ -411,15 +404,18 @@ async fn deliver_status(
     deps: &WorkerDeps,
     key: StatusKey,
     chat_id: i64,
-    message_id: i64,
+    message_id: Option<i64>,
     text: String,
     keyboard: Option<crate::telegram::types::Keyboard>,
     final_: bool,
+    revision: Option<i64>,
 ) {
     if let Some(pump) = &deps.status {
-        pump.set(key, chat_id, Some(message_id), text, keyboard, final_);
+        pump.set_revision(key, chat_id, message_id, text, keyboard, final_, revision);
         return;
     }
     let Some(api) = deps.staff_api.as_ref() else { return };
-    receipt::edit(api.as_ref(), chat_id, message_id, &text, keyboard.as_ref()).await;
+    if let Some(message_id) = message_id {
+        receipt::edit(api.as_ref(), chat_id, message_id, &text, keyboard.as_ref()).await;
+    }
 }

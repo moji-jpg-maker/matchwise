@@ -1066,3 +1066,85 @@ fn a_queued_receipt_names_its_place_in_line() {
     assert!(fa.contains("نوبت ۳"), "{fa}");
     assert!(!receipt::queued_text(Locale::En, None).contains("in line"), "position is optional");
 }
+
+#[tokio::test]
+async fn retry_duplicate_and_deleted_receipts_follow_durable_state() {
+    use crate::telegram::status::{StatusKey, StatusPump};
+    use std::time::{Duration, Instant};
+
+    let pool = worker_pool().await;
+    let api = Arc::new(PhotoApi { edits: Mutex::new(Vec::new()) });
+    let mut deps = worker_deps(&pool, api.clone(), 5000);
+    let pump = StatusPump::manual(pool.clone(), api.clone(), crate::telegram::repo::Bot::Staff);
+    deps.status = Some(pump.clone());
+    let id = enqueue_forward(&pool, vec![]).await;
+    repo::set_receipt(&pool, id, 500).await.unwrap();
+    let initial = repo::get(&pool, id).await.unwrap().unwrap();
+    let duplicate = repo::insert_collecting(&pool, SourceKind::Forward, "fw:-1:42", -1, &initial.text, &[], 0).await.unwrap();
+    repo::close_collecting(&pool, duplicate).await.unwrap();
+    repo::set_receipt(&pool, duplicate, 501).await.unwrap();
+    let dup = repo::get(&pool, duplicate).await.unwrap().unwrap();
+    let (text, keyboard, _) = receipt::render(&pool, &dup, Locale::Fa, 1, None).await;
+    assert!(text.contains("قبلاً دریافت شده") && keyboard.is_none());
+
+    deps.config.max_attempts = 1;
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    worker::handle_failure(&deps, &row, "private backend detail").await;
+    let failed = repo::get(&pool, id).await.unwrap().unwrap();
+    let (text, keyboard, final_) = receipt::render(&pool, &failed, Locale::Fa, 1, None).await;
+    assert!(final_ && !text.contains("private backend detail"));
+    assert_eq!(keyboard.unwrap()[0][0].callback_data, format!("in:rr:{id}"));
+    let now = Instant::now();
+    pump.process_at(now).await;
+    assert!(!repo::get(&pool, id).await.unwrap().unwrap().receipt_dirty);
+    assert_eq!(repo::retry_row(&pool, -1, id).await.unwrap().unwrap().attempts, 0);
+    let row = repo::claim_next(&pool).await.unwrap().unwrap();
+    worker::process_row_with(&deps, &row, &local_ai(), local_mode(), &ScriptedModel).await.unwrap();
+    pump.process_at(now + Duration::from_secs(10)).await;
+    let (_, keyboard, _) = receipt::render(&pool, &dup, Locale::Fa, 1, None).await;
+    assert!(keyboard.unwrap()[0][0].callback_data.starts_with("pr:open:"));
+    assert_eq!(pump.message_id(&StatusKey::Receipt(duplicate)), Some(501));
+
+    let done = repo::get(&pool, id).await.unwrap().unwrap();
+    sqlx::query("UPDATE mm_intake_queue SET status='processing' WHERE id=?").bind(id).execute(&pool).await.unwrap();
+    crate::mm::erase::erase_profile(&pool, &deps.store, done.profile_id.as_deref().unwrap()).await.unwrap();
+    worker::handle_failure(&deps, &row, "foreign key failed").await;
+    let deleted = repo::get(&pool, id).await.unwrap().unwrap();
+    assert!(deleted.text.is_empty() && deleted.photos.is_empty() && deleted.text_hash.is_none() && deleted.profile_id.is_none());
+    assert!(deleted.receipt_dirty);
+    let new_pump = StatusPump::manual(pool.clone(), api.clone(), crate::telegram::repo::Bot::Staff);
+    deps.status = Some(new_pump.clone());
+    let deps = Arc::new(deps);
+    let runtime = worker::IntakeRuntime::default();
+    runtime.start(deps).await;
+    new_pump.process_at(now + Duration::from_secs(20)).await;
+    runtime.stop().await;
+    assert!(api.edits.lock().unwrap().iter().any(|(_, message, text)| *message == 500 && text.contains("پروفایل حذف شد")));
+    assert!(!repo::get(&pool, id).await.unwrap().unwrap().receipt_dirty);
+}
+
+#[tokio::test]
+async fn housekeeping_closes_a_bundle_while_another_row_is_processing() {
+    let pool = worker_pool().await;
+    let api = Arc::new(PhotoApi { edits: Mutex::new(Vec::new()) });
+    let deps = Arc::new(worker_deps(&pool, api, 5000));
+    let processing = enqueue_forward(&pool, vec![]).await;
+    let claimed = repo::claim_next(&pool).await.unwrap().unwrap();
+    assert_eq!(claimed.id, processing);
+    let collecting = repo::insert_collecting(
+        &pool, SourceKind::Forward, "fw:-1:64", -1, "Another introduction", &[], 0
+    ).await.unwrap();
+    let token = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::housekeeping(deps, token.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if repo::get(&pool, collecting).await.unwrap().unwrap().status == "queued" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    token.cancel();
+    task.await.unwrap();
+    assert_eq!(repo::get(&pool, processing).await.unwrap().unwrap().status, "processing");
+}

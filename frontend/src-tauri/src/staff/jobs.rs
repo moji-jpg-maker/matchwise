@@ -109,6 +109,7 @@ pub struct Job {
     pub status: String,
     pub payload: Value,
     pub stage: Option<String>,
+    message_keyboard: Option<String>,
     pub message_id: Option<i64>,
     pub attempts: i64,
     pub cancel_requested: bool,
@@ -208,6 +209,7 @@ impl JobRunner {
 
     async fn run_loop(self: Arc<Self>) {
         let _ = recover(&self.pool).await;
+        self.restore_messages().await;
         loop {
             tokio::select! {
                 _ = self.lifetime.cancelled() => break,
@@ -215,6 +217,21 @@ impl JobRunner {
                 _ = tokio::time::sleep(self.config.tick) => {}
             }
             self.pump_once().await;
+        }
+    }
+
+    pub(crate) async fn restore_messages(&self) {
+        let Some(pump) = &self.pump else { return };
+        let rows = match sqlx::query("SELECT * FROM mm_staff_jobs WHERE message_dirty=1 AND (batch_prefix IS NULL OR message_id IS NULL) ORDER BY id")
+            .fetch_all(&self.pool).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("could not restore staff job messages: {error}");
+                return;
+            }
+        };
+        for job in rows.iter().filter_map(row_to_job) {
+            publish(pump, &job);
         }
     }
 
@@ -328,11 +345,11 @@ impl JobRunner {
                 render::job_cancelled(loc)
             };
             mark(&self.pool, job_id, "cancelled", Some(&text), None, None).await?;
-            if let (Some(pump), Some(message_id)) = (&self.pump, job.message_id) {
+            if let Some(pump) = &self.pump {
                 pump.set(
                     StatusKey::Job(job_id),
                     chat_id,
-                    Some(message_id),
+                    job.message_id,
                     text,
                     None,
                     true,
@@ -364,7 +381,7 @@ impl JobRunner {
         if !matches!(job.status.as_str(), "failed" | "timed_out" | "cancelled") {
             return Ok(None);
         }
-        requeue(&self.pool, job_id).await?;
+        requeue(&self.pool, job_id, &render::job_restarted(locale_of(&job))).await?;
         self.notify.notify_one();
         let loc = locale_of(&job);
         let keyboard = control_keyboard(loc, job_id, job.kind.cancelable());
@@ -380,6 +397,7 @@ impl JobRunner {
     async fn execute(self: &Arc<Self>, job: Job, cancel: CancellationToken) {
         let loc = locale_of(&job);
         let stages = Stages {
+            pool: self.pool.clone(),
             pump: self.pump.clone(),
             job_id: job.id,
             chat_id: job.chat_id,
@@ -412,7 +430,7 @@ impl JobRunner {
                         }
                         if elapsed >= self.config.long_wait_after {
                             let taking_long = elapsed >= job.kind.soft_threshold(&self.config);
-                            stages.show(render::job_still_working(loc, elapsed.as_secs(), taking_long), control_keyboard(loc, job.id, job.kind.cancelable()));
+                            stages.show(render::job_still_working(loc, elapsed.as_secs(), taking_long), control_keyboard(loc, job.id, job.kind.cancelable())).await;
                         }
                     }
                 }
@@ -435,7 +453,7 @@ impl JobRunner {
                         stages.show(
                             render::job_retrying(loc, attempt, max_attempts),
                             control_keyboard(loc, job.id, job.kind.cancelable()),
-                        );
+                        ).await;
                         if tokio::time::timeout(delay, cancel.cancelled())
                             .await
                             .is_ok()
@@ -454,18 +472,17 @@ impl JobRunner {
     }
 
     async fn finish_success(&self, job: &Job, stages: &Stages, outcome: JobOutcome) {
-        let _ = mark(
-            &self.pool,
-            job.id,
-            "succeeded",
-            Some(&outcome.final_text),
-            None,
-            None,
-        )
-        .await;
+        let keyboard_json = outcome.keyboard.as_ref().and_then(|keyboard| serde_json::to_string(keyboard).ok());
+        let timestamp = now();
+        if let Err(error) = sqlx::query(
+            "UPDATE mm_staff_jobs SET status='succeeded', stage=?, message_keyboard=?, batch_prefix=?, finished_at=?, updated_at=? WHERE id=?"
+        ).bind(&outcome.final_text).bind(keyboard_json).bind(&outcome.batch_prefix).bind(&timestamp).bind(&timestamp).bind(job.id).execute(&self.pool).await {
+            log::warn!("could not record completion of staff job {}: {error}", job.id);
+            return;
+        }
         stages.finish(outcome.final_text.clone(), outcome.keyboard.clone());
         if let Some(prefix) = &outcome.batch_prefix {
-            if let Some(message_id) = stages.message_id {
+            if let Some(message_id) = get(&self.pool, job.id).await.ok().flatten().and_then(|job| job.message_id) {
                 let _ = crate::intake::repo::set_receipt_for_prefix(&self.pool, prefix, message_id)
                     .await;
             }
@@ -525,6 +542,7 @@ impl JobRunner {
 
 /// Stage reporting for one job. With a pump, edits are paced and coalesced; without one (tests) they are skipped.
 struct Stages {
+    pool: SqlitePool,
     pump: Option<StatusPump>,
     job_id: i64,
     chat_id: i64,
@@ -533,7 +551,11 @@ struct Stages {
 }
 
 impl Stages {
-    fn show(&self, text: String, keyboard: Option<Keyboard>) {
+    async fn show(&self, text: String, keyboard: Option<Keyboard>) {
+        if let Err(error) = sqlx::query("UPDATE mm_staff_jobs SET stage=?, updated_at=? WHERE id=? AND status='running'")
+            .bind(&text).bind(now()).bind(self.job_id).execute(&self.pool).await {
+            log::warn!("could not record stage for staff job {}: {error}", self.job_id);
+        }
         if let Some(pump) = &self.pump {
             pump.set(
                 StatusKey::Job(self.job_id),
@@ -641,12 +663,12 @@ async fn execute_inner(
             stages.show(
                 render::job_stage(loc, 1, 2, render::StageName::GatheringFacts),
                 None,
-            );
+            ).await;
             let view = crate::ai::commands::analyse_match(pool, &match_id, loc).await?;
             stages.show(
                 render::job_stage(loc, 2, 2, render::StageName::Writing),
                 None,
-            );
+            ).await;
             let text = super::matches::analysis_text(&view, loc);
             Ok(JobOutcome::text(text))
         }
@@ -660,7 +682,7 @@ async fn execute_inner(
             stages.show(
                 render::job_stage(loc, 1, 1, render::StageName::RunningAgent),
                 None,
-            );
+            ).await;
             let runs = crate::agent::commands::run_now(
                 pool,
                 Some(profile_id),
@@ -687,13 +709,13 @@ async fn execute_inner(
             stages.show(
                 render::job_stage(loc, 1, 2, render::StageName::Scoring),
                 None,
-            );
+            ).await;
             let replies =
                 super::find_matches::run(pool, &profile_id, &rule_set_id, job.chat_id, loc).await;
             stages.show(
                 render::job_stage(loc, 2, 2, render::StageName::Ranking),
                 None,
-            );
+            ).await;
             Ok(outcome_from_replies(loc, replies))
         }
         JobKind::Export => {
@@ -706,7 +728,7 @@ async fn execute_inner(
             stages.show(
                 render::job_stage(loc, 1, 1, render::StageName::BuildingFile),
                 None,
-            );
+            ).await;
             let replies = super::export::send(pool, job.chat_id, &which, loc).await;
             let mut extra = Vec::new();
             let mut failed = None;
@@ -731,7 +753,7 @@ async fn execute_inner(
             stages.show(
                 render::job_stage(loc, 1, 1, render::StageName::RunningChecks),
                 None,
-            );
+            ).await;
             let text = super::ops::doctor_text(loc)
                 .await
                 .map_err(|e| JobError::Permanent(Failure::Internal, e))?;
@@ -800,7 +822,7 @@ async fn batch_parse(
     stages.show(
         render::job_stage(loc, 1, 3, render::StageName::CheckingFile),
         None,
-    );
+    ).await;
     let info = api
         .get_file(&file_id)
         .await
@@ -822,7 +844,7 @@ async fn batch_parse(
     stages.show(
         render::job_stage(loc, 2, 3, render::StageName::ReadingEntries),
         None,
-    );
+    ).await;
     let parsed = document::parse_document(kind, &bytes).map_err(|e| match e {
         DocError::TooLarge | DocError::NotUtf8 => {
             JobError::Permanent(Failure::FileUnreadable, e.to_string())
@@ -833,7 +855,7 @@ async fn batch_parse(
     stages.show(
         render::job_stage(loc, 3, 3, render::StageName::BuildingProfiles),
         None,
-    );
+    ).await;
     let report = document::enqueue_document(pool, job.chat_id, &uid, date, parsed)
         .await
         .map_err(|e| JobError::Permanent(Failure::Internal, e))?;
@@ -856,6 +878,18 @@ async fn batch_parse(
 }
 
 // ------------------------------------------------------------------ repo
+
+pub(crate) fn publish(pump: &StatusPump, job: &Job) {
+    let Some(text) = &job.stage else { return };
+    let loc = locale_of(job);
+    let final_ = !matches!(job.status.as_str(), "queued" | "running");
+    let keyboard = match job.status.as_str() {
+        "queued" | "running" => control_keyboard(loc, job.id, job.kind.cancelable()),
+        "failed" | "timed_out" => retry_keyboard(loc, job.id, true),
+        _ => job.message_keyboard.as_ref().and_then(|value| serde_json::from_str(value).ok()),
+    };
+    pump.set(StatusKey::Job(job.id), job.chat_id, job.message_id, text.clone(), keyboard, final_);
+}
 
 fn locale_of(job: &Job) -> Locale {
     job.payload
@@ -903,6 +937,7 @@ fn row_to_job(row: &sqlx::sqlite::SqliteRow) -> Option<Job> {
             .and_then(|p| serde_json::from_str(&p).ok())
             .unwrap_or(Value::Null),
         stage: row.get("stage"),
+        message_keyboard: row.get("message_keyboard"),
         message_id: row.get("message_id"),
         attempts: row.get::<Option<i64>, _>("attempts").unwrap_or(0),
         cancel_requested: row.get::<Option<i64>, _>("cancel_requested").unwrap_or(0) != 0,
@@ -930,9 +965,9 @@ async fn active_by_dedupe(pool: &SqlitePool, dedupe_key: &str) -> Result<Option<
 
 async fn insert_job(pool: &SqlitePool, spec: &JobSpec) -> Result<i64, String> {
     let now = now();
-    sqlx::query(
-        "INSERT INTO mm_staff_jobs (chat_id, kind, status, payload, dedupe_key, stage, attempts, cancel_requested, created_at, updated_at) \
-         VALUES (?, ?, 'queued', ?, ?, ?, 0, 0, ?, ?)",
+    sqlx::query_scalar(
+        "INSERT INTO mm_staff_jobs (chat_id, kind, status, payload, dedupe_key, stage, attempts, cancel_requested, created_at, updated_at)
+         VALUES (?, ?, 'queued', ?, ?, ?, 0, 0, ?, ?) RETURNING id",
     )
     .bind(spec.chat_id)
     .bind(spec.kind.as_str())
@@ -941,13 +976,9 @@ async fn insert_job(pool: &SqlitePool, spec: &JobSpec) -> Result<i64, String> {
     .bind(&spec.initial_text)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .map_err(|e| e.to_string())?;
-    sqlx::query_scalar("SELECT last_insert_rowid()")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())
 }
 
 /// Claim the next queued job not blocked by the AI rule. `ai_running` skips AI kinds when one already runs.
@@ -983,12 +1014,7 @@ async fn claim_next(pool: &SqlitePool, ai_running: bool) -> Option<Job> {
 
 async fn bump_attempt(pool: &SqlitePool, id: i64) -> Result<(), String> {
     sqlx::query("UPDATE mm_staff_jobs SET attempts = attempts + 1, updated_at = ? WHERE id = ?")
-        .bind(now())
-        .bind(id)
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .bind(now()).bind(id).execute(pool).await.map(|_| ()).map_err(|error| error.to_string())
 }
 
 async fn mark(
@@ -1017,14 +1043,13 @@ async fn mark(
 }
 
 pub async fn set_message_id(pool: &SqlitePool, id: i64, message_id: i64) -> Result<(), String> {
-    sqlx::query("UPDATE mm_staff_jobs SET message_id = ?, updated_at = ? WHERE id = ?")
-        .bind(message_id)
-        .bind(now())
-        .bind(id)
-        .execute(pool)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let prefix: Option<String> = sqlx::query_scalar(
+        "UPDATE mm_staff_jobs SET message_id=?, updated_at=? WHERE id=? RETURNING batch_prefix"
+    ).bind(message_id).bind(now()).bind(id).fetch_optional(pool).await.map_err(|error| error.to_string())?.flatten();
+    if let Some(prefix) = prefix {
+        crate::intake::repo::set_receipt_for_prefix(pool, &prefix, message_id).await?;
+    }
+    Ok(())
 }
 
 async fn request_cancel(pool: &SqlitePool, id: i64) -> Result<(), String> {
@@ -1037,11 +1062,12 @@ async fn request_cancel(pool: &SqlitePool, id: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-async fn requeue(pool: &SqlitePool, id: i64) -> Result<(), String> {
+async fn requeue(pool: &SqlitePool, id: i64, stage: &str) -> Result<(), String> {
     sqlx::query(
-        "UPDATE mm_staff_jobs SET status='queued', attempts=0, cancel_requested=0, error_category=NULL, error_detail=NULL, \
+        "UPDATE mm_staff_jobs SET status='queued', stage=?, attempts=0, cancel_requested=0, error_category=NULL, error_detail=NULL, \
          finished_at=NULL, started_at=NULL, updated_at=? WHERE id=?",
     )
+    .bind(stage)
     .bind(now())
     .bind(id)
     .execute(pool)

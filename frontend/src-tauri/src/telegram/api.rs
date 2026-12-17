@@ -59,6 +59,9 @@ pub trait TelegramApi: Send + Sync {
     async fn get_me(&self) -> Result<BotInfo, TgError>;
     async fn get_updates(&self, offset: i64, timeout_secs: u32) -> Result<Vec<Update>, TgError>;
     async fn send_message(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<i64, TgError>;
+    async fn send_reply(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>, _reply_to: i64) -> Result<i64, TgError> {
+        self.send_message(chat_id, html, keyboard).await
+    }
     /// Send a message with a reply keyboard whose button asks Telegram to share the person's phone number.
     async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str, extra_button: Option<&str>) -> Result<i64, TgError> {
         let _ = (button_text, extra_button);
@@ -289,6 +292,18 @@ impl TelegramApi for HttpTelegramApi {
         }
         let r = self.call("sendMessage", body).await?;
         Ok(r.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn send_reply(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>, reply_to: i64) -> Result<i64, TgError> {
+        let mut body = json!({
+            "chat_id": chat_id, "text": html, "parse_mode": "HTML", "disable_web_page_preview": true,
+            "reply_parameters": { "message_id": reply_to, "allow_sending_without_reply": true }
+        });
+        if let Some(keyboard) = keyboard {
+            body["reply_markup"] = markup(Some(keyboard));
+        }
+        let result = self.call("sendMessage", body).await?;
+        Ok(result.get("message_id").and_then(|value| value.as_i64()).unwrap_or(0))
     }
 
     async fn send_contact_request(&self, chat_id: i64, html: &str, button_text: &str, extra_button: Option<&str>) -> Result<i64, TgError> {

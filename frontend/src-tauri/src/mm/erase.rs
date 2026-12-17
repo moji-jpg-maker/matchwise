@@ -43,7 +43,7 @@ pub async fn erase_profile(pool: &SqlitePool, store: &PhotoStore, profile_id: &s
         "DELETE FROM mm_invite_needed WHERE profile_id = ?",
         "DELETE FROM mm_preferences WHERE profile_id = ?",
         "DELETE FROM mm_questionnaire_responses WHERE profile_id = ?",
-        "DELETE FROM mm_intake_queue WHERE profile_id = ?",
+        "UPDATE mm_intake_queue SET status='cancelled', error='profile_deleted', text='', photos='[]', text_hash=NULL, profile_id=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE profile_id = ?",
         "DELETE FROM mm_staff_inbox_events WHERE profile_id = ?",
         "DELETE FROM mm_agent_actions WHERE profile_id = ?",
         "DELETE FROM mm_intake_notes WHERE profile_id = ?",

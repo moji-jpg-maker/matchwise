@@ -37,7 +37,9 @@ pub async fn handle_update(pool: &SqlitePool, update: &Update, ctx: &Ctx) -> R {
         return handle_callback(pool, staff, ctx, cb).await;
     }
     if let Some(msg) = &update.message {
-        return handle_message(pool, staff, ctx, msg).await;
+        let mut replies = handle_message(pool, staff, ctx, msg).await?;
+        add_home_buttons(&mut replies, state::locale(pool, msg.chat.id).await.unwrap_or(Locale::Fa));
+        return Ok(replies);
     }
     Ok(vec![])
 }
@@ -159,7 +161,13 @@ async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_
         return show_home(pool, chat_id, role, loc).await;
     };
     match cmd.as_str() {
-        "start" | "menu" | "help" => show_home(pool, chat_id, role, loc).await,
+        "start" | "menu" => {
+            let dropped = drop_open_flow(pool, chat_id).await?;
+            let mut replies = show_home(pool, chat_id, role, loc).await?;
+            if dropped { replies.insert(0, Reply::text(chat_id, render::unfinished_step_dropped(loc))); }
+            Ok(replies)
+        }
+        "help" => show_home(pool, chat_id, role, loc).await,
         "cancel" => {
             state::clear_state(pool, chat_id).await.map_err(err)?;
             Ok(vec![Reply::text(chat_id, render::cancelled(loc))])
@@ -343,7 +351,64 @@ fn parse_match_status(code: &str) -> Option<matchmaking_core::MatchStatus> {
     }
 }
 
+async fn drop_open_flow(pool: &SqlitePool, chat_id: i64) -> Result<bool, String> {
+    let open = state::get(pool, chat_id).await.map_err(err)?.is_some_and(|stored| stored.flow().is_some());
+    state::clear_state(pool, chat_id).await.map_err(err)?;
+    Ok(open)
+}
+
+fn add_home_buttons(replies: &mut [Reply], loc: Locale) {
+    for reply in replies {
+        let keyboard = match reply {
+            Reply::Send { keyboard: Some(keyboard), .. } | Reply::Menu { keyboard, .. } => keyboard,
+            _ => continue,
+        };
+        if keyboard.iter().flatten().any(|button| button.callback_data.starts_with("home:open:")) {
+            continue;
+        }
+        if let Some(home) = keyboard.iter_mut().flatten().find(|button| button.callback_data == "home:back") {
+            *home = render::home_row(loc).remove(0);
+        } else if let Some(row) = keyboard.iter_mut().rev().find(|row| row.iter().any(|button|
+            button.callback_data == "flow:cancel" || button.text.starts_with(loc.pick("Back", "بازگشت")))) {
+            row.extend(render::home_row(loc));
+        } else {
+            keyboard.push(render::home_row(loc));
+        }
+    }
+}
+
 async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: &CallbackQuery) -> R {
+    let mut replies = route_callback(pool, staff, ctx, cb).await?;
+    if !replies.iter().any(|reply| matches!(reply, Reply::Menu { .. } | Reply::Send { keyboard: Some(_), .. })) {
+        return Ok(replies);
+    }
+    let chat_id = cb.message.as_ref().map_or(cb.from.id, |message| message.chat.id);
+    add_home_buttons(&mut replies, state::locale(pool, chat_id).await.map_err(err)?);
+    if let Some(message) = &cb.message {
+        let operation: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM mm_intake_queue WHERE chat_id=? AND receipt_message_id=?
+                 UNION ALL SELECT 1 FROM mm_staff_jobs WHERE chat_id=? AND message_id=?)"
+        ).bind(chat_id).bind(message.message_id).bind(chat_id).bind(message.message_id)
+            .fetch_one(pool).await.map_err(err)?;
+        for reply in &mut replies {
+            match reply {
+                Reply::Menu { message_id, .. } if operation => *message_id = None,
+                Reply::Send { chat_id, text, keyboard: Some(keyboard) } if !operation => {
+                    *reply = Reply::menu(*chat_id, Some(message.message_id), std::mem::take(text), std::mem::take(keyboard));
+                    break;
+                }
+                Reply::Menu { message_id, .. } => {
+                    *message_id = Some(message.message_id);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(replies)
+}
+
+async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: &CallbackQuery) -> R {
     let Some(data) = cb.data.as_deref() else {
         return Ok(vec![toast(&cb.id, None)]);
     };
@@ -365,10 +430,21 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
     let loc = state::locale(pool, chat_id).await.map_err(err)?;
     let parts: Vec<&str> = data.split(':').collect();
     match parts.as_slice() {
-        ["home", "back"] => Ok(vec![
-            toast(&cb.id, None),
-            Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(loc), menu::home_keyboard(loc, role)),
-        ]),
+        ["home", "back"] => {
+            let dropped = drop_open_flow(pool, chat_id).await?;
+            Ok(vec![
+                toast(&cb.id, dropped.then(|| render::unfinished_step_dropped(loc).to_string())),
+                Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(loc), menu::home_keyboard(loc, role)),
+            ])
+        }
+        ["in", "rr", id] => {
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]); };
+            let row = crate::intake::repo::retry_row(pool, chat_id, id).await?;
+            match row {
+                Some(row) => Ok(vec![toast(&cb.id, None), crate::intake::receipt::reply(pool, &row, chat_id, loc).await]),
+                None => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+            }
+        }
         ["home", "open", area] => {
             let Some(area) = Area::parse(area) else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
             if !can(role, area) {

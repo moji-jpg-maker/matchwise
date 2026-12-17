@@ -34,6 +34,10 @@ pub struct QueueRow {
     pub status: String,
     pub profile_id: Option<String>,
     pub attempts: i64,
+    pub next_attempt_at: i64,
+    pub receipt_dirty: bool,
+    pub receipt_revision: i64,
+    pub source_message_id: Option<i64>,
     pub error: Option<String>,
     pub first_at: i64,
     pub last_at: i64,
@@ -42,7 +46,7 @@ pub struct QueueRow {
     pub updated_at: String,
 }
 
-const COLS: &str = "id, source_kind, source_key, chat_id, text, text_hash, photos, status, profile_id, attempts, error, first_at, last_at, receipt_message_id, created_at, updated_at";
+const COLS: &str = "id, source_kind, source_key, chat_id, text, text_hash, photos, status, profile_id, attempts, next_attempt_at, receipt_dirty, receipt_revision, source_message_id, error, first_at, last_at, receipt_message_id, created_at, updated_at";
 
 fn row_to_queue(row: &sqlx::sqlite::SqliteRow) -> Result<QueueRow, sqlx::Error> {
     let photos: String = row.get("photos");
@@ -57,6 +61,10 @@ fn row_to_queue(row: &sqlx::sqlite::SqliteRow) -> Result<QueueRow, sqlx::Error> 
         status: row.get("status"),
         profile_id: row.get("profile_id"),
         attempts: row.get("attempts"),
+        next_attempt_at: row.get("next_attempt_at"),
+        receipt_dirty: row.get::<i64, _>("receipt_dirty") != 0,
+        receipt_revision: row.get("receipt_revision"),
+        source_message_id: row.get("source_message_id"),
         error: row.get("error"),
         first_at: row.get("first_at"),
         last_at: row.get("last_at"),
@@ -260,9 +268,10 @@ pub async fn close_collecting(pool: &SqlitePool, id: i64) -> Result<(), String> 
     let Some(row) = get(pool, id).await? else { return Ok(()) };
     let normalized = normalize_text(&row.text);
     if normalized.is_empty() {
-        sqlx::query("UPDATE mm_intake_queue SET status='orphan', updated_at=? WHERE id=?")
+        sqlx::query("UPDATE mm_intake_queue SET status='orphan', updated_at=? WHERE id=? AND status='collecting' AND receipt_revision=?")
             .bind(now())
             .bind(id)
+            .bind(row.receipt_revision)
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?;
@@ -272,11 +281,12 @@ pub async fn close_collecting(pool: &SqlitePool, id: i64) -> Result<(), String> 
     // A text already queued or done is a duplicate; keep the row but mark it so it is visible and skipped.
     let duplicate = text_hash_seen_excluding(pool, &hash, id).await?;
     let status = if duplicate { "duplicate" } else { "queued" };
-    sqlx::query("UPDATE mm_intake_queue SET status=?, text_hash=?, updated_at=? WHERE id=?")
+    sqlx::query("UPDATE mm_intake_queue SET status=?, text_hash=?, updated_at=? WHERE id=? AND status='collecting' AND receipt_revision=?")
         .bind(status)
         .bind(&hash)
         .bind(now())
         .bind(id)
+        .bind(row.receipt_revision)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -339,50 +349,50 @@ pub async fn claim_next(pool: &SqlitePool) -> Result<Option<QueueRow>, String> {
     row.as_ref().map(row_to_queue).transpose().map_err(|e| e.to_string())
 }
 
-pub async fn mark_done(pool: &SqlitePool, id: i64, profile_id: &str) -> Result<(), String> {
-    sqlx::query("UPDATE mm_intake_queue SET status='done', profile_id=?, error=NULL, updated_at=? WHERE id=?")
+pub async fn mark_done(pool: &SqlitePool, id: i64, profile_id: &str) -> Result<bool, String> {
+    let result = sqlx::query("UPDATE mm_intake_queue SET status='done', profile_id=?, error=NULL, updated_at=? WHERE id=? AND status='processing'")
         .bind(profile_id)
         .bind(now())
         .bind(id)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(result.rows_affected() != 0)
 }
 
 /// Remember the profile a row created, so a restart mid-processing resumes instead of creating a second one.
-pub async fn set_profile(pool: &SqlitePool, id: i64, profile_id: &str) -> Result<(), String> {
-    sqlx::query("UPDATE mm_intake_queue SET profile_id=?, updated_at=? WHERE id=?")
+pub async fn set_profile(pool: &SqlitePool, id: i64, profile_id: &str) -> Result<bool, String> {
+    let result = sqlx::query("UPDATE mm_intake_queue SET profile_id=?, updated_at=? WHERE id=? AND status='processing'")
         .bind(profile_id)
         .bind(now())
         .bind(id)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(result.rows_affected() != 0)
 }
 
-pub async fn mark_failed(pool: &SqlitePool, id: i64, error: &str) -> Result<(), String> {
-    sqlx::query("UPDATE mm_intake_queue SET status='failed', error=?, updated_at=? WHERE id=?")
+pub async fn mark_failed(pool: &SqlitePool, id: i64, error: &str) -> Result<bool, String> {
+    let result = sqlx::query("UPDATE mm_intake_queue SET status='failed', error=?, updated_at=? WHERE id=? AND status='processing'")
         .bind(error)
         .bind(now())
         .bind(id)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(result.rows_affected() != 0)
 }
 
 /// Put a row back in the queue after a transient failure, keeping its attempt count.
-pub async fn requeue(pool: &SqlitePool, id: i64, error: &str) -> Result<(), String> {
-    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM mm_intake_queue WHERE id=?")
+pub async fn requeue(pool: &SqlitePool, id: i64, error: &str) -> Result<bool, String> {
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM mm_intake_queue WHERE id=? AND status='processing'")
         .bind(id)
         .fetch_one(pool)
         .await
         .map_err(|e| e.to_string())?;
     let backoff = backoff_secs(attempts);
     let next = Utc::now().timestamp() + backoff;
-    sqlx::query("UPDATE mm_intake_queue SET status='queued', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
+    let result = sqlx::query("UPDATE mm_intake_queue SET status='queued', error=?, next_attempt_at=?, updated_at=? WHERE id=?")
         .bind(error)
         .bind(next)
         .bind(now())
@@ -390,7 +400,7 @@ pub async fn requeue(pool: &SqlitePool, id: i64, error: &str) -> Result<(), Stri
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(result.rows_affected() != 0)
 }
 
 /// Exponential backoff between attempts: 30s, 60s, 120s, capped at ten minutes.
@@ -401,13 +411,22 @@ pub fn backoff_secs(attempts: i64) -> i64 {
 
 /// Reset rows left `processing` by a crash so they resume.
 pub async fn reset_processing(pool: &SqlitePool) -> Result<u64, String> {
-    let done = sqlx::query("UPDATE mm_intake_queue SET status='queued', updated_at=? WHERE org_id=? AND status='processing'")
+    let done = sqlx::query("UPDATE mm_intake_queue SET status='queued', error='restart_resume', next_attempt_at=0, updated_at=? WHERE org_id=? AND status='processing'")
         .bind(now())
         .bind(ORG)
         .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
     Ok(done.rows_affected())
+}
+
+/// Retry one failed row from its receipt.
+pub async fn retry_row(pool: &SqlitePool, chat_id: i64, id: i64) -> Result<Option<QueueRow>, String> {
+    let row = sqlx::query(&format!(
+        "UPDATE mm_intake_queue SET status='queued', error=NULL, attempts=0, next_attempt_at=0, updated_at=?
+         WHERE org_id=? AND id=? AND chat_id=? AND status='failed' RETURNING {COLS}"
+    )).bind(now()).bind(ORG).bind(id).bind(chat_id).fetch_optional(pool).await.map_err(|error| error.to_string())?;
+    row.as_ref().map(row_to_queue).transpose().map_err(|error| error.to_string())
 }
 
 /// Put every failed row back in the queue (the `/intake` Retry button).
@@ -443,7 +462,7 @@ pub async fn resume_cancelled(pool: &SqlitePool, prefix: &str) -> Result<u64, St
     let len = prefix.chars().count() as i64;
     let done = sqlx::query(
         "UPDATE mm_intake_queue SET status='queued', updated_at=?
-         WHERE org_id=? AND status='cancelled' AND substr(source_key, 1, ?) = ?",
+         WHERE org_id=? AND status='cancelled' AND error IS NOT 'profile_deleted' AND substr(source_key, 1, ?) = ?",
     )
     .bind(now())
     .bind(ORG)
@@ -476,7 +495,7 @@ pub async fn retry_failed_batch(pool: &SqlitePool, prefix: &str) -> Result<u64, 
 pub async fn open_receipts(pool: &SqlitePool) -> Result<Vec<QueueRow>, String> {
     let rows = sqlx::query(&format!(
         "SELECT {COLS} FROM mm_intake_queue
-         WHERE org_id=? AND receipt_message_id IS NOT NULL AND status IN ('collecting','queued','processing')
+         WHERE org_id=? AND chat_id IS NOT NULL AND (source_kind != 'document' OR receipt_message_id IS NOT NULL) AND (receipt_dirty=1 OR (receipt_message_id IS NOT NULL AND status IN ('collecting','queued','processing')))
          ORDER BY id"
     ))
     .bind(ORG)

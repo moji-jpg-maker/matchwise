@@ -418,3 +418,11 @@ pub fn agent_started(locale: Locale, runs: usize) -> String {
         Locale::Fa => format!("{runs} اجرای عامل آغاز شد."),
     }
 }
+
+pub fn home_row(loc: Locale) -> Vec<crate::telegram::types::InlineButton> {
+    vec![crate::telegram::types::button(loc.pick("🏠 Main menu", "🏠 منوی اصلی"), "home:back")]
+}
+
+pub fn unfinished_step_dropped(loc: Locale) -> &'static str {
+    loc.pick("The unfinished step was dropped.", "مرحلهٔ ناتمام کنار گذاشته شد.")
+}

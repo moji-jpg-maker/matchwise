@@ -655,6 +655,7 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
         if let Some(id) = message_id {
             match api.edit_message_text(*chat_id, *id, &text, Some(keyboard)).await {
                 Ok(()) => return true,
+                Err(TgError::BadRequest(message)) if message.to_ascii_lowercase().contains("message is not modified") => return true,
                 Err(e) => {
                     // The stored menu may have been deleted, or can no longer be edited. Send a fresh one so the
                     // chat is never left without a response, and remember its id for the next in-place edit.
@@ -684,10 +685,13 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
             };
         }
     }
-    if let Reply::Receipt { chat_id, queue_id, message_id, text, keyboard, final_ } = reply {
-        // A first receipt is sent directly so its id is known immediately; later states are paced by the pump.
-        if let (Some(pump), Some(id)) = (&ctx.pump, message_id) {
-            pump.set(StatusKey::Receipt(*queue_id), *chat_id, Some(*id), text.clone(), keyboard.clone(), *final_);
+    if let Reply::Receipt { chat_id, queue_id, message_id, text, keyboard, final_: _ } = reply {
+        if let Some(pump) = &ctx.pump {
+            let Ok(Some(row)) = crate::intake::repo::get(pool, *queue_id).await else { return false };
+            let loc = crate::staff::state::locale(pool, *chat_id).await.unwrap_or(Locale::Fa);
+            let max = ctx.staff.as_deref().map(crate::staff::settings::current_config).map_or(3, |config| config.intake.max_attempts);
+            let (text, keyboard, final_) = crate::intake::receipt::render(pool, &row, loc, max, None).await;
+            pump.set_revision(StatusKey::Receipt(*queue_id), *chat_id, row.receipt_message_id, text, keyboard, final_, Some(row.receipt_revision));
             return true;
         }
         return match message_id {
@@ -742,7 +746,12 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
     }
     if let Reply::JobStatus { chat_id, job_id, text, keyboard } = reply {
         let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
-        let existing = crate::staff::jobs::get(pool, *job_id).await.ok().flatten().and_then(|j| j.message_id);
+        let job = crate::staff::jobs::get(pool, *job_id).await.ok().flatten();
+        if let (Some(pump), Some(job)) = (&ctx.pump, &job) {
+            crate::staff::jobs::publish(pump, job);
+            return true;
+        }
+        let existing = job.and_then(|j| j.message_id);
         let id = match existing {
             Some(id) => match api.edit_message_text(*chat_id, id, &text, keyboard.as_ref()).await {
                 Ok(()) => Some(id),
