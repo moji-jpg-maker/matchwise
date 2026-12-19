@@ -115,21 +115,48 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     };
     let existing = repo::link_by_chat(pool, chat_id).await.map_err(err)?;
     let loc = existing.as_ref().map_or_else(|| Locale::parse_or_default(from.language_code.as_deref().unwrap_or("")), |link| link.locale);
-    if let Some(link) = existing.as_ref().filter(|link| link.consented) {
-        if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? {
-            if state["flow"] == "match_chat" {
-                return super::match_chat::relay(pool, link, &msg, state["match_id"].as_str().unwrap_or_default()).await;
-            }
+    let link = existing.as_ref().filter(|link| link.consented);
+    let mut state = None;
+    if let Some(link) = link {
+        state = repo::get_state(pool, chat_id).await.map_err(err)?;
+        if let Some(legacy) = state.as_ref().filter(|state| state["flow"] == "match_chat") {
+            super::chat_targets::migrate(pool, link, legacy).await?;
+            state = None;
+        }
+        if msg.text.as_deref().and_then(parse_command).is_some_and(|(cmd, _)| cmd == "chats") {
+            return super::chat_targets::picker(pool, link, "گفتگوها").await;
         }
     }
     // Open registration is the only unauthenticated surface: bound how fast one chat can talk, and drop blocked chats.
     let registering = super::registration::active(pool, chat_id).await.map_err(err)?;
+    if let Some(link) = link {
+        if msg.text.as_deref().and_then(parse_command).is_none() {
+            if let Some(id) = super::chat_targets::reply_match(pool, chat_id, &msg).await? {
+                return super::match_chat::relay(pool, link, &msg, &id).await;
+            }
+            if !registering && state.is_none() {
+                if let Some(replies) = super::chat_targets::route(pool, link, &msg).await? {
+                    return Ok(replies);
+                }
+            }
+        }
+    }
     if (existing.is_none() || registering) && super::registration::throttled(pool, chat_id).await.map_err(err)? {
         return Ok(vec![Reply::text(chat_id, render::too_many_messages_text(loc))]);
     }
     if existing.is_none() && super::registration::is_blocked(pool, chat_id).await.map_err(err)? {
         return Ok(vec![]);
     }
+    ordinary_message(pool, msg, existing, loc, from).await
+}
+
+pub(super) async fn matchmaker_message(pool: &SqlitePool, link: &Link, msg: Message) -> R {
+    let Some(from) = msg.from.clone() else { return Ok(vec![]) };
+    ordinary_message(pool, msg, Some(link.clone()), link.locale, from).await
+}
+
+async fn ordinary_message(pool: &SqlitePool, msg: Message, existing: Option<Link>, loc: Locale, from: super::types::User) -> R {
+    let chat_id = msg.chat.id;
     if msg.photo.is_some() || msg.document.is_some() {
         // A photo is not text: none of the text flow applies to it. An album arrives as one update per photo, so
         // only its first answers — the refusal branches included, since a two-photo album from an unlinked chat
@@ -510,6 +537,9 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]),
         "cancel" => {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
+            if super::chat_targets::cancel(pool, chat_id).await? {
+                return Ok(vec![Reply::text(chat_id, "اکنون با مشاور شما گفتگو می‌کنید.")]);
+            }
             Ok(vec![Reply::text(chat_id, loc.pick("Okay, cancelled.", "باشه، لغو شد."))])
         }
         "profile" => {
@@ -627,7 +657,7 @@ pub(super) async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
         let name = other_name(pool, &other, link.locale).await?;
         text.push_str(&format!("{}. {} - {}\n", num(loc, i + 1), render::user_text(loc, &name), render::friendly_status(loc, m.status, mine != Interest::Unknown, &name)));
         if m.status == MatchStatus::BothInterested && super::match_chat::is_open(pool, &m.id).await.map_err(err)? {
-            buttons.push(button(format!("گفتگو با طرف مقابل ({})", num(loc, i + 1)), format!("chat:{}", m.id)));
+            buttons.push(button(format!("گفتگو با طرف مقابل ({})", num(loc, i + 1)), format!("talk:{}", m.id)));
         } else {
             buttons.push(button(format!("{} {}", loc.pick("Open", "باز کردن"), num(loc, i + 1)), format!("match:open:{}", m.id)));
         }
@@ -1529,12 +1559,13 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
     }
 
     match verb {
-        "chat" => {
-            if super::match_chat::enter(pool, &link, rest).await? {
-                Ok(vec![done(&cb.id), Reply::text(chat_id, "پیام خود را بفرستید. برای خروج /cancel را بزنید.")])
-            } else {
-                Ok(vec![toast(&cb.id, unavailable)])
+        "chat" | "talk" => {
+            if let Some(legacy) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|state| state["flow"] == "match_chat") {
+                super::chat_targets::migrate(pool, &link, &legacy).await?;
             }
+            let mut out = vec![done(&cb.id)];
+            out.extend(super::chat_targets::switch(pool, &link, rest).await?);
+            Ok(out)
         }
         "intro" => {
             let Some((answer, match_id)) = rest.split_once(':') else { return Ok(vec![toast(&cb.id, invalid)]) };

@@ -14,9 +14,10 @@ pub struct Update {
     pub callback_query: Option<CallbackQuery>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Message {
     pub message_id: i64,
+    pub reply_to_message: Option<MessageRef>,
     /// When the message was posted, in unix seconds. The intake windows are measured by it.
     #[serde(default)]
     pub date: i64,
@@ -50,8 +51,13 @@ pub struct Message {
     pub forward_origin: Option<ForwardOrigin>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MessageRef {
+    pub message_id: i64,
+}
+
 /// The origin of a forwarded message, as Telegram's `forward_origin` object.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ForwardOrigin {
     /// `channel`, `user` or `hidden_user`.
     #[serde(rename = "type")]
@@ -64,18 +70,18 @@ pub struct ForwardOrigin {
     pub date: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Voice {
     pub file_id: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MessageEntity {
     #[serde(rename = "type")]
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Contact {
     pub phone_number: String,
     #[serde(default)]
@@ -84,7 +90,7 @@ pub struct Contact {
     pub first_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PhotoSize {
     pub file_id: String,
     #[serde(default)]
@@ -96,7 +102,7 @@ pub struct PhotoSize {
 }
 
 /// A file sent as a document. An image sent this way is still a photo; anything else is refused.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Document {
     pub file_id: String,
     /// A stable id for the file's contents, shared by every upload of the same file. Telegram may omit it; callers
@@ -111,7 +117,7 @@ pub struct Document {
     pub file_size: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct User {
     pub id: i64,
     #[serde(default)]
@@ -124,7 +130,7 @@ pub struct User {
     pub language_code: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Chat {
     pub id: i64,
     #[serde(rename = "type")]
@@ -169,7 +175,8 @@ pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton 
 /// What the bot wants to do in response to an update. The caller performs these against the real API (or a test double).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    RelayMedia { chat_id: i64, voice: bool, file_id: String, caption: String },
+    RelayMedia { chat_id: i64, match_id: String, voice: bool, file_id: String, caption: String, keyboard: Keyboard },
+    RelayText { chat_id: i64, match_id: String, text: String, keyboard: Keyboard },
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
     /// A message with a reply keyboard whose first button shares the person's phone number. `extra_button`, when
     /// set, is a second plain reply button (the wizard's exit).

@@ -488,7 +488,9 @@ pub async fn open_event(pool: &SqlitePool, event_id: i64, chat_id: i64, loc: Loc
     match event.kind.as_str() {
         "mutual_interest" | "awaiting_payment" | "contact_link_only" => {
             let Some(id) = event.ref_id else { return vec![Reply::text(chat_id, stale_button(loc))] };
-            vec![Reply::with_keyboard(chat_id, kind_label(loc, &event.kind), crate::telegram::match_chat::staff_keyboard(&id))]
+            let Ok(mut conn) = pool.acquire().await else { return vec![Reply::text(chat_id, stale_button(loc))] };
+            let Ok(hours) = crate::telegram::match_chat::hours(&mut conn).await else { return vec![Reply::text(chat_id, stale_button(loc))] };
+            vec![Reply::with_keyboard(chat_id, kind_label(loc, &event.kind), crate::telegram::match_chat::staff_keyboard(&id, hours))]
         }
         "message" => thread(pool, &event.profile_id, chat_id, loc).await,
         "data_request" => {

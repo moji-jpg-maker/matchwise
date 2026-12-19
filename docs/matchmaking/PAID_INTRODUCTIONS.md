@@ -1,6 +1,8 @@
 # Paid Telegram introductions
 
-After both candidates accept, the candidate bot opens an anonymous relay for 72 hours. Set `[introductions].chat_window_hours` in `matchwise.toml`, `MATCHWISE_CHAT_WINDOW_HOURS` in the environment, or `introductions.chat_window_hours` in runtime overrides to change the initial length. Staff extensions add 72 hours.
+After both candidates accept, the candidate bot opens an anonymous relay for 72 hours by default. Set `[introductions].chat_window_hours` in `matchwise.toml`, `MATCHWISE_CHAT_WINDOW_HOURS` in the environment, or `introductions.chat_window_hours` in runtime overrides to change both the initial length and staff extensions.
+
+Reply to a relayed message to go straight to that conversation. Other messages go to the active conversation. Use `/chats` to switch between matches and your matchmaker. Conversation labels use age and city when those fields are shared on the introduction card.
 
 Staff can open the mutual interest and payment alerts in the staff inbox, review text and captions in a transcript, and confirm payments handled outside Matchwise. The bot queues both candidates' Telegram contacts and outcome buttons after both confirmations.
 

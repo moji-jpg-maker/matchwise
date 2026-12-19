@@ -846,7 +846,7 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
     // dropped; anything else retries once with a short wait, then a staff reply goes to the staff outbox with the
     // delay Telegram asked for and a candidate reply is logged.
     let cosmetic = matches!(reply, Reply::AnswerCallback { .. } | Reply::EditMarkup { .. } | Reply::Delete { .. });
-    let mut result = perform(api, reply).await;
+    let mut result = perform_tracked(pool, api, reply).await;
     if let Err(TgError::RateLimited { retry_after_secs }) = result {
         touch(&ctx.status, |s| s.rate_limited += 1);
         if cosmetic {
@@ -854,7 +854,7 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
             return false;
         }
         tokio::time::sleep(Duration::from_secs(retry_after_secs.min(5))).await;
-        result = perform(api, reply).await;
+        result = perform_tracked(pool, api, reply).await;
         if let Err(TgError::RateLimited { retry_after_secs }) = &result {
             touch(&ctx.status, |s| s.rate_limited += 1);
             if ctx.bot == repo::Bot::Staff {
@@ -881,11 +881,27 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
                     touch(&ctx.status, |s| s.blocked_users += 1);
                 }
                 (_, Reply::Send { .. } | Reply::RequestContact { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
+                (_, Reply::RelayText { .. } | Reply::RelayMedia { .. }) => log::warn!("could not relay a chat message: {e}"),
                 _ => {}
             }
             false
         }
     }
+}
+
+async fn perform_tracked(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
+    let (chat_id, match_id) = match reply {
+        Reply::RelayText { chat_id, match_id, .. } | Reply::RelayMedia { chat_id, match_id, .. } => (chat_id, match_id),
+        _ => return perform(api, reply).await,
+    };
+    let message_id = super::api::perform_relay(api, reply).await?;
+    if message_id > 0 {
+        if let Err(error) = sqlx::query("INSERT OR IGNORE INTO mm_match_chat_deliveries(chat_id,message_id,match_id) VALUES(?,?,?)")
+            .bind(chat_id).bind(message_id).bind(match_id).execute(pool).await {
+            log::warn!("could not record relayed message delivery: {error}");
+        }
+    }
+    Ok(())
 }
 
 /// Send a preview's photos straight away (no outbox). Missing or failed photos are skipped.

@@ -36,6 +36,7 @@ fn home_keyboard(loc: Locale) -> Keyboard {
         vec![button(loc.pick("My profile", "پروفایل من"), "home:profile")],
         vec![button(loc.pick("Questionnaires", "پرسشنامه‌ها"), "home:q")],
         vec![button(loc.pick("My matches", "معرفی‌های من"), "home:matches")],
+        vec![button(loc.pick("Chats", "گفتگوها"), "home:chats")],
         vec![button(loc.pick("Message my matchmaker", "پیام به مشاور"), "home:msg")],
         vec![button(loc.pick("Language", "زبان"), "home:lang")],
         vec![button(loc.pick("Notifications", "اعلان‌ها"), "home:notify")],
@@ -121,9 +122,11 @@ pub async fn callback(
         "photos" => out.extend(photos_screen(pool, link, message_id, true).await?),
         "q" => out.push(menu_from(show_questionnaires(pool, link).await?, link, message_id)),
         "matches" => out.push(menu_from(show_matches(pool, link).await?, link, message_id)),
+        "chats" => out.push(menu_from(super::chat_targets::picker(pool, link, "گفتگوها").await?, link, message_id)),
         "msg" => {
             // A prompt only: clearing the state makes the next free text go straight to the inbox.
             repo::clear_state(pool, link.chat_id).await.map_err(err)?;
+            out.extend(super::chat_targets::switch(pool, link, "mm").await?);
             out.push(Reply::menu(link.chat_id, message_id, render::home_message_prompt_text(loc), vec![back_row(loc)]));
         }
         "lang" => {

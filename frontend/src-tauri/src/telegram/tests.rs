@@ -4580,6 +4580,8 @@ async fn paid_introduction_chat_relays_and_releases_only_after_both_payments() {
     use matchmaking_core::autonomy::Actor;
 
     let pool = test_pool().await;
+    sqlx::query("INSERT INTO mm_settings_overrides(key,value,updated_at) VALUES('introductions.chat_window_hours','24',?)")
+        .bind(repo::now_str()).execute(&pool).await.unwrap();
     make_profile(&pool, "pa", &[("full_name", txt("Sara Karimi"))]).await;
     make_profile(&pool, "pb", &[("full_name", txt("Ali Rezaei"))]).await;
     link(&pool, "pa", 100).await;
@@ -4596,8 +4598,8 @@ async fn paid_introduction_chat_relays_and_releases_only_after_both_payments() {
     for (sender, recipient) in [(100, 200), (200, 100)] {
         press(&pool, sender, &format!("chat:{id}")).await;
         let replies = say(&pool, sender, "سلام <دوست>").await;
-        assert!(matches!(&replies[..], [Reply::Send { chat_id, text, .. }]
-            if *chat_id == recipient && text == "<b>پیام از طرف مقابل</b>\nسلام &lt;دوست&gt;"));
+        assert!(matches!(&replies[..], [Reply::RelayText { chat_id, text, .. }]
+            if *chat_id == recipient && text.ends_with("\nسلام &lt;دوست&gt;") && !text.contains("Karimi") && !text.contains("Rezaei")));
     }
     for contact in ["۰۹۱۲ ۳۴۵ ۶۷۸۹", "@handle", "example.com", "test@example.org", "واتساپ آیدی"] {
         let replies = say(&pool, 100, contact).await;
@@ -4618,9 +4620,11 @@ async fn paid_introduction_chat_relays_and_releases_only_after_both_payments() {
         .bind(&id).fetch_one(&pool).await.unwrap();
     assert_eq!(blocked, 5);
     let deadline: i64 = sqlx::query_scalar("SELECT window_until FROM mm_match_chats WHERE match_id=?").bind(&id).fetch_one(&pool).await.unwrap();
+    let created: String = sqlx::query_scalar("SELECT created_at FROM mm_match_chats WHERE match_id=?").bind(&id).fetch_one(&pool).await.unwrap();
+    assert_eq!(deadline - chrono::DateTime::parse_from_rfc3339(&created).unwrap().timestamp(), 24 * 3600);
     match_chat::staff_action(&pool, 900, Actor::Matchmaker, &id, "e").await.unwrap();
     let extended: i64 = sqlx::query_scalar("SELECT window_until FROM mm_match_chats WHERE match_id=?").bind(&id).fetch_one(&pool).await.unwrap();
-    assert_eq!(extended - deadline, 72 * 3600);
+    assert_eq!(extended - deadline, 24 * 3600);
     sqlx::query("UPDATE mm_match_chats SET window_until=0 WHERE match_id=?").bind(&id).execute(&pool).await.unwrap();
     match_chat::expire(&pool).await.unwrap();
     match_chat::expire(&pool).await.unwrap();
@@ -4655,6 +4659,57 @@ async fn declining_an_open_chat_ends_the_relay() {
     assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::Declined);
     assert!(matches!(&say(&pool, 200, "سلام").await[..], [Reply::Send { chat_id: 200, .. }]));
     assert!(outbox(&pool, "pb").await.iter().any(|notice| notice.kind == "not_going_ahead"));
+}
+
+#[tokio::test]
+async fn chat_picker_routes_pending_messages_and_replies_to_deliveries() {
+    let pool = test_pool().await;
+    for (profile, chat) in [("pa", 100), ("pb", 200), ("pc", 300)] {
+        make_profile(&pool, profile, &[("gender", txt(if profile == "pa" { "female" } else { "male" }))]).await;
+        link(&pool, profile, chat).await;
+    }
+    let first = new_match(&pool, "pa", "pb").await;
+    let second = new_match(&pool, "pa", "pc").await;
+    for (id, partner) in [(&first, 200), (&second, 300)] {
+        propose(&pool, id).await;
+        for chat in [100, partner] { press(&pool, chat, &format!("intro:y:{id}")).await; }
+    }
+    let picker = say(&pool, 100, "سلام").await;
+    assert_eq!(first_keyboard(&picker).unwrap().len(), 3);
+    assert!(matches!(press(&pool, 100, &format!("talk:{first}")).await.last(), Some(Reply::RelayText { chat_id: 200, .. })));
+    let api = ScriptApi::default();
+    let relayed = say(&pool, 300, "سلام خوبی").await;
+    assert!(matches!(&relayed[..], [Reply::RelayText { chat_id: 100, .. }]));
+    assert!(super::worker::deliver_reply(&pool, &api, &relayed[0], &ctx(900)).await);
+    let reply = |text: &str| {
+        let mut update = msg(100, text);
+        update.message.as_mut().unwrap().reply_to_message = Some(super::types::MessageRef { message_id: 1 });
+        update
+    };
+    assert!(matches!(&handle_update(&pool, reply("خوبم")).await.unwrap()[..], [Reply::RelayText { chat_id: 300, .. }]));
+    for _ in 0..50 {
+        assert!(matches!(&say(&pool, 100, "سلام").await[..], [Reply::RelayText { chat_id: 300, .. }]));
+    }
+    sqlx::query("UPDATE mm_match_chats SET window_until=0 WHERE match_id=?").bind(&second).execute(&pool).await.unwrap();
+    super::match_chat::expire(&pool).await.unwrap();
+    assert!(texts(&say(&pool, 100, "پیام بعدی").await).contains("این گفتگو به پایان رسیده است"));
+    assert!(texts(&handle_update(&pool, reply("پاسخ دیرهنگام")).await.unwrap()).contains("این گفتگو به پایان رسیده است"));
+    assert!(matches!(press(&pool, 100, &format!("talk:{first}")).await.last(), Some(Reply::RelayText { chat_id: 200, text, .. }) if text.contains("پاسخ دیرهنگام")));
+    say(&pool, 100, "/edit").await;
+    assert!(say(&pool, 100, "پاسخ پروفایل").await.iter().all(|reply| !matches!(reply, Reply::RelayText { .. })));
+    repo::clear_state(&pool, 100).await.unwrap();
+    assert!(matches!(&say(&pool, 100, "سلام").await[..], [Reply::RelayText { chat_id: 200, .. }]));
+    press(&pool, 100, "talk:mm").await;
+    assert!(say(&pool, 100, "پیام برای مشاور").await.iter().all(|reply| !matches!(reply, Reply::RelayText { .. })));
+    let inbox: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_telegram_messages WHERE profile_id='pa'").fetch_one(&pool).await.unwrap();
+    assert!(inbox > 0);
+    press(&pool, 100, "forget:y").await;
+    let directory = tempfile::tempdir().unwrap();
+    crate::mm::erase::erase_profile(&pool, &PhotoStore::new(directory.path()), "pa").await.unwrap();
+    for table in ["mm_telegram_chat_targets", "mm_match_chat_deliveries"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE chat_id=100")).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
+    }
 }
 
 #[tokio::test]

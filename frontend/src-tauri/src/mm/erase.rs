@@ -26,11 +26,18 @@ pub async fn erase_profile(pool: &SqlitePool, store: &PhotoStore, profile_id: &s
             .await
             .map_err(err)?;
         // Conversation state is keyed by chat, not profile, so it is not reached by the profile cascade.
-        sqlx::query("DELETE FROM mm_telegram_state WHERE chat_id = ?")
+        for statement in [
+            "DELETE FROM mm_telegram_state WHERE chat_id = ?",
+            "DELETE FROM mm_telegram_chat_targets WHERE chat_id = ?",
+            "DELETE FROM mm_telegram_ended_targets WHERE chat_id = ?",
+            "DELETE FROM mm_match_chat_deliveries WHERE chat_id = ?",
+        ] {
+            sqlx::query(statement)
             .bind(link.chat_id)
             .execute(&mut *tx)
             .await
             .map_err(err)?;
+        }
     }
     for sql in [
         "DELETE FROM mm_telegram_links WHERE profile_id = ?",
@@ -55,6 +62,8 @@ pub async fn erase_profile(pool: &SqlitePool, store: &PhotoStore, profile_id: &s
     for sql in [
         "DELETE FROM mm_agent_transition_undo WHERE event_id IN (SELECT id FROM mm_match_events WHERE match_id IN (SELECT id FROM mm_matches WHERE profile_a = ? OR profile_b = ?))",
         "DELETE FROM mm_match_events WHERE match_id IN (SELECT id FROM mm_matches WHERE profile_a = ? OR profile_b = ?)",
+        "DELETE FROM mm_match_chat_deliveries WHERE match_id IN (SELECT id FROM mm_matches WHERE profile_a = ? OR profile_b = ?)",
+        "DELETE FROM mm_telegram_chat_targets WHERE match_id IN (SELECT id FROM mm_matches WHERE profile_a = ? OR profile_b = ?)",
         "DELETE FROM mm_match_notes WHERE match_id IN (SELECT id FROM mm_matches WHERE profile_a = ? OR profile_b = ?)",
         "DELETE FROM mm_match_snapshots WHERE match_id IN (SELECT id FROM mm_matches WHERE profile_a = ? OR profile_b = ?)",
     ] {

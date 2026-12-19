@@ -72,13 +72,12 @@ pub trait TelegramApi: Send + Sync {
         self.send_message(chat_id, html, None).await
     }
     /// Send one photo already known to Telegram by its `file_id`.
-    async fn send_voice(&self, _chat_id: i64, _file_id: &str, _caption: &str) -> Result<(), TgError> {
+    async fn send_voice(&self, _chat_id: i64, _file_id: &str, _caption: &str, _keyboard: &Keyboard) -> Result<i64, TgError> {
         Err(TgError::Other("Voice delivery is unavailable".into()))
     }
 
-    async fn send_relay_photo(&self, chat_id: i64, file_id: &str, caption: &str) -> Result<(), TgError> {
-        self.send_message(chat_id, caption, None).await?;
-        self.send_photo(chat_id, file_id).await
+    async fn send_relay_photo(&self, _chat_id: i64, _file_id: &str, _caption: &str, _keyboard: &Keyboard) -> Result<i64, TgError> {
+        Err(TgError::Other("Photo relay is unavailable".into()))
     }
 
     async fn send_photo(&self, chat_id: i64, file_id: &str) -> Result<(), TgError> {
@@ -137,13 +136,7 @@ pub trait TelegramApi: Send + Sync {
 /// Perform one reply. Errors for purely cosmetic actions (a toast, button clean-up) are ignored by the caller.
 pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
     match reply {
-        Reply::RelayMedia { chat_id, voice, file_id, caption } => {
-            if *voice {
-                api.send_voice(*chat_id, file_id, caption).await
-            } else {
-                api.send_relay_photo(*chat_id, file_id, caption).await
-            }
-        }
+        Reply::RelayMedia { .. } | Reply::RelayText { .. } => perform_relay(api, reply).await.map(|_| ()),
         Reply::Send { chat_id, text, keyboard } => {
             api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), keyboard.as_ref()).await.map(|_| ())
         }
@@ -174,6 +167,20 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
         Reply::JobStatus { .. } | Reply::CandidateJobStatus { .. } => Ok(()),
         // Ephemeral messages are delivered by the worker so it can record them for the sweeper.
         Reply::Ephemeral { chat_id, text, .. } => api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), None).await.map(|_| ()),
+    }
+}
+
+pub(super) async fn perform_relay(api: &dyn TelegramApi, reply: &Reply) -> Result<i64, TgError> {
+    match reply {
+        Reply::RelayText { chat_id, text, keyboard, .. } => {
+            api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), Some(keyboard)).await
+        }
+        Reply::RelayMedia { chat_id, voice, file_id, caption, keyboard, .. } => {
+            let caption = fit_html(caption, 1024);
+            if *voice { api.send_voice(*chat_id, file_id, &caption, keyboard).await }
+            else { api.send_relay_photo(*chat_id, file_id, &caption, keyboard).await }
+        }
+        _ => unreachable!("expected a relay reply"),
     }
 }
 
@@ -356,12 +363,14 @@ impl TelegramApi for HttpTelegramApi {
         self.call("sendPhoto", json!({ "chat_id": chat_id, "photo": file_id })).await.map(|_| ())
     }
 
-    async fn send_voice(&self, chat_id: i64, file_id: &str, caption: &str) -> Result<(), TgError> {
-        self.call("sendVoice", json!({ "chat_id": chat_id, "voice": file_id, "caption": caption, "parse_mode": "HTML" })).await.map(|_| ())
+    async fn send_voice(&self, chat_id: i64, file_id: &str, caption: &str, keyboard: &Keyboard) -> Result<i64, TgError> {
+        let sent = self.call("sendVoice", json!({ "chat_id": chat_id, "voice": file_id, "caption": caption, "parse_mode": "HTML", "reply_markup": markup(Some(keyboard)) })).await?;
+        Ok(sent["message_id"].as_i64().unwrap_or(0))
     }
 
-    async fn send_relay_photo(&self, chat_id: i64, file_id: &str, caption: &str) -> Result<(), TgError> {
-        self.call("sendPhoto", json!({ "chat_id": chat_id, "photo": file_id, "caption": caption, "parse_mode": "HTML" })).await.map(|_| ())
+    async fn send_relay_photo(&self, chat_id: i64, file_id: &str, caption: &str, keyboard: &Keyboard) -> Result<i64, TgError> {
+        let sent = self.call("sendPhoto", json!({ "chat_id": chat_id, "photo": file_id, "caption": caption, "parse_mode": "HTML", "reply_markup": markup(Some(keyboard)) })).await?;
+        Ok(sent["message_id"].as_i64().unwrap_or(0))
     }
 
     async fn send_photo_bytes(&self, chat_id: i64, bytes: Vec<u8>, mime: &str) -> Result<(), TgError> {
@@ -409,6 +418,7 @@ impl TelegramApi for HttpTelegramApi {
             {"command": "edit", "description": "Complete or change your profile"},
             {"command": "preferences", "description": "What you are looking for"},
             {"command": "matches", "description": "Your introductions"},
+            {"command": "chats", "description": "Switch conversations"},
             {"command": "questionnaires", "description": "Questionnaires from your matchmaker"},
             {"command": "status", "description": "Where things stand"},
             {"command": "settings", "description": "Notifications and privacy"},

@@ -1,4 +1,4 @@
-use super::{engine, render, repo, types::{button, Keyboard, Message, Reply}};
+use super::{chat_targets, engine, render, repo, types::{button, Keyboard, Message, Reply}};
 use crate::mm::match_repo::MatchRepo;
 use chrono::Utc;
 use matchmaking_core::{autonomy::Actor, Locale, MatchStatus};
@@ -18,7 +18,7 @@ fn err(error: sqlx::Error) -> String { error.to_string() }
 pub(crate) fn keyboard(id: &str, open: bool) -> Keyboard {
     let mut buttons = Vec::new();
     if open {
-        buttons.push(vec![button("گفتگو با طرف مقابل", format!("chat:{id}"))]);
+        buttons.push(vec![button("گفتگو با طرف مقابل", format!("talk:{id}"))]);
     }
     buttons.push(vec![button("علاقه‌ای ندارم", format!("outcome:no:{id}"))]);
     buttons
@@ -35,11 +35,15 @@ async fn inbox(conn: &mut SqliteConnection, kind: &str, id: &str) -> Result<(), 
     Ok(())
 }
 
-pub(crate) async fn open_on(conn: &mut SqliteConnection, id: &str) -> Result<(), sqlx::Error> {
+pub(crate) async fn hours(conn: &mut SqliteConnection) -> Result<u32, sqlx::Error> {
     let configured: Option<String> = sqlx::query_scalar("SELECT value FROM mm_settings_overrides WHERE key='introductions.chat_window_hours'")
         .fetch_optional(&mut *conn).await?;
-    let hours = configured.and_then(|value| value.parse::<u32>().ok()).filter(|hours| *hours > 0)
-        .unwrap_or_else(|| HOURS.load(Ordering::Relaxed));
+    Ok(configured.and_then(|value| value.parse::<u32>().ok()).filter(|hours| *hours > 0)
+        .unwrap_or_else(|| HOURS.load(Ordering::Relaxed)))
+}
+
+pub(crate) async fn open_on(conn: &mut SqliteConnection, id: &str) -> Result<(), sqlx::Error> {
+    let hours = hours(conn).await?;
     let now = Utc::now();
     let sides: Option<(String, String)> = sqlx::query_as("SELECT profile_a,profile_b FROM mm_matches WHERE id=? AND status='both_interested'")
         .bind(id).fetch_optional(&mut *conn).await?;
@@ -64,15 +68,6 @@ pub(crate) async fn end_on(conn: &mut SqliteConnection, id: &str) -> Result<(), 
     Ok(())
 }
 
-pub(crate) async fn enter(pool: &SqlitePool, link: &repo::Link, id: &str) -> Result<bool, String> {
-    let Some(pair) = MatchRepo::get(pool, id).await.map_err(err)? else { return Ok(false) };
-    if !matches!(pair.status, MatchStatus::BothInterested) || pair.hidden || pair.hold_reason.is_some()
-        || (link.profile_id != pair.profile_a && link.profile_id != pair.profile_b) || !is_open(pool, id).await.map_err(err)? {
-        return Ok(false);
-    }
-    repo::set_state(pool, link.chat_id, &serde_json::json!({"flow":"match_chat","match_id":id})).await.map_err(err)?;
-    Ok(true)
-}
 fn has_contact(text: &str) -> bool {
     static CONTACT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
         r"(?i)@[\p{L}\p{N}_]+|(?:https?://|tg:|www\.)|[\p{L}\p{N}][\p{L}\p{N}-]*[.][\p{L}]{2,}|(?:[0-9۰-۹٠-٩][\s()+.\-/]*){7,}|(?:تلگرام|واتس\s*اپ|اینستا(?:گرام)?)\s*(?:\p{P}\s*)?(?:آیدی|ایدی|id)|(?:آیدی|ایدی|id)\s*(?:\p{P}\s*)?(?:تلگرام|واتس\s*اپ|اینستا(?:گرام)?)"
@@ -83,10 +78,6 @@ fn has_contact(text: &str) -> bool {
 
 pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, id: &str) -> Result<Vec<Reply>, String> {
     let chat = link.chat_id;
-    if msg.text.as_deref().and_then(engine::parse_command).is_some_and(|(command, _)| command == "cancel") {
-        repo::clear_state(pool, chat).await.map_err(err)?;
-        return Ok(vec![Reply::text(chat, "از گفتگو خارج شدید. برای بازگشت /matches را بزنید.")]);
-    }
     let (kind, file) = if let Some(voice) = &msg.voice {
         ("voice", Some(voice.file_id.as_str()))
     } else if let Some(photo) = msg.photo.as_ref().and_then(|photos| photos.last()) {
@@ -111,18 +102,22 @@ pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, i
         .bind(repo::CONSENT_VERSION).fetch_optional(&mut *tx).await.map_err(err)?;
     let Some(recipient) = recipient else {
         tx.rollback().await.map_err(err)?;
-        repo::clear_state(pool, chat).await.map_err(err)?;
-        return Ok(vec![Reply::text(chat, "این گفتگو در حال حاضر در دسترس نیست.")]);
+        return chat_targets::choose_later(pool, link, msg, true).await;
     };
+    let language: String = sqlx::query_scalar("SELECT language FROM mm_telegram_links WHERE chat_id=?")
+        .bind(recipient).fetch_one(&mut *tx).await.map_err(err)?;
     sqlx::query("INSERT INTO mm_match_chat_messages(match_id,from_profile,kind,text,file_id,blocked,created_at) VALUES (?,?,?,?,?,?,?)")
         .bind(id).bind(&link.profile_id).bind(kind).bind(content).bind(file).bind(blocked).bind(Utc::now().to_rfc3339())
         .execute(&mut *tx).await.map_err(err)?;
+    chat_targets::set_on(&mut tx, chat, Some(id)).await.map_err(err)?;
     tx.commit().await.map_err(err)?;
     if blocked { return Ok(vec![Reply::text(chat, BLOCKED)]); }
-    let text = format!("<b>پیام از طرف مقابل</b>\n{}", render::esc(content.unwrap_or("")));
+    let label = chat_targets::label(pool, &link.profile_id, Locale::parse_or_default(&language)).await?;
+    let text = format!("<b>پیام از {}</b>\n{}", render::esc(&label), render::esc(content.unwrap_or("")));
+    let keyboard = vec![vec![button("گفتگوها", "talk:list")]];
     Ok(vec![match file {
-        Some(file) => Reply::RelayMedia { chat_id: recipient, voice: kind == "voice", file_id: file.into(), caption: text },
-        None => Reply::text(recipient, text),
+        Some(file) => Reply::RelayMedia { chat_id: recipient, match_id: id.into(), voice: kind == "voice", file_id: file.into(), caption: text, keyboard },
+        None => Reply::RelayText { chat_id: recipient, match_id: id.into(), text, keyboard },
     }])
 }
 
@@ -147,10 +142,10 @@ pub(crate) async fn expire(pool: &SqlitePool) -> Result<(), String> {
     tx.commit().await.map_err(err)
 }
 
-pub(crate) fn staff_keyboard(id: &str) -> Keyboard {
+pub(crate) fn staff_keyboard(id: &str, hours: u32) -> Keyboard {
     vec![
         vec![button("پرداخت الف تأیید شد", format!("pc:a:{id}")), button("پرداخت ب تأیید شد", format!("pc:b:{id}"))],
-        vec![button("تمدید ۷۲ ساعت", format!("pc:e:{id}")), button("مشاهده گفتگو", format!("pc:t:{id}"))],
+        vec![button(format!("تمدید {} ساعت", matchmaking_core::localize_digits(Locale::Fa, &hours.to_string())), format!("pc:e:{id}")), button("مشاهده گفتگو", format!("pc:t:{id}"))],
     ]
 }
 
@@ -172,13 +167,15 @@ pub(crate) async fn staff_action(pool: &SqlitePool, staff: i64, actor: Actor, id
             return Ok(vec![Reply::Document { chat_id: staff, bytes: transcript.into_bytes(), filename: "transcript.txt".into(), caption: "گفتگوی معرفی".into() }]);
         }
         "e" => {
-            let result = sqlx::query("UPDATE mm_match_chats SET window_until=max(window_until,?)+259200, status='open', extended_count=extended_count+1
+            let hours = hours(&mut tx).await.map_err(err)?;
+            let result = sqlx::query("UPDATE mm_match_chats SET window_until=max(window_until,?)+?, status='open', extended_count=extended_count+1
                 WHERE match_id=? AND status IN ('open','awaiting_payment') AND EXISTS (SELECT 1 FROM mm_matches WHERE id=? AND status='both_interested')")
-                .bind(Utc::now().timestamp()).bind(id).bind(id).execute(&mut *tx).await.map_err(err)?;
+                .bind(Utc::now().timestamp()).bind(i64::from(hours) * 3600).bind(id).bind(id).execute(&mut *tx).await.map_err(err)?;
             if result.rows_affected() == 0 { return Ok(vec![Reply::text(staff, "این گفتگو قابل تمدید نیست.")]); }
             let sides: (String, String) = sqlx::query_as("SELECT profile_a,profile_b FROM mm_matches WHERE id=?").bind(id).fetch_one(&mut *tx).await.map_err(err)?;
             for side in [&sides.0, &sides.1] {
-                repo::enqueue_on_as(&mut tx, Actor::System, side, "chat_extended", "زمان گفتگو ۷۲ ساعت تمدید شد.", Some(&keyboard(id, true)), Some(id)).await.map_err(err)?;
+                let text = format!("زمان گفتگو {} ساعت تمدید شد.", matchmaking_core::localize_digits(Locale::Fa, &hours.to_string()));
+                repo::enqueue_on_as(&mut tx, Actor::System, side, "chat_extended", &text, Some(&keyboard(id, true)), Some(id)).await.map_err(err)?;
             }
             "زمان گفتگو تمدید شد."
         }

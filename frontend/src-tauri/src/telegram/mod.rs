@@ -8,6 +8,7 @@ pub(crate) mod admin;
 pub(crate) mod alerts;
 pub mod api;
 pub(crate) mod candidate_jobs;
+mod chat_targets;
 pub(crate) mod agent_message;
 pub mod commands;
 pub mod engine;
