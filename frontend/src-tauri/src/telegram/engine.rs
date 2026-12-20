@@ -147,6 +147,22 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     if existing.is_none() && super::registration::is_blocked(pool, chat_id).await.map_err(err)? {
         return Ok(vec![]);
     }
+    if existing.is_none() {
+        if let Some(contact) = &msg.contact {
+            if msg.forward_origin.is_some() || contact.user_id != Some(chat_id) {
+                return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
+            }
+            return super::registration::onboarding_contact(pool, chat_id, from.username.as_deref(), Some(&contact.phone_number)).await;
+        }
+        if msg.text.as_deref() == Some("ادامه بدون شماره") {
+            return super::registration::onboarding_contact(pool, chat_id, from.username.as_deref(), None).await;
+        }
+        if let Some(text) = msg.text.as_deref().filter(|text| parse_command(text).is_none()) {
+            if let Some(replies) = super::registration::onboarding_answer(pool, chat_id, from.username.as_deref(), text).await? {
+                return Ok(replies);
+            }
+        }
+    }
     ordinary_message(pool, msg, existing, loc, from).await
 }
 
@@ -395,14 +411,7 @@ async fn unlinked(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Optio
             }
         }
         Some((cmd, arg)) if cmd == "start" && arg.is_empty() => {
-            if super::registration::enabled(pool).await.map_err(err)? {
-                super::registration::start(pool, chat_id, user_id, username, loc).await
-            } else if super::registration::configured_open(pool).await.map_err(err)? {
-                // Open in the config but suspended by the anomaly monitor: the "closed" text, not the daily limit.
-                Ok(vec![Reply::text(chat_id, render::registration_closed_text(loc))])
-            } else {
-                Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))])
-            }
+            super::registration::start(pool, chat_id, user_id, username, loc).await
         }
         Some((cmd, _)) if cmd == "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
         _ => Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))]),
@@ -525,13 +534,20 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
     let loc = link.locale;
     match cmd {
         "start" => {
-            // A registration in progress keeps its place; a linked, consented chat gets the home menu.
-            if super::registration::active(pool, chat_id).await.map_err(err)? {
-                return super::registration::resume(pool, link).await;
+            let mut replies = if super::registration::active(pool, chat_id).await.map_err(err)? {
+                super::registration::resume(pool, link).await?
+            } else {
+                super::home::open(pool, link, None).await?
+            };
+            let has_pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_activity WHERE audience = 'candidate' AND profile_id = ? AND status = 'open' AND delivery_state IN ('pending', 'failed'))")
+                .bind(&link.profile_id).fetch_one(pool).await.map_err(err)?;
+            if has_pending {
+                replies.extend(super::home::inbox(pool, link, None).await?);
             }
-            super::home::open(pool, link, None).await
+            Ok(replies)
         }
         "menu" => super::home::open(pool, link, None).await,
+        "inbox" => super::home::inbox(pool, link, None).await,
         "template" => Ok(vec![Reply::text(chat_id, render::profile_template_text())]),
         "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
         "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]),
@@ -545,7 +561,8 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "profile" => {
             let reg = MmRepository::registry(pool).await.map_err(err)?;
             let p = load_profile(pool, &link.profile_id).await?;
-            Ok(vec![Reply::text(chat_id, render::profile_summary(loc, &p.profile, &reg))])
+            let context = completion_ctx(pool, &link.profile_id).await?;
+            Ok(vec![Reply::text(chat_id, render::profile_summary(loc, &p.profile, &reg, &context))])
         }
         "edit" => start_edit(pool, link).await,
         "preferences" => show_preferences(pool, link).await,
@@ -1471,6 +1488,11 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
         return Ok(vec![done(&cb.id)]);
     }
     let Some(link) = repo::link_by_chat(pool, chat_id).await.map_err(err)? else {
+        if let Some(action) = cb.data.as_deref().and_then(|data| data.strip_prefix("reg:")) {
+            if !super::registration::is_blocked(pool, chat_id).await? {
+                return super::registration::onboarding_callback(pool, chat_id, &cb.id, action).await;
+            }
+        }
         let guessed = Locale::parse_or_default(cb.from.language_code.as_deref().unwrap_or(""));
         return Ok(vec![toast(&cb.id, guessed.pick("This chat is not linked to a profile.", "این گفتگو به هیچ پروفایلی وصل نیست."))]);
     };

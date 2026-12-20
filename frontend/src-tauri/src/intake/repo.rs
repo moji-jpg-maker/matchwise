@@ -803,6 +803,31 @@ pub async fn flag_phone_duplicate(pool: &SqlitePool, profile_id: &str) -> Result
 }
 
 /// The `bad` helper is kept for callers that want a typed error.
+pub async fn flag_registration_duplicates(pool: &SqlitePool, profile_id: &str) -> Result<(), String> {
+    flag_phone_duplicate(pool, profile_id).await?;
+    let Some(stored) = MmRepository::get_profile(pool, profile_id).await.map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let name_date = |profile: &matchmaking_core::Profile| match (profile.get("full_name"), profile.get("date_of_birth")) {
+        (Some(Value::Text(name)), Some(Value::Text(date))) if !name.trim().is_empty() && !date.trim().is_empty() =>
+            Some((crate::telegram::registration::ownership_text(name), crate::telegram::registration::ownership_text(date))),
+        _ => None,
+    };
+    let expected = name_date(&stored.profile);
+    let related: Vec<String> = sqlx::query_scalar("SELECT DISTINCT other.profile_id FROM mm_telegram_identities own
+        JOIN mm_telegram_identities other USING (telegram_user_id) WHERE own.profile_id = ? AND other.profile_id != ?")
+        .bind(profile_id).bind(profile_id).fetch_all(pool).await.map_err(|error| error.to_string())?;
+    for other in MmRepository::list_profiles(pool, false).await.map_err(|error| error.to_string())? {
+        if other.status != "active" || other.profile.id == profile_id { continue; }
+        if related.contains(&other.profile.id) {
+            insert_flag(pool, profile_id, &other.profile.id, "telegram_user_id").await?;
+        } else if expected.is_some() && expected == name_date(&other.profile) {
+            insert_flag(pool, profile_id, &other.profile.id, "name_birth_date").await?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub(crate) fn protocol_error(msg: impl Into<String>) -> sqlx::Error {
     bad(msg)

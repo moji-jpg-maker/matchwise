@@ -745,6 +745,9 @@ fn value_from_label(def: &FieldDef, raw: &str) -> Option<Value> {
     if v.is_empty() {
         return None;
     }
+    if def.key == "children_count" && matches!(v, "ندارم" | "ندارد" | "هیچ") {
+        return Some(Value::Num(0.0));
+    }
     if def.key == "smoking" {
         let normalized = v.replace('\u{200c}', "").replace("نمی ", "نمی");
         if matches!(normalized.as_str(), "ندارم" | "استفاده ندارم" | "استفاده نمیکنم" | "نمیکشم") {
@@ -1957,6 +1960,11 @@ mod tests {
         let got = fields("تعداد فرزند: ۰");
         assert_eq!(got["children_count"], crate::profile::Value::Num(0.0));
         assert_eq!(got["has_children"], crate::profile::Value::Bool(false));
+        for answer in ["ندارم", "ندارد", "هیچ", "0"] {
+            let got = fields(&format!("تعداد فرزند: {answer}"));
+            assert_eq!(got["children_count"], crate::profile::Value::Num(0.0));
+            assert_eq!(got["has_children"], crate::profile::Value::Bool(false));
+        }
     }
 
     #[test]

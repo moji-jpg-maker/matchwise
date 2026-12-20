@@ -188,6 +188,12 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
 /// A staff row has no profile: it goes straight to its chat.
 pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn TelegramApi, store: &PhotoStore) -> Result<FlushStats, String> {
     let mut stats = FlushStats::default();
+    if bot == repo::Bot::Candidate {
+        flush_onboarding_notices(pool, api, &mut stats).await?;
+        if stats.rate_limited > 0 {
+            return Ok(stats);
+        }
+    }
     for row in repo::due_bot(pool, bot, 20).await.map_err(err)? {
         if let Some(id) = row.match_id.as_deref() {
             let pair = crate::mm::match_repo::MatchRepo::get(pool, id).await.map_err(err)?;
@@ -287,7 +293,9 @@ pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn Teleg
                 continue;
             }
         }
-        let link = repo::link_by_profile(pool, &profile_id).await.map_err(err)?.filter(|l| l.consented && (l.notifications_enabled || row.kind == "chat_contacts"));
+        let link = repo::link_by_profile(pool, &profile_id).await.map_err(err)?.filter(|l| l.consented &&
+            if row.kind == "direct_reply" { row.chat_id == Some(l.chat_id) }
+            else { l.notifications_enabled || row.kind == "chat_contacts" });
         let Some(link) = link else {
             repo::cancel(pool, row.id, "recipient not reachable").await.map_err(err)?;
             if row.kind == "request_info" { super::agent_message::clear_info(pool, row.id).await?; }
@@ -365,6 +373,47 @@ pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn Teleg
         }
     }
     Ok(stats)
+}
+
+async fn flush_onboarding_notices(pool: &SqlitePool, api: &dyn TelegramApi, stats: &mut FlushStats) -> Result<(), String> {
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT n.chat_id, n.decision, n.attempts FROM mm_onboarding_notices n
+         JOIN mm_onboarding_sessions s ON s.chat_id = n.chat_id AND s.state = n.decision
+         WHERE n.status = 'pending' AND n.next_attempt_at <= ?
+         AND NOT EXISTS (SELECT 1 FROM mm_telegram_links l WHERE l.chat_id = n.chat_id)
+         ORDER BY n.next_attempt_at LIMIT 20",
+    ).bind(repo::now_str()).fetch_all(pool).await.map_err(err)?;
+    for (chat_id, decision, attempts) in rows {
+        if super::registration::is_blocked(pool, chat_id).await? {
+            continue;
+        }
+        let (status, delay, limited) = match api.send_message(chat_id, super::registration::identity_decision_text(&decision), None).await {
+            Ok(_) => { stats.sent += 1; ("sent", 0, false) }
+            Err(TgError::Unauthorized) => return Err(TgError::Unauthorized.to_string()),
+            Err(TgError::RateLimited { retry_after_secs }) => {
+                stats.rate_limited += 1;
+                stats.retried += 1;
+                ("pending", retry_after_secs.min(86_400) as i64 + 1, true)
+            }
+            Err(TgError::Forbidden) => { stats.blocked += 1; stats.failed += 1; ("failed", 0, false) }
+            Err(TgError::BadRequest(_)) => { stats.failed += 1; ("failed", 0, false) }
+            Err(_) if attempts + 1 >= MAX_ATTEMPTS => { stats.failed += 1; ("failed", 0, false) }
+            Err(_) => { stats.retried += 1; ("pending", 30 * (1_i64 << attempts.min(6)), false) }
+        };
+        let now = repo::now_str();
+        let due = (chrono::Utc::now() + chrono::Duration::seconds(delay)).to_rfc3339();
+        let mut tx = pool.begin().await.map_err(err)?;
+        let changed = sqlx::query("UPDATE mm_onboarding_notices SET status = ?, next_attempt_at = ?, attempts = attempts + 1 WHERE chat_id = ? AND decision = ? AND status = 'pending'")
+            .bind(status).bind(due).bind(chat_id).bind(&decision).execute(&mut *tx).await.map_err(err)?;
+        if status == "failed" && changed.rows_affected() > 0 {
+            sqlx::query("INSERT INTO mm_activity (audience, kind, dedupe_key, delivery_state, created_at, updated_at)
+                VALUES ('staff', 'delivery_failed', ?, 'failed', ?, ?) ON CONFLICT(dedupe_key) DO NOTHING")
+                .bind(format!("onboarding-notice:{chat_id}:{now}")).bind(&now).bind(&now).execute(&mut *tx).await.map_err(err)?;
+        }
+        tx.commit().await.map_err(err)?;
+        if limited { break; }
+    }
+    Ok(())
 }
 
 /// Send the queued farewells ("your data has been deleted"). They are separate from the outbox because the profile
@@ -559,12 +608,12 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
     let mut first_response = early_answered;
     let mut answered = false;
-    for r in &replies {
+    for (index, r) in replies.iter().enumerate() {
         // Telegram accepts only one answer per press; the early "Working…" already spent it.
         if early_answered && matches!(r, Reply::AnswerCallback { .. }) {
             continue;
         }
-        let delivered = deliver_reply(pool, api, r, ctx).await;
+        let delivered = deliver_reply_with_retry(pool, api, r, ctx, Some((id, index))).await;
         if delivered && !first_response {
             first_response = true;
             metrics::observe_telegram_first_response(ctx.bot.as_str(), started.elapsed().as_secs_f64());
@@ -678,6 +727,10 @@ async fn error_locale(pool: &SqlitePool, ctx: &Ctx, chat: i64) -> Locale {
 /// Deliver one reply. Returns whether at least one Telegram call for it succeeded, which the caller uses to measure
 /// first-response latency and to count a person's update that ended with no response at all.
 pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx) -> bool {
+    deliver_reply_with_retry(pool, api, reply, ctx, None).await
+}
+
+async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, reply: &Reply, ctx: &Ctx, key: Option<(i64, usize)>) -> bool {
     if let Reply::Menu { chat_id, message_id, text, keyboard } = reply {
         let text = render::fit_html(text, render::MAX_MESSAGE_CHARS);
         if let Some(id) = message_id {
@@ -857,6 +910,12 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
         result = perform_tracked(pool, api, reply).await;
         if let Err(TgError::RateLimited { retry_after_secs }) = &result {
             touch(&ctx.status, |s| s.rate_limited += 1);
+            if let (Some((update_id, index)), Reply::Send { chat_id, text, keyboard }) = (key, reply) {
+                if let Err(error) = repo::enqueue_reply_retry(pool, ctx.bot, update_id, index, *chat_id, text, keyboard.as_ref()).await {
+                    log::warn!("could not queue a rate-limited reply: {error}");
+                }
+                return false;
+            }
             if ctx.bot == repo::Bot::Staff {
                 if let Reply::Send { chat_id, text, keyboard } = reply {
                     if let Err(e) = repo::enqueue_staff_delayed(pool, *chat_id, "staff_reply", text, keyboard.as_ref(), *retry_after_secs).await {
@@ -874,6 +933,13 @@ pub(crate) async fn deliver_reply(pool: &SqlitePool, api: &dyn TelegramApi, repl
     match result {
         Ok(()) => true,
         Err(e) => {
+            if matches!(e, TgError::Network(_) | TgError::Other(_)) {
+                if let (Some((update_id, index)), Reply::Send { chat_id, text, keyboard }) = (key, reply) {
+                    if let Err(error) = repo::enqueue_reply_retry(pool, ctx.bot, update_id, index, *chat_id, text, keyboard.as_ref()).await {
+                        log::warn!("could not queue a failed reply: {error}");
+                    }
+                }
+            }
             match (&e, reply) {
                 (TgError::Forbidden, Reply::Send { chat_id, .. } | Reply::RequestContact { chat_id, .. } | Reply::RemoveKeyboard { chat_id, .. }) => {
                     // The person blocked the bot: no more messages to them, and one count for the operator alert.

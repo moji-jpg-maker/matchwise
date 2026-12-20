@@ -1044,3 +1044,15 @@ export interface PolicyView {
   custom: boolean;
   actions: AgentAction[];
 }
+export interface TelegramActivityItem {
+  id: number;
+  kind: string;
+  profile_id: string | null;
+  created_at: string;
+}
+
+export interface TelegramIdentityReview {
+  chat_id: number;
+  profile_ids: string[];
+  locked_until: string | null;
+}

@@ -427,6 +427,32 @@ pub async fn tg_outbox(state: State<'_, AppState>, profile_id: String) -> Result
 }
 
 #[derive(Serialize)]
+pub struct ActivityView {
+    pub id: i64,
+    pub kind: String,
+    pub profile_id: Option<String>,
+    pub created_at: String,
+}
+
+#[tauri::command]
+pub async fn tg_activity(state: State<'_, AppState>) -> Result<Vec<ActivityView>, String> {
+    let rows: Vec<(i64, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, kind, profile_id, created_at FROM mm_activity WHERE audience = 'staff' ORDER BY id DESC LIMIT 30",
+    ).fetch_all(state.db_manager.pool()).await.map_err(err)?;
+    Ok(rows.into_iter().map(|(id, kind, profile_id, created_at)| ActivityView { id, kind, profile_id, created_at }).collect())
+}
+
+#[tauri::command]
+pub async fn tg_identity_reviews(state: State<'_, AppState>) -> Result<Vec<super::registration::IdentityReview>, String> {
+    super::registration::identity_reviews(state.db_manager.pool()).await
+}
+
+#[tauri::command]
+pub async fn tg_resolve_identity_review(state: State<'_, AppState>, chat_id: i64, action: String, profile_id: Option<String>) -> Result<(), String> {
+    super::registration::resolve_identity_review(state.db_manager.pool(), chat_id, &action, profile_id.as_deref(), None).await
+}
+
+#[derive(Serialize)]
 pub struct InboxItem {
     pub profile_id: String,
     pub name: Option<String>,

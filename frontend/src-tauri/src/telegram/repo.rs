@@ -579,6 +579,24 @@ pub async fn due_bot(pool: &SqlitePool, bot: Bot, limit: i64) -> Result<Vec<Outb
     rows.iter().map(row_to_outbox).collect()
 }
 
+pub(super) async fn enqueue_reply_retry(pool: &SqlitePool, bot: Bot, update_id: i64, reply_index: usize, chat_id: i64, text: &str, keyboard: Option<&Keyboard>) -> Result<(), sqlx::Error> {
+    let profile_id = match bot {
+        Bot::Candidate => match link_by_chat(pool, chat_id).await?.filter(|link| link.consented) {
+            Some(link) => Some(link.profile_id),
+            None => return Ok(()),
+        },
+        Bot::Staff => None,
+    };
+    let keyboard = keyboard.map(serde_json::to_string).transpose().map_err(|error| bad(error.to_string()))?;
+    let now = now_str();
+    let due = (Utc::now() + Duration::seconds(60)).to_rfc3339();
+    sqlx::query("INSERT INTO mm_outbox (bot, profile_id, chat_id, kind, text, keyboard, next_attempt_at, created_at, dedupe_key)
+        VALUES (?, ?, ?, 'direct_reply', ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING")
+        .bind(bot.as_str()).bind(profile_id).bind(chat_id).bind(text).bind(keyboard).bind(due).bind(now)
+        .bind(format!("reply:{}:{update_id}:{reply_index}", bot.as_str())).execute(pool).await?;
+    Ok(())
+}
+
 pub async fn mark_sent(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE mm_outbox SET status = 'sent', sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?").bind(now_str()).bind(id).execute(pool).await?;
     Ok(())
@@ -592,7 +610,20 @@ pub async fn mark_failed(pool: &SqlitePool, id: i64, error: &str, retry_in_secs:
             sqlx::query("UPDATE mm_outbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ? WHERE id = ?").bind(error).bind(next).bind(id).execute(pool).await?;
         }
         None => {
-            sqlx::query("UPDATE mm_outbox SET status = 'failed', attempts = attempts + 1, last_error = ? WHERE id = ?").bind(error).bind(id).execute(pool).await?;
+            let mut tx = pool.begin().await?;
+            let changed = sqlx::query("UPDATE mm_outbox SET status = 'failed', attempts = attempts + 1, last_error = ? WHERE id = ? AND status = 'pending'")
+                .bind(error).bind(id).execute(&mut *tx).await?;
+            if changed.rows_affected() > 0 {
+                let now = now_str();
+                for audience in ["candidate", "staff"] {
+                    sqlx::query("INSERT INTO mm_activity (audience, profile_id, kind, dedupe_key, delivery_state, created_at, updated_at)
+                        SELECT ?, profile_id, 'delivery_failed', ?, 'failed', ?, ? FROM mm_outbox
+                        WHERE id = ? AND (? = 'staff' OR profile_id IS NOT NULL) ON CONFLICT(dedupe_key) DO NOTHING")
+                        .bind(audience).bind(format!("outbox:{id}:{audience}:failed")).bind(&now).bind(&now)
+                        .bind(id).bind(audience).execute(&mut *tx).await?;
+                }
+            }
+            tx.commit().await?;
         }
     }
     Ok(())

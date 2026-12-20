@@ -37,6 +37,7 @@ fn home_keyboard(loc: Locale) -> Keyboard {
         vec![button(loc.pick("Questionnaires", "پرسشنامه‌ها"), "home:q")],
         vec![button(loc.pick("My matches", "معرفی‌های من"), "home:matches")],
         vec![button(loc.pick("Chats", "گفتگوها"), "home:chats")],
+        vec![button(loc.pick("Activity", "فعالیت‌ها"), "home:inbox")],
         vec![button(loc.pick("Message my matchmaker", "پیام به مشاور"), "home:msg")],
         vec![button(loc.pick("Language", "زبان"), "home:lang")],
         vec![button(loc.pick("Notifications", "اعلان‌ها"), "home:notify")],
@@ -72,13 +73,36 @@ async fn profile_screen(pool: &SqlitePool, link: &Link, message_id: Option<i64>)
     let loc = link.locale;
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let p = load_profile(pool, &link.profile_id).await?;
-    let text = render::profile_summary(loc, &p.profile, &reg);
+    let context = super::engine::completion_ctx(pool, &link.profile_id).await?;
+    let text = render::profile_summary(loc, &p.profile, &reg, &context);
     let keyboard = vec![
         vec![button(loc.pick("Edit", "ویرایش"), "home:edit")],
         vec![button(loc.pick("Photos", "عکس‌ها"), "home:photos")],
         back_row(loc),
     ];
     Ok(vec![Reply::menu(link.chat_id, message_id, text, keyboard)])
+}
+
+pub(super) async fn inbox(pool: &SqlitePool, link: &Link, message_id: Option<i64>) -> R {
+    let locale = link.locale;
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM mm_activity WHERE audience = 'candidate' AND profile_id = ? AND status = 'open' ORDER BY id DESC LIMIT 10")
+        .bind(&link.profile_id).fetch_all(pool).await.map_err(err)?;
+    let mut lines = vec![locale.pick("Activity", "فعالیت‌ها").to_owned()];
+    for kind in kinds {
+        match kind.as_str() {
+            "template_saved" => lines.push(locale.pick("Profile template saved.", "قالب پروفایل ذخیره شد.").into()),
+            "delivery_failed" => lines.push(locale.pick("A notification could not be delivered.", "ارسال یک اعلان ناموفق بود.").into()),
+            _ => {}
+        }
+    }
+    let profile = load_profile(pool, &link.profile_id).await?;
+    let registry = MmRepository::registry(pool).await.map_err(err)?;
+    let context = super::engine::completion_ctx(pool, &link.profile_id).await?;
+    let report = profile.profile.completion_report(&registry, &context);
+    if !report.is_complete() {
+        lines.push(render::completion_issue_list(&report, &registry, locale));
+    }
+    Ok(vec![Reply::menu(link.chat_id, message_id, lines.join("\n"), vec![back_row(locale)])])
 }
 
 /// The person's own photos, with one Remove button per photo. `send_media` is false after a removal, so the screen
@@ -118,6 +142,7 @@ pub async fn callback(
     match rest {
         "menu" => out.extend(open(pool, link, message_id).await?),
         "profile" => out.extend(profile_screen(pool, link, message_id).await?),
+        "inbox" => out.extend(inbox(pool, link, message_id).await?),
         "edit" => out.extend(start_edit(pool, link).await?),
         "photos" => out.extend(photos_screen(pool, link, message_id, true).await?),
         "q" => out.push(menu_from(show_questionnaires(pool, link).await?, link, message_id)),

@@ -74,6 +74,7 @@ pub async fn screen(pool: &SqlitePool, loc: Locale) -> (String, Keyboard) {
             button(format!("{} ({invites})", loc.pick("Invite needed", "نیازمند دعوت‌نامه")), "ib:i"),
             button(format!("{} ({duplicates})", loc.pick("Duplicates", "تکراری‌ها")), "ib:d"),
         ],
+        vec![button(loc.pick("Identity reviews", "بررسی هویت"), "ib:id"), button(loc.pick("Delivery failures", "خطاهای ارسال"), "ib:fail")],
         back(loc),
     ];
     (text, keyboard)

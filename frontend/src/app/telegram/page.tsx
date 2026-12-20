@@ -9,7 +9,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useI18n } from '@/i18n';
-import { FieldDef, TelegramInbox, TelegramStatus, kindName } from '@/types/matchmaking';
+import { FieldDef, TelegramActivityItem, TelegramIdentityReview, TelegramInbox, TelegramStatus, kindName } from '@/types/matchmaking';
 
 export default function TelegramSettingsPage() {
   const { t, fmt, locale } = useI18n();
@@ -21,6 +21,31 @@ export default function TelegramSettingsPage() {
   const [firstName, setFirstName] = useState(true);
   const [inbox, setInbox] = useState<TelegramInbox | null>(null);
   const [busy, setBusy] = useState(false);
+  const [reviews, setReviews] = useState<TelegramIdentityReview[]>([]);
+  const [activity, setActivity] = useState<TelegramActivityItem[]>([]);
+  const identityLabel = locale === 'fa' ? 'بررسی هویت' : 'Identity reviews';
+  const activityLabel = locale === 'fa' ? 'فعالیت‌ها' : 'Activity';
+
+  const loadActivity = useCallback(async () => {
+    const [nextReviews, nextActivity] = await Promise.all([
+      invoke<TelegramIdentityReview[]>('tg_identity_reviews'),
+      invoke<TelegramActivityItem[]>('tg_activity'),
+    ]);
+    setReviews(nextReviews);
+    setActivity(nextActivity);
+  }, []);
+
+  const resolveReview = async (chatId: number, action: string, profileId?: string) => {
+    setBusy(true);
+    try {
+      await invoke('tg_resolve_identity_review', { chatId, action, profileId });
+      await loadActivity();
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const apply = useCallback((s: TelegramStatus) => {
     setStatus(s);
@@ -44,6 +69,7 @@ export default function TelegramSettingsPage() {
   }, [apply]);
 
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void loadActivity().catch((error) => toast.error(String(error))); }, [loadActivity]);
 
   // keep the running/last-error indicators fresh while the page is open
   const [pollFailures, setPollFailures] = useState(0);
@@ -100,6 +126,40 @@ export default function TelegramSettingsPage() {
             {t('telegram.pollFailed', { count: fmt.number(pollFailures) })}
           </div>
         )}
+
+        <div className="bg-white rounded-lg border p-4 space-y-3">
+          <h2 className="font-medium">{identityLabel}</h2>
+          <Button size="sm" variant="outline" onClick={() => void loadActivity().catch((error) => toast.error(String(error)))}>
+            {locale === 'fa' ? 'تازه‌سازی' : 'Refresh'}
+          </Button>
+          {reviews.length === 0 && <p className="text-sm text-gray-500">{locale === 'fa' ? 'بررسی باز وجود ندارد.' : 'No open reviews.'}</p>}
+          {reviews.map((review) => (
+            <div key={review.chat_id} className="border-t pt-2 space-y-2">
+              <p className="text-sm">{locale === 'fa' ? 'حساب تلگرام' : 'Telegram account'} <bdi>{review.chat_id}</bdi></p>
+              <div className="flex flex-wrap gap-2">
+                {review.profile_ids.map((profileId) => (
+                  <Button key={profileId} size="sm" variant="outline" disabled={busy} onClick={() => void resolveReview(review.chat_id, 'link', profileId)}>
+                    {locale === 'fa' ? 'اتصال به' : 'Link to'} <bdi>{profileId.slice(0, 8)}</bdi>
+                  </Button>
+                ))}
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void resolveReview(review.chat_id, 'new')}>
+                  {locale === 'fa' ? 'فرد دیگری است — ثبت‌نام' : 'Different person — register'}
+                </Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void resolveReview(review.chat_id, 'code')}>
+                  {locale === 'fa' ? 'درخواست کد مشاور' : 'Ask for a matchmaker code'}
+                </Button>
+              </div>
+            </div>
+          ))}
+          <h2 className="font-medium">{activityLabel}</h2>
+          {activity.map((item) => (
+            <p className="text-sm" key={item.id}>
+              {item.kind === 'delivery_failed' ? (locale === 'fa' ? 'ارسال ناموفق' : 'Delivery failed') : item.kind}
+              {' · '}{new Date(item.created_at).toLocaleString(locale)}
+              {item.profile_id && <> · <bdi>{item.profile_id.slice(0, 8)}</bdi></>}
+            </p>
+          ))}
+        </div>
 
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm space-y-1">
           <div className="font-medium">{t('telegram.privacyTitle')}</div>

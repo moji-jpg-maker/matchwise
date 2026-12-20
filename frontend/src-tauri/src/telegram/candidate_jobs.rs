@@ -28,8 +28,8 @@ fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-pub(super) async fn store_note(
-    pool: &SqlitePool,
+pub(super) async fn store_note<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     profile_id: &str,
     text: &str,
 ) -> Result<(), String> {

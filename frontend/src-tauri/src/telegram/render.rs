@@ -645,7 +645,7 @@ pub fn welcome_text(locale: Locale, name: &str) -> String {
 
 /// A person's own profile. The four identity fields and psychological scores stay out; every other stored
 /// field (health, finances, religion, children, ...) is shown, because sensitivity no longer gates visibility.
-pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegistry) -> String {
+pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegistry, context: &matchmaking_core::CompletionContext) -> String {
     let mut lines = vec![];
     for def in registry.defs() {
         let Some(v) = profile.get(&def.key) else { continue };
@@ -671,20 +671,11 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
     for l in lines {
         out.push_str(&format!("• {l}\n"));
     }
-    let report = profile.completion_report(registry, &matchmaking_core::CompletionContext::default());
-    let mut missing: Vec<String> = vec![];
-    for issue in &report.issues {
-        if !missing.contains(&issue.field) {
-            missing.push(issue.field.clone());
-        }
-    }
-    if !missing.is_empty() {
-        let labels: Vec<String> = missing.iter().filter_map(|k| registry.get(k).map(|d| esc(d.label_for(locale)))).collect();
-        let separator = locale.pick(", ", "، ");
-        out.push_str(&match locale {
-            Locale::En => format!("\n\nStill needed: {}. Send /edit to add them.", labels.join(separator)),
-            Locale::Fa => format!("\n\nهنوز لازم است: {}. برای افزودن آن‌ها /edit را بفرستید.", labels.join(separator)),
-        });
+    let report = profile.completion_report(registry, context);
+    if !report.issues.is_empty() {
+        out.push_str(locale.pick("\nStill needed:\n", "\nهنوز لازم است:\n"));
+        out.push_str(&completion_issue_list(&report, registry, locale));
+        out.push_str(locale.pick("\nSend /edit to make changes.", "\nبرای ویرایش /edit را بفرستید."));
     } else if let Some(c) = report.completeness {
         let percent = (c * 100.0).round();
         out.push_str(&match locale {
@@ -693,6 +684,28 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
         });
     }
     out
+}
+
+pub(super) fn completion_issue_list(report: &matchmaking_core::CompletionReport, registry: &FieldRegistry, locale: Locale) -> String {
+    report.issues.iter().map(|issue| completion_issue_text(issue, registry, locale)).collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn completion_issue_text(issue: &matchmaking_core::CompletionIssue, registry: &FieldRegistry, locale: Locale) -> String {
+    use matchmaking_core::CompletionIssueKind::*;
+    let label = if issue.field == "photos" {
+        locale.pick("Photos", "عکس‌ها")
+    } else {
+        registry.get(&issue.field).map_or(issue.field.as_str(), |def| def.label_for(locale))
+    };
+    let reason = match issue.kind {
+        Missing => locale.pick("missing", "ثبت نشده"),
+        Blank => locale.pick("blank", "خالی"),
+        Invalid => locale.pick("invalid", "نامعتبر"),
+        IncompleteRecord => locale.pick("entry incomplete", "جزئیات ناقص"),
+        CountMismatch => locale.pick("count does not match", "تعداد مطابقت ندارد"),
+        Contradiction => locale.pick("conflicts with another answer", "با پاسخ دیگری تناقض دارد"),
+    };
+    format!("⚠️ {}: {reason}", esc(label))
 }
 
 pub fn introduction_text(locale: Locale, card: &IntroCard, awaiting_answer: bool) -> String {

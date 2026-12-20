@@ -109,7 +109,10 @@ async fn link(pool: &SqlitePool, profile: &str, chat: i64) {
 async fn unlinked_chats_get_nothing_and_groups_bots_are_ignored() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[("full_name", txt("Sara Karimi"))]).await;
-    for t in ["/start", "/profile", "/matches", "hello", "/edit"] {
+    let start = say(&pool, 500, "/start").await;
+    assert_eq!(challenge_nonce(&start).len(), 32);
+    assert!(repo::link_by_chat(&pool, 500).await.unwrap().is_none());
+    for t in ["/profile", "/matches", "hello", "/edit"] {
         let r = texts(&say(&pool, 500, t).await);
         assert!(r.contains("invitation from your matchmaker"), "{t}: {r}");
         assert!(!r.contains("Sara"));
@@ -2536,9 +2539,14 @@ async fn sandbox_transition_match() {
 /// Open registration for the test, send a bare `/start`, and return the draft profile id.
 async fn start_registration(pool: &SqlitePool, chat: i64) -> String {
     repo::set_meta(pool, "telegram_open_registration", "1").await.unwrap();
-    let r = say(pool, chat, "/start").await;
-    assert!(first_keyboard(&r).map_or(false, |kb| kb.iter().flatten().any(|b| b.callback_data.starts_with("reg:human:"))), "{}", texts(&r));
-    sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap()
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    MmRepository::insert_profile_with_status(pool, &matchmaking_core::Profile::new(&profile_id), "draft").await.unwrap();
+    repo::create_link(pool, &profile_id, chat, chat, Some("candidate"), matchmaking_core::Locale::Fa).await.unwrap();
+    sqlx::query("INSERT INTO mm_registrations (chat_id, telegram_user_id, profile_id, state, locale, challenge, started_at, updated_at)
+        VALUES (?, ?, ?, 'awaiting_challenge', 'fa', '00000000000000000000000000000000', ?, ?)
+        ON CONFLICT(chat_id) DO UPDATE SET profile_id=excluded.profile_id, state=excluded.state, challenge=excluded.challenge, started_at=excluded.started_at, updated_at=excluded.updated_at")
+        .bind(chat).bind(chat).bind(&profile_id).bind(repo::now_str()).bind(repo::now_str()).execute(pool).await.unwrap();
+    profile_id
 }
 
 /// The nonce carried by the "I am a person" button.
@@ -2693,18 +2701,22 @@ async fn registration_through_consent(pool: &SqlitePool, chat: i64) -> String {
 }
 
 async fn registration_through_consent_in(pool: &SqlitePool, chat: i64, lang: &str) -> String {
-    let profile = start_registration(pool, chat).await;
-    let r = press(pool, chat, &format!("reg:lang:{lang}")).await;
-    let nonce = challenge_nonce(&r);
+    repo::set_meta(pool, "telegram_open_registration", "1").await.unwrap();
+    let start = say(pool, chat, "/start").await;
+    let nonce = challenge_nonce(&start);
     press(pool, chat, &format!("reg:human:{nonce}")).await;
-    let r = press(pool, chat, "reg:consent:y").await;
-    let rendered = texts(&r);
-    let option = if lang == "fa" { "پاسخ به پرسش‌ها" } else { "Answer questions:" };
-    let welcome = rendered.find(option).expect("welcome offers the wizard");
+    let consent = press(pool, chat, "reg:consent:y").await;
+    assert!(consent.iter().any(|reply| matches!(reply, Reply::RequestContact { .. })));
+    assert!(repo::link_by_chat(pool, chat).await.unwrap().is_none());
+    let registration = say(pool, chat, "ادامه بدون شماره").await;
+    let rendered = texts(&registration);
+    let welcome = rendered.find("پاسخ به پرسش‌ها").expect("welcome offers the wizard");
     let template = rendered.find(&super::render::profile_template_text()).expect("welcome supplies the template");
     assert!(welcome < template);
-    assert!(rendered[..template].contains(if lang == "fa" { "ارسال پروفایل کامل" } else { "Send your full profile:" }));
-    profile
+    assert!(rendered[..template].contains("ارسال پروفایل کامل"));
+    let link = repo::link_by_chat(pool, chat).await.unwrap().unwrap();
+    repo::set_language(pool, &link.profile_id, matchmaking_core::Locale::parse(lang).unwrap()).await.unwrap();
+    link.profile_id
 }
 
 /// A message with no `from.username`, as Telegram sends for accounts that never set one.
@@ -2722,6 +2734,135 @@ async fn share_contact(pool: &SqlitePool, chat: i64, phone: &str) -> Vec<Reply> 
     handle_update(pool, contact_update(chat, phone)).await.unwrap()
 }
 
+#[tokio::test]
+async fn identity_review_notifies_unlinked_candidates_with_retry() {
+    let pool = test_pool().await;
+    let api = MockApi::default();
+    let context = ctx(0);
+    for (chat_id, action) in [(100_i64, "new"), (200, "code")] {
+        sqlx::query("INSERT INTO mm_onboarding_sessions (chat_id, telegram_user_id, state, challenge, created_at, updated_at)
+            VALUES (?, ?, 'review', 'test', datetime('now'), datetime('now'))")
+            .bind(chat_id).bind(chat_id).execute(&pool).await.unwrap();
+        super::registration::resolve_identity_review(&pool, chat_id, action, None, Some(900)).await.unwrap();
+    }
+    api.script(vec![Err(TgError::Network("offline".into())), Ok(1)]);
+    let first = super::worker::flush_outbox(&pool, &api, &context.store).await.unwrap();
+    assert_eq!((first.sent, first.retried), (1, 1));
+    sqlx::query("UPDATE mm_onboarding_notices SET next_attempt_at = '2000-01-01' WHERE status = 'pending'")
+        .execute(&pool).await.unwrap();
+    assert_eq!(super::worker::flush_outbox(&pool, &api, &context.store).await.unwrap().sent, 1);
+    assert_eq!(super::worker::flush_outbox(&pool, &api, &context.store).await.unwrap().sent, 0);
+    let sent = api.sent.lock().unwrap();
+    assert!(sent.contains(&(100, super::registration::identity_decision_text("approved_new").to_owned())));
+    assert!(sent.contains(&(200, super::registration::identity_decision_text("code_required").to_owned())));
+}
+
+#[tokio::test]
+async fn identity_review_links_once_and_saves_the_notice() {
+    let pool = test_pool().await;
+    make_profile(&pool, "existing", &[]).await;
+    sqlx::query("INSERT INTO mm_onboarding_sessions (chat_id, telegram_user_id, state, challenge, candidate_profile_ids, created_at, updated_at)
+        VALUES (100, 100, 'review', 'test', '[\"existing\"]', datetime('now'), datetime('now'))")
+        .execute(&pool).await.unwrap();
+    super::registration::resolve_identity_review(&pool, 100, "link", Some("existing"), Some(900)).await.unwrap();
+    assert!(super::registration::resolve_identity_review(&pool, 100, "link", Some("existing"), Some(900)).await.is_err());
+    let linked = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
+    assert!(linked.consented);
+    assert_eq!(linked.profile_id, "existing");
+    assert_eq!(repo::outbox_for_profile(&pool, "existing", 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reconnect_replays_delivery_without_resaving_a_template() {
+    let pool = test_pool().await;
+    make_profile(&pool, "existing", &[]).await;
+    link(&pool, "existing", 100).await;
+    let context = ctx(0);
+    let api = MockApi::default();
+    api.script(vec![Err(TgError::Network("offline".into()))]);
+    let template = candidate_template_text();
+    let first = numbered(500, 100, &template);
+    super::worker::process_update(&pool, &api, first.clone(), &context).await.unwrap();
+    super::worker::process_update(&pool, &api, first, &context).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(501, 100, &template), &context).await.unwrap();
+    let applications: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_template_applications")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(applications, 1);
+    let rows = repo::outbox_for_profile(&pool, "existing", 10).await.unwrap();
+    assert_eq!(rows.iter().filter(|row| row.kind == "direct_reply").count(), 1);
+    sqlx::query("UPDATE mm_outbox SET next_attempt_at = '2000-01-01' WHERE kind = 'direct_reply'").execute(&pool).await.unwrap();
+    assert_eq!(super::worker::flush_outbox(&pool, &api, &context.store).await.unwrap().sent, 1);
+    let inbox = texts(&say(&pool, 100, "/start").await);
+    assert!(inbox.contains("Profile template saved"), "{inbox}");
+}
+
+#[tokio::test]
+async fn direct_reply_retry_is_deduplicated_for_the_original_chat() {
+    let pool = test_pool().await;
+    make_profile(&pool, "existing", &[]).await;
+    link(&pool, "existing", 100).await;
+    for _ in 0..2 {
+        repo::enqueue_reply_retry(&pool, repo::Bot::Candidate, 20, 0, 100, "Saved", None).await.unwrap();
+    }
+    let rows = repo::outbox_for_profile(&pool, "existing", 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].chat_id, Some(100));
+    assert_eq!(rows[0].text, "Saved");
+}
+
+#[tokio::test]
+async fn onboarding_checks_phone_and_private_answers_before_linking() {
+    for (chat, last_answer, expected_link) in [(100, "۲", true), (200, "۱", false)] {
+        let pool = test_pool().await;
+        make_profile(&pool, "existing", &[
+            ("full_name", txt("Hidden Name")),
+            ("phone", txt("+989121234567")),
+            ("city", txt("کرج")),
+            ("birth_city", txt("تهران")),
+            ("siblings_count", Value::Num(2.0)),
+        ]).await;
+        let start = say(&pool, chat, "/start").await;
+        press(&pool, chat, &format!("reg:human:{}", challenge_nonce(&start))).await;
+        press(&pool, chat, "reg:consent:y").await;
+        let challenge = texts(&share_contact(&pool, chat, "۰۹۱۲۱۲۳۴۵۶۷").await);
+        assert!(challenge.contains("محل سکونت"), "{challenge}");
+        assert!(!challenge.contains("کرج") && !challenge.contains("Hidden"));
+        assert!(repo::link_by_chat(&pool, chat).await.unwrap().is_none());
+        say(&pool, chat, "كر ج").await;
+        say(&pool, chat, "تهران").await;
+        say(&pool, chat, last_answer).await;
+        assert_eq!(repo::link_by_chat(&pool, chat).await.unwrap().is_some(), expected_link);
+        if !expected_link {
+            let rest = say(&pool, chat, "/start").await;
+            assert!(texts(&rest).contains("انتظار بررسی"));
+            let lock: String = sqlx::query_scalar("SELECT locked_until FROM mm_onboarding_sessions WHERE chat_id = ?")
+                .bind(chat).fetch_one(&pool).await.unwrap();
+            assert!(lock > repo::now_str());
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_profiles").fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[tokio::test]
+async fn onboarding_relinks_a_verified_account_without_creating_a_profile() {
+    let pool = test_pool().await;
+    make_profile(&pool, "existing", &[]).await;
+    link(&pool, "existing", 100).await;
+    repo::delete_link(&pool, "existing").await.unwrap();
+    let start = say(&pool, 100, "/start").await;
+    assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
+    press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
+    let consent = press(&pool, 100, "reg:consent:y").await;
+    assert!(consent.iter().any(|reply| matches!(reply, Reply::RequestContact { .. })));
+    say(&pool, 100, "ادامه بدون شماره").await;
+    let attached = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(attached.profile_id, "existing");
+    assert!(attached.consented);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_profiles").fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+}
+
 async fn registration_state(pool: &SqlitePool, chat: i64) -> String {
     sqlx::query_scalar("SELECT state FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap()
 }
@@ -2729,19 +2870,22 @@ async fn registration_state(pool: &SqlitePool, chat: i64) -> String {
 #[tokio::test]
 async fn registration_is_off_until_the_operator_opens_it() {
     let pool = test_pool().await;
-    let r = texts(&say(&pool, 100, "/start").await);
-    assert!(r.contains("invitation from your matchmaker"), "{r}");
+    let start = say(&pool, 100, "/start").await;
+    press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
+    press(&pool, 100, "reg:consent:y").await;
+    let replies = say(&pool, 100, "ادامه بدون شماره").await;
+    assert_eq!(texts(&replies), super::render::unlinked_text(matchmaking_core::Locale::Fa));
     let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations").fetch_one(&pool).await.unwrap();
     assert_eq!(registrations, 0);
     assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
 
-    let profile = start_registration(&pool, 100).await;
+    let profile = registration_through_consent(&pool, 100).await;
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(stored.status, "draft");
-    assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
+    assert_eq!(registration_state(&pool, 100).await, "collecting");
     let link = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
     assert_eq!(link.profile_id, profile);
-    assert!(!link.consented);
+    assert!(link.consented);
 }
 
 #[tokio::test]
@@ -2857,7 +3001,7 @@ async fn editing_mid_registration_with_a_skip_keeps_the_draft() {
     skip_partner_and_review(&pool, 100).await;
     // Confirming the review cannot finish an incomplete profile.
     let msg = texts(&press(&pool, 100, "edit:finish").await);
-    assert!(msg.contains("still missing"), "{msg}");
+    assert!(msg.contains("Full name: missing"), "{msg}");
     assert_eq!(registration_state(&pool, 100).await, "collecting");
 
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
@@ -3026,7 +3170,7 @@ async fn skipping_a_required_field_keeps_the_registration_incomplete() {
     skip_partner_and_review(&pool, 100).await;
     let last = press(&pool, 100, "edit:finish").await;
     let msg = texts(&last);
-    assert!(msg.contains("still missing"), "{msg}");
+    assert!(msg.contains("Full name: missing"), "{msg}");
     assert_eq!(registration_state(&pool, 100).await, "collecting");
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(stored.status, "draft");
@@ -3074,7 +3218,7 @@ async fn open_registration_is_bounded_per_chat_per_day_and_per_hour() {
     let capped = test_pool().await;
     repo::set_meta(&capped, "telegram_open_registration", "1").await.unwrap();
     repo::set_meta(&capped, "telegram_registrations_per_day", "1").await.unwrap();
-    say(&capped, 400, "/start").await;
+    registration_through_consent(&capped, 400).await;
     let r = texts(&say(&capped, 500, "/start").await);
     assert!(r.contains("daily limit") || r.contains("سقف روزانه"), "{r}");
     let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations WHERE chat_id = 500").fetch_one(&capped).await.unwrap();
@@ -3195,7 +3339,8 @@ async fn consent_sends_the_welcome_separately_then_the_first_question() {
     let r = say(&pool, 100, "/start").await;
     let nonce = challenge_nonce(&r);
     press(&pool, 100, &format!("reg:human:{nonce}")).await;
-    let r = press(&pool, 100, "reg:consent:y").await;
+    press(&pool, 100, "reg:consent:y").await;
+    let r = say(&pool, 100, "ادامه بدون شماره").await;
     let sends: Vec<&str> = r
         .iter()
         .filter_map(|x| match x {
@@ -3306,7 +3451,8 @@ async fn sensitive_fields_show_no_note_and_the_phone_step_is_typed() {
     let r = say(&pool, 100, "/start").await;
     let nonce = challenge_nonce(&r);
     press(&pool, 100, &format!("reg:human:{nonce}")).await;
-    let r = press(&pool, 100, "reg:consent:y").await;
+    press(&pool, 100, "reg:consent:y").await;
+    let r = say(&pool, 100, "ادامه بدون شماره").await;
     assert!(!texts(&r).contains("فقط مشاورتان"), "the name question has no sensitive note: {}", texts(&r));
 
     answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
@@ -3782,7 +3928,7 @@ async fn review_recovers_invalid_prefilled_fields_missing_from_sections() {
         }
         repo::set_state(&pool, 100, &state).await.unwrap();
         let review = texts(&say(&pool, 100, "/start").await);
-        assert!(review.contains(&format!("⚠️ {label}: not complete")), "{review}");
+        assert!(review.contains(&format!("⚠️ {label}: invalid")), "{review}");
 
         let reply = press(&pool, 100, "edit:finish").await;
         let state = repo::get_state(&pool, 100).await.unwrap().unwrap();
@@ -3896,11 +4042,11 @@ async fn contact_share_stores_e164_and_username_is_prefilled_or_asked() {
     // A chat with no Telegram username is asked for it.
     let pool2 = test_pool().await;
     repo::set_meta(&pool2, "telegram_open_registration", "1").await.unwrap();
-    handle_update(&pool2, msg_no_username(300, "/start")).await.unwrap();
-    let r = press(&pool2, 300, "reg:lang:en").await;
+    let r = handle_update(&pool2, msg_no_username(300, "/start")).await.unwrap();
     let nonce = challenge_nonce(&r);
     press(&pool2, 300, &format!("reg:human:{nonce}")).await;
     press(&pool2, 300, "reg:consent:y").await;
+    handle_update(&pool2, msg_no_username(300, "ادامه بدون شماره")).await.unwrap();
     let st = repo::get_state(&pool2, 300).await.unwrap().unwrap();
     let section0: Vec<String> = st["sections"][0].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     assert!(section0.iter().any(|k| k == "telegram_username"), "an absent username is asked: {section0:?}");
@@ -4111,6 +4257,8 @@ async fn every_wizard_message_is_persian() {
     let r = press(&pool, 100, &format!("reg:human:{nonce}")).await;
     collect_visible(&r, &mut seen);
     let r = press(&pool, 100, "reg:consent:y").await;
+    collect_visible(&r, &mut seen);
+    let r = say(&pool, 100, "ادامه بدون شماره").await;
     collect_visible(&r, &mut seen);
 
     let answers = [
