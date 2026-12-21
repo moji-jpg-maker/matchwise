@@ -526,9 +526,9 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "menu" if super::registration::active(pool, chat_id).await.map_err(err)? => super::registration::resume(pool, link).await,
         "menu" => super::home::open(pool, link, None).await,
         "inbox" => super::home::inbox(pool, link, None).await,
-        "template" => Ok(vec![Reply::text(chat_id, render::profile_template_text())]),
-        "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
-        "language" => Ok(vec![Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]),
+        "template" => Ok(vec![Reply::with_keyboard(chat_id, render::profile_template_text(), vec![super::home::navigation(loc, "home:profile")])]),
+        "help" => Ok(vec![Reply::with_keyboard(chat_id, render::help_text(loc), vec![super::home::back_row(loc)])]),
+        "language" => Ok(vec![super::home::settings_detail(link, None, "lang")]),
         "cancel" => {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
             if super::chat_targets::cancel(pool, chat_id).await? {
@@ -536,19 +536,14 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
             }
             Ok(vec![Reply::text(chat_id, loc.pick("Okay, cancelled.", "باشه، لغو شد."))])
         }
-        "profile" => {
-            let reg = MmRepository::registry(pool).await.map_err(err)?;
-            let p = load_profile(pool, &link.profile_id).await?;
-            let context = completion_ctx(pool, &link.profile_id).await?;
-            Ok(vec![Reply::text(chat_id, render::profile_summary(loc, &p.profile, &reg, &context))])
-        }
-        "edit" => start_edit(pool, link).await,
-        "preferences" => show_preferences(pool, link).await,
-        "matches" => show_matches(pool, link).await,
-        "questionnaires" => show_questionnaires(pool, link).await,
-        "match" => open_match_by_number(pool, link, arg).await,
-        "status" => show_status(pool, link).await,
-        "settings" => show_settings(link),
+        "profile" => super::home::profile_screen(pool, link, None).await,
+        "edit" => Ok(super::home::with_navigation(start_edit(pool, link).await?, link, "home:profile")),
+        "preferences" => preferences_page(pool, link, 0).await,
+        "introductions" | "matches" => show_matches(pool, link, 0).await,
+        "questionnaires" => show_questionnaires(pool, link, 0).await,
+        "match" => Ok(super::home::with_navigation(open_match_by_number(pool, link, arg).await?, link, "home:matches")),
+        "status" => Ok(super::home::with_navigation(show_status(pool, link).await?, link, "home:menu")),
+        "settings" => Ok(vec![super::home::settings(link, None)]),
         "stop" => {
             if super::registration::active(pool, chat_id).await.map_err(err)? {
                 return super::registration::stop(pool, link).await;
@@ -566,44 +561,10 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
             repo::set_notifications(pool, &link.profile_id, true).await.map_err(err)?;
             Ok(vec![Reply::text(chat_id, loc.pick("Notifications are on again.", "اعلان‌ها دوباره روشن شد."))])
         }
-        "unlink" => Ok(vec![Reply::with_keyboard(
-            chat_id,
-            loc.pick(
-                "Unlink this chat from your profile? You will stop receiving messages here. Your profile stays with your matchmaker.",
-                "این گفتگو از پروفایل شما جدا شود؟ دیگر اینجا پیامی دریافت نمی‌کنید. پروفایل شما نزد مشاورتان می‌ماند.",
-            ),
-            vec![vec![button(loc.pick("Yes, unlink", "بله، جدا شود"), "unlink:y"), button(loc.pick("Keep", "نگه دار"), "unlink:n")]],
-        )]),
-        "forget" => Ok(vec![Reply::with_keyboard(
-            chat_id,
-            loc.pick(
-                "Ask your matchmaker to delete all your data? They will be notified of your request and can complete it in the app.",
-                "از مشاورتان بخواهید همه داده‌های شما را حذف کند؟ درخواست شما به او اطلاع داده می‌شود و می‌تواند آن را در برنامه انجام دهد.",
-            ),
-            vec![vec![button(loc.pick("Yes, delete my data", "بله، داده‌هایم حذف شود"), "forget:y"), button(loc.pick("Keep", "نگه دار"), "forget:n")]],
-        )]),
+        "unlink" => Ok(vec![super::home::settings_detail(link, None, "unlink")]),
+        "forget" => Ok(vec![super::home::settings_detail(link, None, "forget")]),
         _ => Ok(vec![Reply::text(chat_id, loc.pick("I did not understand that. Send /help to see what I can do.", "متوجه نشدم. برای دیدن کارهایی که می‌توانم انجام دهم، /help را بفرستید."))]),
     }
-}
-
-fn show_settings(link: &Link) -> R {
-    let loc = link.locale;
-    let on = link.notifications_enabled;
-    let kb = vec![
-        vec![if on {
-            button(loc.pick("Turn notifications off", "خاموش کردن اعلان‌ها"), "set:n:off")
-        } else {
-            button(loc.pick("Turn notifications on", "روشن کردن اعلان‌ها"), "set:n:on")
-        }],
-        vec![button(loc.pick("Language", "زبان"), "set:lang")],
-        vec![button(loc.pick("Unlink this chat", "جدا کردن این گفتگو"), "set:unlink"), button(loc.pick("Delete my data", "حذف داده‌های من"), "set:forget")],
-    ];
-    let state = if on { loc.pick("on", "روشن") } else { loc.pick("off", "خاموش") };
-    let text = match loc {
-        Locale::En => format!("<b>Settings</b>\nNotifications: {state}\n\nMessages here pass through Telegram. Your matchmaker can see everything you send."),
-        Locale::Fa => format!("<b>تنظیمات</b>\nاعلان‌ها: {state}\n\nپیام‌های اینجا از طریق تلگرام می‌گذرند. مشاور شما همه آنچه را می‌فرستید می‌بیند."),
-    };
-    Ok(vec![Reply::with_keyboard(link.chat_id, text, kb)])
 }
 
 // ------------------------------------------------------------------ introductions
@@ -639,15 +600,36 @@ async fn other_name(pool: &SqlitePool, other_id: &str, loc: Locale) -> Result<St
     Ok(first_name_for(&p.profile, repo::show_first_name(pool).await.map_err(err)?, loc))
 }
 
-pub(super) async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
+pub(super) async fn waiting_counts(pool: &SqlitePool, link: &Link) -> Result<(usize, usize), String> {
+    let introductions = visible_matches(pool, &link.profile_id).await?.iter().filter(|entry|
+        entry.status == MatchStatus::IntroductionProposed && my_side(entry, &link.profile_id).1 == Interest::Unknown
+    ).count();
+    let questionnaires = qrepo::open_responses(pool, &link.profile_id).await.map_err(err)?.len();
+    Ok((introductions, questionnaires))
+}
+
+pub(super) async fn show_matches(pool: &SqlitePool, link: &Link, requested: usize) -> R {
     let loc = link.locale;
     let ms = visible_matches(pool, &link.profile_id).await?;
     if ms.is_empty() {
-        return Ok(vec![Reply::text(link.chat_id, loc.pick("You have no introductions at the moment.", "فعلاً معرفی‌ای ندارید."))]);
+        let profile = load_profile(pool, &link.profile_id).await?;
+        let registry = MmRepository::registry(pool).await.map_err(err)?;
+        let context = completion_ctx(pool, &link.profile_id).await?;
+        let mut keyboard = Vec::new();
+        if !profile.profile.completion_report(&registry, &context).is_complete() {
+            keyboard.push(vec![button(loc.pick("Complete profile", "تکمیل پروفایل"), "home:edit")]);
+        }
+        keyboard.push(super::home::back_row(loc));
+        return Ok(vec![Reply::with_keyboard(link.chat_id, loc.pick(
+            "No introductions yet. Your matchmaker will message you here when there’s someone to meet.",
+            "هنوز معرفی‌ای ندارید. وقتی فردی برای آشنایی باشد، مشاورتان اینجا به شما پیام می‌دهد.",
+        ), keyboard)]);
+
     }
     let mut text = String::from(loc.pick("<b>Your introductions</b>\n", "<b>معرفی‌های شما</b>\n"));
     let mut buttons = vec![];
-    for (i, m) in ms.iter().enumerate() {
+    let page = super::home::Page::new(requested, ms.len());
+    for (i, m) in ms.iter().enumerate().filter(|(index, _)| page.range().contains(index)) {
         let (_, mine, other) = my_side(m, &link.profile_id);
         let name = other_name(pool, &other, link.locale).await?;
         text.push_str(&format!("{}. {} - {}\n", num(loc, i + 1), render::user_text(loc, &name), render::friendly_status(loc, m.status, mine != Interest::Unknown, &name)));
@@ -657,7 +639,10 @@ pub(super) async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
             buttons.push(button(format!("{} {}", loc.pick("Open", "باز کردن"), num(loc, i + 1)), format!("match:open:{}", m.id)));
         }
     }
-    Ok(vec![Reply::with_keyboard(link.chat_id, text, rows(buttons, 3))])
+    let mut keyboard = rows(buttons, 3);
+    keyboard.extend(page.controls("matches", loc));
+    keyboard.push(super::home::back_row(loc));
+    Ok(vec![Reply::with_keyboard(link.chat_id, text, keyboard)])
 }
 
 async fn open_match_by_number(pool: &SqlitePool, link: &Link, arg: &str) -> R {
@@ -701,10 +686,9 @@ async fn open_match(pool: &SqlitePool, link: &Link, m: &MatchRow) -> R {
     if !photos.is_empty() {
         out.push(Reply::photos(link.chat_id, other.clone(), photos));
     }
-    out.push(match keyboard {
-        Some(kb) => Reply::with_keyboard(link.chat_id, text, kb),
-        None => Reply::text(link.chat_id, text),
-    });
+    let mut keyboard = keyboard.unwrap_or_default();
+    keyboard.push(super::home::navigation(loc, "home:matches"));
+    out.push(Reply::with_keyboard(link.chat_id, text, keyboard));
     Ok(out)
 }
 
@@ -755,16 +739,17 @@ async fn show_status(pool: &SqlitePool, link: &Link) -> R {
 
 // ------------------------------------------------------------------ questionnaires
 
-pub(super) async fn show_questionnaires(pool: &SqlitePool, link: &Link) -> R {
+pub(super) async fn show_questionnaires(pool: &SqlitePool, link: &Link, requested: usize) -> R {
     let loc = link.locale;
     let open = qrepo::open_responses(pool, &link.profile_id).await.map_err(err)?;
     if open.is_empty() {
-        return Ok(vec![Reply::text(
+        return Ok(vec![Reply::with_keyboard(
             link.chat_id,
             loc.pick(
                 "You have no questionnaires waiting. Your matchmaker will tell you if there is one.",
                 "پرسشنامه‌ای در انتظار شما نیست. اگر پرسشنامه‌ای باشد مشاورتان خبر می‌دهد.",
             ),
+            vec![super::home::back_row(loc)],
         )]);
     }
     let mut text = String::from(loc.pick(
@@ -772,17 +757,21 @@ pub(super) async fn show_questionnaires(pool: &SqlitePool, link: &Link) -> R {
         "<b>پرسشنامه‌ها</b>\nپاسخ درست یا غلط وجود ندارد. هر زمان بخواهید می‌توانید متوقف شوید و بعداً با /questionnaires ادامه دهید.\n",
     ));
     let mut buttons = vec![];
-    for r in &open {
-        let inst = qservice::instrument_for(pool, r).await?;
+    let page = super::home::Page::new(requested, open.len());
+    for response in open.iter().enumerate().filter(|(index, _)| page.range().contains(index)).map(|(_, response)| response) {
+        let inst = qservice::instrument_for(pool, response).await?;
         let progress = match loc {
-            Locale::En => format!("{} of {} answered", r.answers.len(), inst.items.len()),
-            Locale::Fa => format!("{} از {} پاسخ داده شده", num(loc, r.answers.len()), num(loc, inst.items.len())),
+            Locale::En => format!("{} of {} answered", response.answers.len(), inst.items.len()),
+            Locale::Fa => format!("{} از {} پاسخ داده شده", num(loc, response.answers.len()), num(loc, inst.items.len())),
         };
         text.push_str(&format!("• {} ({})\n", render::user_text(loc, &inst.name), progress));
-        let verb = if r.answers.is_empty() { loc.pick("Start", "شروع") } else { loc.pick("Continue", "ادامه") };
-        buttons.push(button(format!("{}: {}", verb, inst.name), format!("q:start:{}", r.id)));
+        let verb = if response.answers.is_empty() { loc.pick("Start", "شروع") } else { loc.pick("Continue", "ادامه") };
+        buttons.push(button(format!("{}: {}", verb, inst.name), format!("q:start:{}", response.id)));
     }
-    Ok(vec![Reply::with_keyboard(link.chat_id, text, buttons.into_iter().map(|b| vec![b]).collect())])
+    let mut keyboard: Keyboard = buttons.into_iter().map(|button| vec![button]).collect();
+    keyboard.extend(page.controls("q", loc));
+    keyboard.push(super::home::back_row(loc));
+    Ok(vec![Reply::with_keyboard(link.chat_id, text, keyboard)])
 }
 
 /// The next unanswered question as a message with one button per scale point.
@@ -800,7 +789,7 @@ async fn ask_question(pool: &SqlitePool, chat_id: i64, loc: Locale, r: &qrepo::R
         text.push_str(&format!("{} = {}\n", num(loc, inst.scale.min + n as i32), render::user_text(loc, label)));
     }
     let buttons: Vec<InlineButton> = (inst.scale.min..=inst.scale.max).map(|v| button(num(loc, v), format!("q:a:{}:{}:{}", r.id, idx, v))).collect();
-    Ok(vec![Reply::with_keyboard(chat_id, text, vec![buttons])])
+    Ok(vec![Reply::with_keyboard(chat_id, text, vec![buttons, super::home::navigation(loc, "home:q")])])
 }
 
 async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, message_id: Option<i64>) -> R {
@@ -813,11 +802,10 @@ async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, res
     let Some(r) = qrepo::get_response(pool, id).await.map_err(err)?.filter(|r| r.profile_id == link.profile_id && r.status != "complete") else {
         return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Questionnaire, loc));
     };
-    let clear = message_id.map(|mid| Reply::EditMarkup { chat_id, message_id: mid, keyboard: None });
     match kind {
         "start" => {
             let mut out = vec![done(cb_id)];
-            out.extend(ask_question(pool, chat_id, loc, &r).await?);
+            out.extend(super::home::menu_from(ask_question(pool, chat_id, loc, &r).await?, link, message_id));
             Ok(out)
         }
         "a" => {
@@ -840,19 +828,20 @@ async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, res
                 Err(error) => return Err(error),
             };
             let mut out = vec![done(cb_id)];
-            out.extend(clear);
             if outcome.completed {
                 // Scores are not shown here: they are for the matchmaker, who can put them in context.
-                out.push(Reply::text(
+                out.push(Reply::menu(
                     chat_id,
+                    message_id,
                     loc.pick(
                         "Thank you, you have finished this questionnaire. Your matchmaker will go through the results with you.",
                         "ممنون، این پرسشنامه را تمام کردید. مشاورتان نتایج را همراه شما مرور می‌کند.",
                     ),
+                    vec![super::home::navigation(loc, "home:q")],
                 ));
             } else {
                 let fresh = qrepo::get_response(pool, id).await.map_err(err)?.ok_or("Response not found")?;
-                out.extend(ask_question(pool, chat_id, loc, &fresh).await?);
+                out.extend(super::home::menu_from(ask_question(pool, chat_id, loc, &fresh).await?, link, message_id));
             }
             Ok(out)
         }
@@ -1363,20 +1352,23 @@ fn pref_fields(reg: &FieldRegistry) -> Vec<&FieldDef> {
     reg.defs().filter(|d| matches!(d.kind, FieldKind::Number | FieldKind::Bool | FieldKind::Choice(_) | FieldKind::MultiChoice(_))).take(30).collect()
 }
 
-pub(super) async fn show_preferences(pool: &SqlitePool, link: &Link) -> R {
+pub(super) async fn preferences_page(pool: &SqlitePool, link: &Link, requested: usize) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let prefs = MmRepository::get_preferences(pool, &link.profile_id).await.map_err(err)?;
     let loc = link.locale;
     let mut text = format!("<b>{}</b>\n", loc.pick("What you are looking for", "آنچه به دنبالش هستید"));
     if prefs.is_empty() {
-        text.push_str(loc.pick("Nothing set yet.\n", "هنوز چیزی تنظیم نشده است.\n"));
+        text.push_str(loc.pick("Nothing set yet. Add a preference to tell your matchmaker what matters to you.\n", "هنوز ترجیحی ثبت نشده است. یک ترجیح اضافه کنید تا مشاورتان بداند چه چیزی برای شما مهم است.\n"));
     }
     let mut kb: Keyboard = vec![];
-    for (i, p) in prefs.iter().enumerate() {
+    let page = super::home::Page::new(requested, prefs.len());
+    for (i, p) in prefs.iter().enumerate().filter(|(index, _)| page.range().contains(index)) {
         text.push_str(&format!("{}. {}\n", num(loc, i + 1), render::user_text(loc, &describe_preference_for(p, &reg, loc))));
         kb.push(vec![button(format!("{} {}", loc.pick("Remove", "حذف"), num(loc, i + 1)), format!("pref:del:{}", p.id))]);
     }
-    kb.push(vec![button(loc.pick("Add something", "افزودن مورد"), "pref:add")]);
+    kb.extend(page.controls("prefs", loc));
+    kb.push(vec![button(loc.pick("Add preference", "افزودن ترجیح"), "pref:add")]);
+    kb.push(super::home::navigation(loc, "home:profile"));
     Ok(vec![Reply::with_keyboard(link.chat_id, text, kb)])
 }
 
@@ -1540,9 +1532,11 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             return Ok(out);
         }
         out.push(done(&cb.id));
-        out.extend(clear(None));
         out.push(Reply::text(chat_id, render::language_changed_text(chosen)));
-        if !link.consented {
+        if link.consented {
+            out.push(super::home::settings(&Link { locale: chosen, ..link.clone() }, message_id));
+        } else {
+            out.extend(clear(None));
             out.push(consent_prompt(chat_id, chosen));
         }
         return Ok(out);
@@ -1681,7 +1675,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             match ms.iter().find(|m| m.id == match_id) {
                 Some(m) => {
                     out.push(done(&cb.id));
-                    out.extend(open_match(pool, &link, m).await?);
+                    out.extend(super::home::menu_from(open_match(pool, &link, m).await?, &link, message_id));
                     Ok(out)
                 }
                 None => {
@@ -1689,7 +1683,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                         (m.profile_a == link.profile_id || m.profile_b == link.profile_id)
                             && matches!(m.status, MatchStatus::Declined | MatchStatus::Stopped | MatchStatus::Closed));
                     match terminal {
-                        Some(m) => Ok(vec![done(&cb.id), Reply::text(chat_id, render::closed_introduction_status(loc, m.status))]),
+                        Some(m) => Ok(vec![done(&cb.id), Reply::menu(chat_id, message_id, render::closed_introduction_status(loc, m.status), vec![super::home::navigation(loc, "home:matches")])]),
                         None => Ok(stale(render::StaleKind::Introduction)),
                     }
                 },
@@ -1754,13 +1748,10 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                 repo::set_notifications(pool, &link.profile_id, rest == "n:on").await.map_err(err)?;
                 out.push(toast(&cb.id, if rest == "n:on" { loc.pick("Notifications on", "اعلان‌ها روشن شد") } else { loc.pick("Notifications off", "اعلان‌ها خاموش شد") }));
                 let refreshed = Link { notifications_enabled: rest == "n:on", ..link.clone() };
-                out.extend(clear(None));
-                out.extend(show_settings(&refreshed)?);
+                out.push(super::home::settings(&refreshed, message_id));
                 Ok(out)
             }
-            "lang" => Ok(vec![done(&cb.id), Reply::with_keyboard(chat_id, render::language_prompt_text(), language_keyboard())]),
-            "unlink" => Ok(vec![done(&cb.id), Reply::with_keyboard(chat_id, loc.pick("Unlink this chat from your profile?", "این گفتگو از پروفایل شما جدا شود؟"), vec![vec![button(loc.pick("Yes, unlink", "بله، جدا شود"), "unlink:y"), button(loc.pick("Keep", "نگه داشتن"), "unlink:n")]])]),
-            "forget" => Ok(vec![done(&cb.id), Reply::with_keyboard(chat_id, loc.pick("Ask your matchmaker to delete all your data?", "از مچ‌میکر بخواهید همه داده‌های شما را حذف کند؟"), vec![vec![button(loc.pick("Yes, delete my data", "بله، داده‌هایم حذف شود"), "forget:y"), button(loc.pick("Keep", "نگه داشتن"), "forget:n")]])]),
+            "lang" | "unlink" | "forget" => Ok(vec![done(&cb.id), super::home::settings_detail(&link, message_id, rest)]),
             _ => Ok(stale(render::StaleKind::Button)),
         },
         Callback::Unlink(rest) => {
@@ -1771,7 +1762,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                 MmRepository::audit(pool, "telegram_unlink", "profile", &link.profile_id, None).await;
                 out.push(Reply::text(chat_id, loc.pick("Done. This chat is no longer linked. Your matchmaker can send a new invitation if you want to reconnect.", "انجام شد. این گفتگو دیگر وصل نیست. اگر خواستید دوباره وصل شوید، مچ‌میکر می‌تواند دعوت‌نامه جدیدی بفرستد.")));
             } else {
-                out.push(Reply::text(chat_id, loc.pick("Okay, nothing changed.", "باشه، چیزی تغییر نکرد.")));
+                out.push(super::home::settings(&link, message_id));
             }
             Ok(out)
         }
@@ -1785,7 +1776,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                 }
                 out.push(Reply::text(chat_id, loc.pick("I have asked your matchmaker to delete your data. They will confirm once it is done.", "از مچ‌میکر خواستم داده‌های شما را حذف کند. پس از انجام، تأیید خواهد کرد.")));
             } else {
-                out.push(Reply::text(chat_id, loc.pick("Okay, nothing changed.", "باشه، چیزی تغییر نکرد.")));
+                out.push(super::home::settings(&link, message_id));
             }
             Ok(out)
         }
@@ -1808,11 +1799,16 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             }
             _ => Ok(stale(render::StaleKind::Button)),
         },
+        Callback::Page { list, page } => {
+            out.push(done(&cb.id));
+            out.extend(super::home::list(pool, &link, list, page, message_id).await?);
+            Ok(out)
+        }
         Callback::Home(rest) => Ok(super::home::callback(pool, &link, &cb.id, rest, message_id, store).await?),
         Callback::Photo(rest) => Ok(super::home::photo_callback(pool, &link, &cb.id, rest, message_id, store).await?),
         Callback::Questionnaire(rest) => Ok(questionnaire_callback(pool, &link, &cb.id, rest, message_id).await?),
-        Callback::Edit(rest) => Ok(with_message_id(edit_callback(pool, &link, &cb.id, rest, out, message_id).await?, chat_id, message_id)),
-        Callback::Preference(rest) => Ok(with_message_id(pref_callback(pool, &link, &cb.id, rest, out, message_id).await?, chat_id, message_id)),
+        Callback::Edit(rest) => Ok(super::home::with_navigation(with_message_id(edit_callback(pool, &link, &cb.id, rest, out, message_id).await?, chat_id, message_id), &link, "home:edit")),
+        Callback::Preference(rest) => Ok(super::home::with_navigation(with_message_id(pref_callback(pool, &link, &cb.id, rest, out, message_id).await?, chat_id, message_id), &link, "home:prefs")),
         _ => Ok(stale(render::StaleKind::Button)),
     }
 }
@@ -1976,7 +1972,7 @@ async fn pref_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         let label = reg.get(&removed.condition.field).map(|def| def.label_for(loc)).unwrap_or(loc.pick("preference", "ترجیح"));
         MmRepository::save_preferences(pool, &link.profile_id, &prefs).await.map_err(|error| field_save_error(label, error))?;
         MmRepository::audit(pool, "update_preferences", "profile", &link.profile_id, Some(&format!("{} items", prefs.len()))).await;
-        out.extend(show_preferences(pool, link).await?);
+        out.extend(super::home::list(pool, link, "prefs", index / 8, message_id).await?);
         return Ok(out);
     }
     let Some(mut st) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|s| state_str(s, "flow").as_deref() == Some("pref")) else {
@@ -2017,6 +2013,7 @@ async fn pref_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         repo::set_state(pool, chat_id, &st).await.map_err(err)?;
         let mut kb = rows(opts.iter().enumerate().map(|(i, o)| button(format!("{}{}", if vals.contains(o) { "✓ " } else { "" }, option_label(&def, o, loc)), format!("pref:m:{i}"))).collect(), 2);
         kb.push(vec![button(done_label, "pref:done")]);
+        kb.push(super::home::navigation(loc, "home:prefs"));
         out.push(Reply::EditMarkup { chat_id, message_id: 0, keyboard: Some(kb) }); // caller fills in the message id
         return Ok(out);
     }

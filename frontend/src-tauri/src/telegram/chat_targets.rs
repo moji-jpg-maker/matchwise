@@ -64,17 +64,33 @@ pub(crate) async fn label(pool: &SqlitePool, profile: &str, loc: Locale) -> Resu
 }
 
 pub(crate) async fn picker(pool: &SqlitePool, link: &repo::Link, prompt: &str) -> Replies {
+    picker_page(pool, link, prompt, 0).await
+}
+
+pub(super) async fn picker_page(pool: &SqlitePool, link: &repo::Link, prompt: &str, requested: usize) -> Replies {
     let current = target(pool, link.chat_id).await?;
+    let available = chats(pool, link).await?;
+    let page = super::home::Page::new(requested, available.len());
     let mut keyboard = Vec::new();
-    for (id, profile, deadline) in chats(pool, link).await? {
+    let title = link.locale.pick("Chats", "گفتگوها");
+    let prompt = if prompt == title && current.as_ref().is_some_and(|row| row.1.is_some()) {
+        link.locale.pick("Who should receive this message?", "این پیام را برای چه کسی بفرستم؟")
+    } else if available.is_empty() && prompt == title {
+        link.locale.pick("No introduction chats are open. You can still message your matchmaker here.", "گفتگوی معرفی بازی ندارید. همچنان می‌توانید اینجا به مشاورتان پیام بدهید.")
+    } else {
+        prompt
+    };
+    for (id, profile, deadline) in available.into_iter().skip(page.range().start).take(page.range().len()) {
         let name = label(pool, &profile, link.locale).await?;
         let hours = ((deadline - Utc::now().timestamp()).max(0) + 3599) / 3600;
         let hours = localize_digits(link.locale, &hours.to_string());
         let check = if current.as_ref().and_then(|row| row.0.as_deref()) == Some(&id) { "✅ " } else { "" };
         keyboard.push(vec![button(format!("{check}{name} · {hours} {}", link.locale.pick("hours left", "ساعت مانده")), format!("talk:{id}"))]);
     }
+    keyboard.extend(page.controls("chats", link.locale));
     let check = if matches!(current, Some((None, None))) { "✅ " } else { "" };
     keyboard.push(vec![button(format!("{check}{}", link.locale.pick("Your matchmaker", "مشاور شما")), "talk:mm")]);
+    keyboard.push(super::home::back_row(link.locale));
     Ok(vec![Reply::with_keyboard(link.chat_id, prompt, keyboard)])
 }
 

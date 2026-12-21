@@ -126,7 +126,7 @@ fn texts(replies: &[Reply]) -> String {
 
 fn first_keyboard(replies: &[Reply]) -> Option<Keyboard> {
     replies.iter().find_map(|r| match r {
-        Reply::Send { keyboard: Some(k), .. } => Some(k.clone()),
+        Reply::Send { keyboard: Some(k), .. } | Reply::Menu { keyboard: k, .. } => Some(k.clone()),
         _ => None,
     })
 }
@@ -466,7 +466,7 @@ async fn a_decline_is_neutral_and_private() {
     assert!(!note.text.contains("Ali") && !note.text.to_lowercase().contains("declin") && !note.text.to_lowercase().contains("not interested"), "{}", note.text);
     // the person who declined gets no further message
     assert!(outbox(&pool, "pb").await.iter().all(|r| r.kind != "not_going_ahead"));
-    assert!(texts(&say(&pool, 200, "/matches").await).contains("no introductions"));
+    assert!(texts(&say(&pool, 200, "/matches").await).contains("No introductions"));
 }
 
 #[tokio::test]
@@ -481,7 +481,7 @@ async fn buttons_are_checked_against_the_database() {
     let m = new_match(&pool, "pa", "pb").await;
     // before the introduction is proposed nobody can answer, and the pair is invisible
     assert!(texts(&press(&pool, 100, &format!("intro:y:{m}")).await).contains("no longer available"));
-    assert!(texts(&say(&pool, 100, "/matches").await).contains("no introductions"));
+    assert!(texts(&say(&pool, 100, "/matches").await).contains("No introductions"));
     propose(&pool, &m).await;
     // an outsider pressing someone else's button learns nothing and changes nothing
     let r = press(&pool, 300, &format!("intro:y:{m}")).await;
@@ -807,6 +807,7 @@ async fn the_tenth_photo_is_the_limit() {
 
 #[derive(Default)]
 struct MockApi {
+    command_menus: Mutex<Vec<(i64, Vec<(String, String)>)>>,
     sent: Mutex<Vec<(i64, String)>>,
     photos: Mutex<Vec<(i64, String)>>,
     albums: Mutex<Vec<(i64, Vec<String>)>>,
@@ -826,6 +827,11 @@ impl MockApi {
 
 #[async_trait]
 impl TelegramApi for MockApi {
+    async fn set_chat_commands(&self, chat_id: i64, commands: &[(&str, &str)]) -> Result<(), TgError> {
+        self.command_menus.lock().unwrap().push((chat_id, commands.iter().map(|(name, description)| (name.to_string(), description.to_string())).collect()));
+        Ok(())
+    }
+
     async fn get_file(&self, file_id: &str) -> Result<FileInfo, TgError> {
         match self.files.lock().unwrap().get(file_id) {
             Some(Ok(bytes)) => Ok(FileInfo { file_id: file_id.into(), file_path: file_id.into(), file_size: Some(bytes.len() as i64) }),
@@ -4638,7 +4644,8 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
     let r = say(&pool, 100, "/start").await;
     assert!(texts(&r).contains("Menu"), "{}", texts(&r));
     let kb = menu_keyboard(&r).unwrap();
-    for token in ["home:profile", "home:q", "home:matches", "home:msg", "home:lang", "home:notify", "home:delete"] {
+    assert_eq!(kb.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 2, 1, 1]);
+    for token in ["home:profile", "home:q", "home:matches", "home:chats", "home:inbox", "home:msg", "home:settings"] {
         assert!(kb.iter().flatten().any(|b| b.callback_data == token), "missing {token}");
         assert!(token.len() <= 64);
     }
@@ -4649,7 +4656,8 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
         ("home:msg", "Write your message"),
         ("home:lang", "Language"),
         ("home:notify", "Notifications"),
-        ("home:delete", "delete all your data"),
+        ("home:settings", "Settings"),
+        ("home:delete", "Request data deletion"),
         ("home:menu", "Menu"),
     ] {
         let r = press(&pool, 100, data).await;
@@ -4762,6 +4770,81 @@ async fn phase_one_onboarding_honors_hint_and_keeps_the_chosen_language() {
     assert!(has_persian(&texts(&next)));
     press(&pool, 100, "reg:phone:skip").await;
     assert_eq!(repo::link_by_chat(&pool, 100).await.unwrap().unwrap().locale, Locale::Fa);
+}
+
+#[tokio::test]
+async fn phase_three_language_updates_the_scoped_command_menu() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    let api = MockApi::default();
+    let context = ctx(0);
+    for (id, language) in [(1000, "fa"), (1001, "en")] {
+        let mut update = tap(100, &format!("lang:{language}"));
+        update.update_id = id;
+        super::worker::process_update(&pool, &api, update, &context).await.unwrap();
+    }
+    let menus = api.command_menus.lock().unwrap();
+    assert_eq!(menus.len(), 2);
+    for ((chat, commands), description) in menus.iter().zip(["باز کردن منو", "Open the menu"]) {
+        assert_eq!(*chat, 100);
+        assert_eq!(commands[0].1, description);
+        assert_eq!(commands.iter().map(|entry| entry.0.as_str()).collect::<Vec<_>>(),
+            ["menu", "profile", "introductions", "chats", "questionnaires", "settings", "help"]);
+    }
+}
+
+#[tokio::test]
+async fn phase_three_settings_match_commands_and_confirmations() {
+    use super::types::ButtonStyle;
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    let menu = press(&pool, 100, "home:settings").await;
+    let command = say(&pool, 100, "/settings").await;
+    assert_eq!(menu_keyboard(&menu), menu_keyboard(&command));
+    assert!(edited_menu(&menu, 77));
+    let keyboard = menu_keyboard(&menu).unwrap();
+    assert!(keyboard.iter().flatten().all(|button| button.style.is_none()));
+    for (action, confirm, cancel) in [
+        ("set:unlink", "Disconnect chat", "Keep connected"),
+        ("set:forget", "Request deletion", "Keep my data"),
+    ] {
+        let replies = press(&pool, 100, action).await;
+        let keyboard = menu_keyboard(&replies).unwrap();
+        assert!(keyboard.iter().flatten().any(|button| button.text == confirm && button.style == Some(ButtonStyle::Danger)));
+        assert!(keyboard.iter().flatten().any(|button| button.text == cancel && button.style.is_none()));
+        assert!(keyboard.iter().flatten().any(|button| button.callback_data == "home:settings" && button.style.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn phase_three_preferences_page_and_ownership() {
+    let pool = test_pool().await;
+    for (profile, chat) in [("p1", 100), ("p2", 200)] {
+        make_profile(&pool, profile, &[]).await;
+        link(&pool, profile, chat).await;
+    }
+    for _ in 0..9 {
+        for callback in ["pref:add", "pref:f:age"] { press(&pool, 100, callback).await; }
+        say(&pool, 100, "25").await;
+        say(&pool, 100, "skip").await;
+        press(&pool, 100, "pref:s:preferred").await;
+    }
+    let first = first_keyboard(&say(&pool, 100, "/preferences").await).unwrap();
+    assert_eq!(first.iter().flatten().filter(|button| button.callback_data.starts_with("pref:del:")).count(), 8);
+    assert!(first.iter().flatten().any(|button| button.callback_data == "pg:prefs:1" && button.text == "Next ›"));
+    let second = press(&pool, 100, "pg:prefs:1").await;
+    let keyboard = menu_keyboard(&second).unwrap();
+    assert!(edited_menu(&second, 77));
+    let remove = keyboard.iter().flatten().filter(|button| button.callback_data.starts_with("pref:del:")).collect::<Vec<_>>();
+    assert_eq!(remove.len(), 1);
+    assert!(keyboard.iter().flatten().any(|button| button.callback_data == "pg:prefs:0"));
+    press(&pool, 200, &remove[0].callback_data).await;
+    assert_eq!(MmRepository::get_preferences(&pool, "p1").await.unwrap().len(), 9);
+    let after = press(&pool, 100, &remove[0].callback_data).await;
+    assert!(edited_menu(&after, 77));
+    assert!(menu_keyboard(&after).unwrap().iter().flatten().all(|button| !button.callback_data.starts_with("pg:")));
 }
 
 #[tokio::test]
@@ -5170,8 +5253,9 @@ async fn chat_picker_routes_pending_messages_and_replies_to_deliveries() {
         propose(&pool, id).await;
         for chat in [100, partner] { press(&pool, chat, &format!("intro:y:{id}")).await; }
     }
-    let picker = say(&pool, 100, "سلام").await;
-    assert_eq!(first_keyboard(&picker).unwrap().len(), 3);
+    let picker = first_keyboard(&say(&pool, 100, "سلام").await).unwrap();
+    assert_eq!(picker.iter().flatten().filter(|button| button.callback_data.starts_with("talk:")).count(), 3);
+    assert!(picker.iter().flatten().any(|button| button.callback_data == "home:menu"));
     assert!(matches!(press(&pool, 100, &format!("talk:{first}")).await.last(), Some(Reply::RelayText { chat_id: 200, .. })));
     let api = ScriptApi::default();
     let relayed = say(&pool, 300, "سلام خوبی").await;

@@ -129,6 +129,18 @@ pub trait TelegramApi: Send + Sync {
 }
 
 /// Perform one reply. Errors for purely cosmetic actions (a toast, button clean-up) are ignored by the caller.
+pub(super) fn candidate_commands(loc: matchmaking_core::Locale) -> [(&'static str, &'static str); 7] {
+    [
+        ("menu", loc.pick("Open the menu", "باز کردن منو")),
+        ("profile", loc.pick("View your profile", "دیدن پروفایل")),
+        ("introductions", loc.pick("View your introductions", "دیدن معرفی‌ها")),
+        ("chats", loc.pick("Open chats", "باز کردن گفتگوها")),
+        ("questionnaires", loc.pick("Open questionnaires", "باز کردن پرسشنامه‌ها")),
+        ("settings", loc.pick("Open settings", "باز کردن تنظیمات")),
+        ("help", loc.pick("Get help", "دریافت راهنما")),
+    ]
+}
+
 pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
     match reply {
         Reply::RelayMedia { .. } | Reply::RelayText { .. } => perform_relay(api, reply).await.map(|_| ()),
@@ -384,20 +396,15 @@ impl TelegramApi for HttpTelegramApi {
     }
 
     async fn set_commands(&self) -> Result<(), TgError> {
-        let commands = json!([
-            {"command": "menu", "description": "Open the menu"},
-            {"command": "template", "description": "Copy the profile template"},
-            {"command": "profile", "description": "See your profile"},
-            {"command": "edit", "description": "Complete or change your profile"},
-            {"command": "preferences", "description": "What you are looking for"},
-            {"command": "matches", "description": "Your introductions"},
-            {"command": "chats", "description": "Switch conversations"},
-            {"command": "questionnaires", "description": "Questionnaires from your matchmaker"},
-            {"command": "status", "description": "Where things stand"},
-            {"command": "settings", "description": "Notifications and privacy"},
-            {"command": "help", "description": "How this works"}
-        ]);
-        self.call("setMyCommands", json!({ "commands": commands })).await.map(|_| ())
+        for (locale, language_code) in [(matchmaking_core::Locale::Fa, None), (matchmaking_core::Locale::En, Some("en"))] {
+            let commands = candidate_commands(locale).into_iter().map(|(command, description)| json!({ "command": command, "description": description })).collect::<Vec<_>>();
+            let mut body = json!({ "commands": commands });
+            if let Some(code) = language_code {
+                body["language_code"] = json!(code);
+            }
+            self.call("setMyCommands", body).await?;
+        }
+        Ok(())
     }
 
     async fn edit_message_text(&self, chat_id: i64, message_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<(), TgError> {

@@ -601,6 +601,22 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         }
         _ => (handler.await, false),
     };
+    let language_change = if ctx.bot == repo::Bot::Candidate && handled.is_ok() {
+        update.callback_query.as_ref().and_then(|query| {
+            let chat_id = query.from.id;
+            if query.from.is_bot || query.message.as_ref().is_some_and(|message| message.chat.kind != "private" || message.chat.id != chat_id) {
+                return None;
+            }
+            let chosen = match super::callback::Callback::parse(query.data.as_deref()?)? {
+                super::callback::Callback::Language(locale) => Some(locale),
+                super::callback::Callback::Registration(action) => action.strip_prefix("lang:").and_then(matchmaking_core::Locale::parse),
+                _ => None,
+            }?;
+            Some((chat_id, chosen))
+        })
+    } else {
+        None
+    };
     let replies = match handled {
         Ok(r) => r,
         Err(error) => {
@@ -648,6 +664,18 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         if delivered && callback.is_some() && !answered && matches!(r, Reply::AnswerCallback { .. }) {
             answered = true;
             metrics::observe_telegram_button_answer(ctx.bot.as_str(), started.elapsed().as_secs_f64());
+        }
+    }
+    if let Some((chat_id, chosen)) = language_change {
+        let linked = repo::link_by_chat(pool, chat_id).await.ok().flatten();
+        let stored = match linked {
+            Some(link) => Some(link.locale),
+            None => super::registration::onboarding_locale(pool, chat_id, None).await.ok(),
+        };
+        if stored == Some(chosen) {
+            if let Err(error) = api.set_chat_commands(chat_id, &super::api::candidate_commands(chosen)).await {
+                log::debug!("Could not update candidate chat commands: {error}");
+            }
         }
     }
     if from_person && !first_response {

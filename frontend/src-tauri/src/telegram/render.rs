@@ -477,33 +477,41 @@ pub fn help_text(locale: Locale) -> String {
     match locale {
         Locale::En => "<b>How this works</b>\n\
      Your matchmaker uses this chat to keep your profile complete and to introduce you to people who may suit you.\n\n\
+     /menu or /start - open the menu\n\
+     /chats - choose a conversation\n\
+     /inbox - see your activity\n\
      /template - copy the profile template\n\
      /profile - see what is saved about you\n\
      /edit - complete or change your profile\n\
      /preferences - what you are looking for\n\
-     /matches - your introductions\n\
+     /introductions - your introductions (/matches also works)\n\
      /questionnaires - questions your matchmaker would like you to answer\n\
      /status - where things stand\n\
      /settings - notifications and privacy\n\
      /language - change the language\n\n\
      Send a photo here and your matchmaker can add it to your profile.\n\
      You can also just write a message here and your matchmaker will read it.\n\
-     /cancel pauses; /stop quits."
+     /match followed by a number opens an introduction. /cancel pauses the current action.\n\
+     /stop and /resume control notifications. /unlink disconnects this chat. /forget requests data deletion."
             .to_string(),
         Locale::Fa => "<b>این ربات چطور کار می‌کند</b>\n\
      مشاور شما از این گفتگو برای کامل نگه داشتن پروفایل شما و معرفی افرادی که ممکن است با شما سازگار باشند استفاده می‌کند.\n\n\
+     باز کردن منو: /menu یا /start\n\
+     انتخاب گفتگو: /chats\n\
+     دیدن فعالیت‌ها: /inbox\n\
      /template - دریافت قالب پروفایل\n\
      /profile - دیدن اطلاعات ذخیره‌شده درباره شما\n\
      /edit - تکمیل یا ویرایش پروفایل\n\
      /preferences - آنچه به دنبال آن هستید\n\
-     /matches - معرفی‌های شما\n\
+     معرفی‌های شما: /introductions یا /matches\n\
      /questionnaires - پرسش‌هایی که مشاور شما می‌خواهد پاسخ دهید\n\
      /status - وضعیت کارها\n\
      /settings - اعلان‌ها و حریم خصوصی\n\
      /language - تغییر زبان\n\n\
      عکس خود را همین‌جا بفرستید تا مشاورتان آن را به پروفایل شما اضافه کند.\n\
      می‌توانید همین‌جا پیام بنویسید و مشاورتان آن را می‌خواند.\n\
-     /cancel مکث می‌کند؛ /stop خارج می‌شود."
+     برای باز کردن یک معرفی، شماره آن را بعد از /match وارد کنید. برای توقف کار فعلی: /cancel\n\
+     تنظیم اعلان‌ها: /stop و /resume · قطع اتصال: /unlink · درخواست حذف داده‌ها: /forget"
             .to_string(),
     }
 }
