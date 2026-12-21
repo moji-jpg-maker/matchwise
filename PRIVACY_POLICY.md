@@ -14,7 +14,9 @@ This draft describes how the code currently behaves. It is not legal advice; hav
   local log for 30 days. A model only suggests: nothing it returns changes a profile or a score until you accept it, and accepted values are marked as AI-suggested.
 - **Messaging.** If you enable the Telegram bot, anything sent to or from it passes through Telegram's infrastructure. Candidates must accept a short privacy notice before the bot does anything,
   can stop messages (/stop), unlink (/unlink) or ask for deletion (/forget), and the bot never shows contact information or scores. An introduction shows the other person anonymously (no first name)
-  and only the facts you chose to share. The bot token is kept in the operating system's credential store.
+  and only the facts you chose to share. Messages sent while an introduction chat is selected go to the other
+  candidate in that chat. Choose “Message my matchmaker” to send a message to your matchmaker instead.
+  The bot token is kept in the operating system's credential store.
 - **Sensitive data.** Profiles can include religion, health, family, and financial information. Collect it only with consent and a clear purpose.
 - **Questionnaires.** Scores from personality or other questionnaires are stored, are not shown to the candidate in the bot, and are shared in introductions only when the matchmaker selects them. AI context includes them. They describe self-reported tendencies and are not clinical assessments. A response and the scores it wrote can be deleted.
 - **Deletion.** Data deletion, consent management, and audit logging are planned features.

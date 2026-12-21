@@ -118,6 +118,22 @@ pub fn inc_telegram_repeat_press(bot: &str) {
     inc("matchwise_telegram_repeat_presses_total", &[("bot", bot)]);
 }
 
+pub fn inc_telegram_person_update(bot: &str) {
+    inc("matchwise_telegram_person_updates_total", &[("bot", bot)]);
+}
+
+pub fn inc_telegram_stale_callback(kind: &'static str) {
+    inc("matchwise_telegram_stale_callback_total", &[("kind", kind)]);
+}
+
+pub fn inc_telegram_user_error(kind: &'static str) {
+    inc("matchwise_telegram_user_error_total", &[("kind", kind)]);
+}
+
+pub fn inc_telegram_outcome_unknown() {
+    inc("matchwise_telegram_outcome_unknown_total", &[]);
+}
+
 /// How long a staff job took, by kind. Wired in when the job runner ships; the series exists now so a dashboard
 /// can be built against it.
 pub fn observe_telegram_job_duration(bot: &str, kind: &str, seconds: f64) {
@@ -199,7 +215,7 @@ fn format_bound(bound: f64) -> String {
 /// The counter portion of the exposition. Every named series is emitted whether or not it has fired yet, so a
 /// dashboard never sees a missing series.
 fn counter_text() -> String {
-    const COUNTERS: [(&str, &str); 11] = [
+    const COUNTERS: [(&str, &str); 15] = [
         ("matchwise_agent_runs_total", "Agent runs finished, by status and stop reason"),
         ("matchwise_model_calls_total", "Model calls, by outcome"),
         ("matchwise_registrations_total", "Self-registrations, by event"),
@@ -208,6 +224,10 @@ fn counter_text() -> String {
         ("matchwise_alerts_total", "Operator alerts sent, by key class"),
         ("matchwise_telegram_silent_updates_total", "Updates from a person that produced no successful reply, by bot"),
         ("matchwise_telegram_repeat_presses_total", "Repeated button presses within ten seconds, by bot"),
+        ("matchwise_telegram_person_updates_total", "Claimed updates from a person, by bot"),
+        ("matchwise_telegram_stale_callback_total", "Stale callback recoveries, by kind"),
+        ("matchwise_telegram_user_error_total", "Final Telegram handler errors, by kind"),
+        ("matchwise_telegram_outcome_unknown_total", "Telegram writes whose outcome could not be confirmed"),
         ("matchwise_telegram_job_outcomes_total", "Staff jobs finished, by bot, kind and outcome"),
         ("matchwise_telegram_status_edits_total", "Status-message edits, by bot and outcome"),
         ("matchwise_registration_exits_total", "Registrations abandoned or declined, by bot and step"),
@@ -234,7 +254,9 @@ fn counter_text() -> String {
                 "matchwise_registrations_total" => vec![("event", "none")],
                 "matchwise_invariant_violations_total" => vec![("kind", "none")],
                 "matchwise_auto_pauses_total" => vec![("reason", "none")],
-                "matchwise_telegram_silent_updates_total" | "matchwise_telegram_repeat_presses_total" => vec![("bot", "none")],
+                "matchwise_telegram_silent_updates_total" | "matchwise_telegram_repeat_presses_total" | "matchwise_telegram_person_updates_total" => vec![("bot", "none")],
+                "matchwise_telegram_stale_callback_total" | "matchwise_telegram_user_error_total" => vec![("kind", "none")],
+                "matchwise_telegram_outcome_unknown_total" => vec![],
                 "matchwise_telegram_job_outcomes_total" => vec![("bot", "none"), ("kind", "none"), ("outcome", "none")],
                 "matchwise_telegram_status_edits_total" => vec![("bot", "none"), ("outcome", "none")],
                 "matchwise_registration_exits_total" => vec![("bot", "none"), ("step", "none")],

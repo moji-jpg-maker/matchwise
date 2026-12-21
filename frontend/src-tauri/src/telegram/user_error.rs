@@ -33,6 +33,20 @@ impl From<String> for UserError {
 }
 
 impl UserError {
+    pub(super) fn record_metrics(&self) {
+        use crate::runtime::metrics;
+        let kind = match self {
+            Self::SaveFailed { .. } => "save_failed",
+            Self::Busy { .. } => "busy",
+            Self::OutcomeUnknown { .. } => {
+                metrics::inc_telegram_outcome_unknown();
+                "outcome_unknown"
+            }
+            Self::Internal { .. } => "internal",
+        };
+        metrics::inc_telegram_user_error(kind);
+    }
+
     pub(super) fn introduction(id: &str, detail: String) -> Self {
         Self::OutcomeUnknown { check: Target::Introduction(id.to_owned()), detail }
     }

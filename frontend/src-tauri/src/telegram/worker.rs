@@ -550,6 +550,9 @@ pub(crate) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     // press of the same button before the handler starts. Nothing here changes what the bot sends.
     let started = Instant::now();
     let from_person = is_person_update(&update);
+    if from_person {
+        metrics::inc_telegram_person_update(ctx.bot.as_str());
+    }
     let callback = update.callback_query.as_ref().and_then(|c| c.data.as_ref().map(|d| (c.from.id, d.clone())));
     if let Some((chat_id, data)) = &callback {
         if press_is_repeat(ctx.bot, *chat_id, data) {
@@ -623,6 +626,9 @@ pub(crate) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     let replies = match handled {
         Ok(r) => r,
         Err(error) => {
+            if from_person {
+                error.record_metrics();
+            }
             let reference = super::user_error::reference_id(id);
             log::error!("Telegram update failed (ref {reference}): {}", error.detail());
             let mut replies = Vec::new();

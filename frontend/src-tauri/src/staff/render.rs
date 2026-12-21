@@ -60,6 +60,7 @@ pub(super) fn permission_reply(chat_id: i64, locale: Locale) -> Reply {
 }
 
 pub(super) fn stale_reply(chat_id: i64, locale: Locale) -> Reply {
+    crate::runtime::metrics::inc_telegram_stale_callback("staff_button");
     back_reply(chat_id, locale, pick(locale, "This button is out of date. Go back to open the current menu.", "این دکمه قدیمی است. برای باز کردن منوی فعلی بازگردید."))
 }
 

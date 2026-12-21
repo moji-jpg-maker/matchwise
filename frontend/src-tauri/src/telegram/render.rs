@@ -494,7 +494,7 @@ pub fn help_text(locale: Locale) -> String {
      /settings - notifications and privacy\n\
      /language - change the language\n\n\
      Send a photo here and your matchmaker can add it to your profile.\n\
-     You can also just write a message here and your matchmaker will read it.\n\
+     Before sending a message, check which chat is open. To write to your matchmaker, choose “Message my matchmaker” from the menu.\n\
      /match followed by a number opens an introduction. /cancel pauses the current action.\n\
      /stop and /resume control notifications. /unlink disconnects this chat. /forget requests data deletion."
             .to_string(),
@@ -513,7 +513,7 @@ pub fn help_text(locale: Locale) -> String {
      تنظیم اعلان‌ها و حریم خصوصی: /settings\n\
      تغییر زبان: /language\n\n\
      عکس خود را همین‌جا بفرستید تا مشاورتان آن را به پروفایل شما اضافه کند.\n\
-     می‌توانید همین‌جا پیام بنویسید و مشاورتان آن را می‌خواند.\n\
+     پیش از فرستادن پیام، ببینید کدام گفتگو باز است. برای پیام دادن به مشاور، از منو «پیام به مشاور» را انتخاب کنید.\n\
      برای باز کردن معرفی، دستور و شماره را بفرستید؛ مثلاً:\n     /match ۱\n     برای توقف کار فعلی: /cancel\n\
      خاموش کردن اعلان‌ها: /stop\n     روشن کردن اعلان‌ها: /resume\n     قطع اتصال این گفتگو: /unlink\n     درخواست حذف داده‌ها: /forget"
             .to_string(),
@@ -866,6 +866,16 @@ pub(super) fn closed_introduction_status(loc: Locale, status: MatchStatus) -> St
 
 pub(super) fn stale(kind: StaleKind, loc: Locale) -> (&'static str, &'static str, super::types::Keyboard) {
     use super::types::button;
+    crate::runtime::metrics::inc_telegram_stale_callback(match kind {
+        StaleKind::Unlinked => "unlinked",
+        StaleKind::Preference => "preference",
+        StaleKind::Button => "button",
+        StaleKind::Question => "question",
+        StaleKind::Introduction => "introduction",
+        StaleKind::Questionnaire => "questionnaire",
+        StaleKind::Chat => "chat",
+        StaleKind::Unauthorized => "unauthorized",
+    });
     let (text, label, data) = match kind {
         StaleKind::Unlinked => (loc.pick("This chat isn’t connected. Open the invitation from your matchmaker or start registration.", "این گفتگو متصل نیست. دعوت‌نامه مشاور خود را باز کنید یا ثبت‌نام را شروع کنید."), loc.pick("Start registration", "شروع ثبت‌نام"), "reg:start"),
         StaleKind::Preference => (loc.pick("This preference question is no longer open. Open your preferences to continue.", "این پرسش ترجیح دیگر باز نیست. برای ادامه ترجیح‌ها را باز کنید."), loc.pick("Open preferences", "باز کردن ترجیح‌ها"), "home:prefs"),

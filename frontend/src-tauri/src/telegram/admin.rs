@@ -46,6 +46,7 @@ pub(super) async fn intercept(pool: &SqlitePool, update: &Update, ctx: &Ctx) -> 
             let detail = match error {
                 OpsError::VetoUsage => loc.pick("Enter a numeric run ID: /ops veto <run_id>", "شناسهٔ عددی اجرا را وارد کنید: /ops veto <run_id>"),
                 OpsError::Execution(error) => {
+                    crate::runtime::metrics::inc_telegram_user_error("operator");
                     log::error!("Operator command {command} failed (ref {reference}): {error}");
                     loc.pick("Check the server logs for this reference.", "این کد پیگیری را در گزارش‌های سرور جست‌وجو کنید.")
                 }

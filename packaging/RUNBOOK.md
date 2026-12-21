@@ -89,6 +89,43 @@ name = "Boss"
   stands in as an owner named `admin` (a deprecation warning is reported).
 - `matchwise doctor --deep` checks the staff token (`getMe`, and that it differs from the candidate bot's) and sends
   a test message to each owner through the staff bot.
+## Telegram UX release and monitoring
+
+Build from `frontend/src-tauri` with `cargo build --release --bin matchwise`.
+Before deploying, record the build and smoke-test results for Android, iOS,
+Desktop and Web in both Persian and English. Check TalkBack and VoiceOver,
+long Persian labels, and whether buttons make sense without color. Record
+clients you could not test explicitly.
+
+From the repository root, use `sudo bash packaging/deploy.sh "$PWD/target/release/matchwise"`.
+The script stops the daemon, backs up the data and key, installs the binary,
+and checks health after restarting. It restores the previous build and data
+if the health check fails. No new migration is needed for Telegram Undo entries;
+they use the existing state table. Record the deployment time, health result,
+and backup path.
+
+Scrape the daemon’s loopback `/metrics` endpoint. Compare the silent-update rate
+with the pre-release baseline where available, then review these metrics daily
+for 7 days after deployment:
+
+| Signal | PromQL (rolling 1 hour) |
+| --- | --- |
+| Silent updates per minute, by bot | `60 * sum by (bot) (rate(matchwise_telegram_silent_updates_total{bot!="none"}[1h]))` |
+| Incoming person updates per minute, by bot | `60 * sum by (bot) (rate(matchwise_telegram_person_updates_total{bot!="none"}[1h]))` |
+| Handler errors per minute, by kind | `60 * sum by (kind) (rate(matchwise_telegram_user_error_total{kind!="none"}[1h]))` |
+| Stale recoveries per minute, by kind | `60 * sum by (kind) (rate(matchwise_telegram_stale_callback_total{kind!="none"}[1h]))` |
+| Writes with an unconfirmed outcome | `increase(matchwise_telegram_outcome_unknown_total[1h])` |
+
+Use incoming update volume to distinguish traffic changes from regressions.
+Use repeat presses as a supporting signal when investigating a rise in silent
+updates or stale buttons. The counters live in memory and reset on restart;
+use rates or increases from retained scrape history. A series can be absent
+until its first event. Handler errors count final failures after retries;
+staff background job failures are tracked by `matchwise_telegram_job_outcomes_total`.
+For a sustained rise in silent updates or errors, check daemon health and
+`journalctl -u matchwise`. Use error references to correlate specific reports.
+For an unconfirmed write, check its current state before attempting it again.
+
 # Reset the live data
 
 On a standard systemd install, this stops Matchwise, makes a private backup under
