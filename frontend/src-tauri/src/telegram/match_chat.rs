@@ -117,8 +117,8 @@ pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, i
     let text = format!("<b>{} {}</b>\n{}", loc.pick("Message from", "پیام از"), render::esc(&label), render::esc(content.unwrap_or("")));
     let keyboard = vec![vec![button(loc.pick("Chats", "گفتگوها"), "talk:list")]];
     Ok(vec![match file {
-        Some(file) => Reply::RelayMedia { chat_id: recipient, match_id: id.into(), voice: kind == "voice", file_id: file.into(), caption: text, keyboard },
-        None => Reply::RelayText { chat_id: recipient, match_id: id.into(), text, keyboard },
+        Some(file) => Reply::RelayMedia { chat_id: recipient, sender: link.clone(), match_id: id.into(), voice: kind == "voice", file_id: file.into(), caption: text, keyboard },
+        None => Reply::RelayText { chat_id: recipient, sender: link.clone(), match_id: id.into(), text, keyboard },
     }])
 }
 

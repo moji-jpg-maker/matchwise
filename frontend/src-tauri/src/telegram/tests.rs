@@ -161,7 +161,7 @@ async fn unlinked_chats_get_nothing_and_groups_bots_are_ignored() {
     let bot: Update = serde_json::from_value(json!({"update_id": 3, "message": {"message_id": 1, "from": {"id": 6, "is_bot": true}, "chat": {"id": 6, "type": "private"}, "text": "/start"}})).unwrap();
     assert!(handle_update(&pool, bot).await.unwrap().is_empty());
     // a button pressed in an unlinked chat does nothing
-    assert!(texts(&press(&pool, 500, "intro:y:whatever").await).contains("not linked"));
+    assert!(texts(&press(&pool, 500, "intro:y:whatever").await).contains("متصل نیست"));
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn invitation_consent_and_single_use() {
     let l = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
     assert!(l.consented && l.notifications_enabled);
     assert_eq!(l.profile_id, "p1");
-    assert!(texts(&press(&pool, 100, "consent:y").await).contains("Already answered"));
+    assert!(menu_keyboard(&press(&pool, 100, "consent:y").await).is_some());
     // a second chat cannot claim the same profile with a new invitation either
     let again = repo::create_invite(&pool, "p1").await.unwrap();
     assert!(texts(&say(&pool, 300, &format!("/start {}", again.code)).await).contains("already linked"));
@@ -321,7 +321,8 @@ async fn preferences_can_be_added_listed_and_removed() {
     press(&pool, 100, "pref:m:0").await; // never
     let r = press(&pool, 100, "pref:m:1").await; // occasionally
     assert!(r.iter().any(|x| matches!(x, Reply::EditMarkup { message_id: 77, keyboard: Some(_), .. })), "buttons are redrawn on the tapped message");
-    assert!(texts(&press(&pool, 100, "pref:s:required").await).contains("Please answer the earlier question first"));
+    let refusal = press(&pool, 100, "pref:s:required").await;
+    assert!(menu_keyboard(&refusal).unwrap().iter().flatten().any(|button| button.callback_data == "home:prefs"));
     press(&pool, 100, "pref:done").await;
     let r = press(&pool, 100, "pref:s:required").await;
     assert!(texts(&r).contains("Smoking is never or occasionally (must have)"), "{}", texts(&r));
@@ -347,7 +348,7 @@ async fn preferences_can_be_added_listed_and_removed() {
     let r = press(&pool, 100, &del).await;
     assert!(!texts(&r).contains("Smoking"));
     assert_eq!(MmRepository::get_preferences(&pool, "p1").await.unwrap().len(), 1);
-    assert!(texts(&press(&pool, 100, &del).await).contains("already removed"));
+    assert!(texts(&press(&pool, 100, &del).await).contains("preference question is no longer open"));
     // the matchmaker's engine reads exactly what the person entered
     assert!(matchmaking_core::validate_preference(&MmRepository::get_preferences(&pool, "p1").await.unwrap()[0], &MmRepository::registry(&pool).await.unwrap()).is_ok());
 }
@@ -425,7 +426,7 @@ async fn introduction_flow_both_say_yes() {
     let r = press(&pool, 100, &format!("intro:y:{m}")).await;
     assert!(texts(&r).contains("I will let you know when Someone has answered"), "{}", texts(&r));
     assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::IntroductionProposed);
-    assert!(texts(&press(&pool, 100, &format!("intro:y:{m}")).await).contains("Already recorded"));
+    assert!(texts(&press(&pool, 100, &format!("intro:y:{m}")).await).contains("no longer available"));
     assert!(texts(&say(&pool, 100, "/matches").await).contains("Waiting for Someone to answer"));
 
     // pb says yes: both interested, both told through the outbox, without contact details
@@ -445,7 +446,7 @@ async fn introduction_flow_both_say_yes() {
     let note = outbox(&pool, "pb").await.into_iter().find(|r| r.kind == "not_going_ahead").expect("neutral notice for the other person");
     assert!(!note.text.contains("Sara"));
     // once the introduction is over, buttons do nothing more
-    assert!(texts(&press(&pool, 200, &format!("intro:n:{m}")).await).contains("no longer open"));
+    assert!(texts(&press(&pool, 200, &format!("intro:n:{m}")).await).contains("no longer available"));
 }
 
 #[tokio::test]
@@ -479,7 +480,7 @@ async fn buttons_are_checked_against_the_database() {
     link(&pool, "pc", 300).await;
     let m = new_match(&pool, "pa", "pb").await;
     // before the introduction is proposed nobody can answer, and the pair is invisible
-    assert!(texts(&press(&pool, 100, &format!("intro:y:{m}")).await).contains("no longer open"));
+    assert!(texts(&press(&pool, 100, &format!("intro:y:{m}")).await).contains("no longer available"));
     assert!(texts(&say(&pool, 100, "/matches").await).contains("no introductions"));
     propose(&pool, &m).await;
     // an outsider pressing someone else's button learns nothing and changes nothing
@@ -493,7 +494,7 @@ async fn buttons_are_checked_against_the_database() {
     }
     // a profile with no link cannot be reached by a stale button
     repo::delete_link(&pool, "pb").await.unwrap();
-    assert!(texts(&press(&pool, 200, &format!("intro:y:{m}")).await).contains("not linked"));
+    assert!(texts(&press(&pool, 200, &format!("intro:y:{m}")).await).contains("متصل نیست"));
 }
 
 #[tokio::test]
@@ -566,7 +567,7 @@ async fn free_text_reaches_the_matchmaker_and_settings_work() {
     // over-long and non-text messages are refused politely
     assert!(texts(&say(&pool, 100, &"x".repeat(2500)).await).contains("too long"));
     let photo: Update = serde_json::from_value(json!({"update_id": 5, "message": {"message_id": 1, "from": {"id": 100, "is_bot": false}, "chat": {"id": 100, "type": "private"}}})).unwrap();
-    assert!(texts(&handle_update(&pool, photo).await.unwrap()).contains("only read text"));
+    assert!(texts(&handle_update(&pool, photo).await.unwrap()).contains("Type your message"));
     // settings toggle
     let r = press(&pool, 100, "set:n:off").await;
     assert!(texts(&r).contains("Notifications: off"));
@@ -2907,7 +2908,7 @@ async fn failed_candidate_write_is_reported_without_saving() {
     super::worker::process_update(&pool, &api, update, &context).await.unwrap();
     let sent = api.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].1.contains("Not saved; please try again."));
+    assert!(sent[0].1.contains("Couldn’t save"));
     assert!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().profile.get("full_name").is_none());
 
     sqlx::query("DROP TABLE mm_profile_photos").execute(&pool).await.unwrap();
@@ -3272,18 +3273,18 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
     start_registration(&pool, 100).await;
     press(&pool, 100, "reg:lang:en").await;
     let r = texts(&press(&pool, 100, "reg:human:deadbeefdeadbeefdeadbeefdeadbeef").await);
-    assert!(r.contains("out of date"), "{r}");
+    assert!(r.contains("no longer open"), "{r}");
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
     // Consent cannot be given out of order.
     let r = texts(&press(&pool, 100, "reg:consent:y").await);
-    assert!(r.contains("out of date"), "{r}");
+    assert!(r.contains("no longer open"), "{r}");
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
     // Buttons work before consent: that is the whole point of the wizard.
     let r = press(&pool, 100, "reg:lang:fa").await;
     assert_eq!(challenge_nonce(&r).len(), 32);
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
 
-    // After completion every registration button answers "already complete"; nothing changes.
+    // After completion every registration button offers recovery; nothing changes.
     let profile = registration_through_consent(&pool, 200).await;
     let completion = finish_registration(&pool, 200).await;
     assert!(
@@ -3294,7 +3295,7 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
     assert_eq!(registration_state(&pool, 200).await, "complete");
     for data in ["reg:consent:y", "reg:lang:en", "reg:photo:done"] {
         let r = texts(&press(&pool, 200, data).await);
-        assert!(r.contains("already complete"), "{data}: {r}");
+        assert!(r.contains("no longer open"), "{data}: {r}");
     }
     assert_eq!(registration_state(&pool, 200).await, "complete");
     assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
@@ -3889,9 +3890,9 @@ async fn template_jobs_resume_the_wizard_under_auto_suggest_and_model_failures()
         }).expect("initial template progress");
         assert!(initial.contains("۱۵%") && initial.contains("▓"), "{initial}");
         assert_eq!(replies.len(), 1);
-        assert!(texts(&say(&pool, 100, "هنوز منتظرم").await).contains("۴۰٪"));
-        assert!(texts(&say(&pool, 100, &candidate_template_text()).await).contains("۴۰٪"));
-        assert!(texts(&press(&pool, 100, "reg:photo:done").await).contains("۴۰٪"));
+        assert!(texts(&say(&pool, 100, "هنوز منتظرم").await).contains("۱۵%"));
+        assert!(texts(&say(&pool, 100, &candidate_template_text()).await).contains("۱۵%"));
+        assert!(texts(&press(&pool, 100, "reg:photo:done").await).contains("۱۵%"));
         assert!(inbox(&pool, &profile_id).await.is_empty());
         let photo_replies = handle_update(&pool, photo(100, "during-extraction", None)).await.unwrap();
         assert!(photo_replies.iter().any(|reply| matches!(reply, Reply::PhotoAck { .. })));
@@ -4246,7 +4247,7 @@ async fn a_stale_wizard_button_is_refused_and_answering_removes_the_keyboard() {
     assert_eq!(st["current"], "date_of_birth");
     // The gender button belongs to the previous question now.
     let r = press(&pool, 100, &gender).await;
-    assert!(texts(&r).contains("قدیمی"), "{}", texts(&r));
+    assert!(texts(&r).contains("این پرسش دیگر باز نیست"), "{}", texts(&r));
     let st = repo::get_state(&pool, 100).await.unwrap().unwrap();
     assert_eq!(st["current"], "date_of_birth", "a stale tap does not move the wizard");
 }
@@ -4536,7 +4537,7 @@ async fn a_duplicate_start_and_the_generic_consent_button_never_drift_from_the_r
 
     // The generic consent button is refused while the registration owns this chat.
     let r = texts(&press(&pool, 100, "consent:y").await);
-    assert!(r.contains("out of date"), "{r}");
+    assert!(r.contains("no longer open"), "{r}");
     assert_eq!(registration_state(&pool, 100).await, "awaiting_consent");
     assert!(!repo::link_by_chat(&pool, 100).await.unwrap().unwrap().consented);
 
@@ -4688,7 +4689,7 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
 
     assert_reply_payloads(&press(&pool, 100, "home:photos").await);
     let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", theirs.id)), Some(&store)).await.unwrap();
-    assert!(texts(&r).contains("not yours"), "{}", texts(&r));
+    assert!(texts(&r).contains("no longer valid"), "{}", texts(&r));
     assert!(PhotoRepo::get(&pool, "p2", &theirs.id).await.unwrap().is_some());
 
     let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", mine.id)), Some(&store)).await.unwrap();
@@ -4761,6 +4762,58 @@ async fn phase_one_onboarding_honors_hint_and_keeps_the_chosen_language() {
     assert!(has_persian(&texts(&next)));
     press(&pool, 100, "reg:phone:skip").await;
     assert_eq!(repo::link_by_chat(&pool, 100).await.unwrap().unwrap().locale, Locale::Fa);
+}
+
+#[tokio::test]
+async fn phase_two_refusals_offer_a_recovery_action() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[]).await;
+    link(&pool, "pa", 100).await;
+    for (chat, callback, recovery) in [
+        (100, "home:missing", "home:menu"),
+        (100, "q:start:42", "home:q"),
+        (100, "reg:photo:done", "home:edit"),
+        (100, "pref:s:preferred", "home:prefs"),
+        (200, "home:profile", "reg:start"),
+    ] {
+        let replies = press(&pool, chat, callback).await;
+        assert!(matches!(&replies[..], [Reply::AnswerCallback { .. }, Reply::Menu { message_id: Some(77), keyboard, .. }]
+            if keyboard.iter().flatten().any(|button| button.callback_data == recovery)), "{callback}: {replies:?}");
+        assert_reply_payloads(&replies);
+    }
+}
+
+#[tokio::test]
+async fn phase_two_template_wait_uses_persisted_progress() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[]).await;
+    link(&pool, "pa", 100).await;
+    let link = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
+    let job = super::candidate_jobs::enqueue(&pool, &link, 12, 0).await.unwrap();
+    sqlx::query("UPDATE mm_candidate_jobs SET progress=63 WHERE id=?").bind(job).execute(&pool).await.unwrap();
+    let replies = press(&pool, 100, "reg:photo:done").await;
+    assert!(texts(&replies).contains("63%"), "{replies:?}");
+}
+
+#[tokio::test]
+async fn phase_two_failed_relay_notifies_sender_and_staff() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[]).await;
+    make_profile(&pool, "pb", &[]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    let id = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &id).await;
+    for chat in [100, 200] {
+        press(&pool, chat, &format!("intro:y:{id}")).await;
+    }
+    press(&pool, 100, &format!("talk:{id}")).await;
+    let api = MockApi::default();
+    api.script(vec![Err(TgError::Forbidden), Ok(10)]);
+    super::worker::process_update(&pool, &api, numbered(802, 100, "Hello"), &ctx(0)).await.unwrap();
+    assert_eq!(&*api.sent.lock().unwrap(), &[(100, "Not delivered. Your matchmaker has been told.".to_owned())]);
+    let failures = repo::delivery_failures(&pool).await.unwrap();
+    assert!(matches!(&failures[..], [(kind, Some(profile), ..)] if kind == "chat_relay" && profile == "pa"));
 }
 
 #[tokio::test]

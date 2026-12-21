@@ -1,6 +1,5 @@
 use matchmaking_core::Locale;
 use super::{callback::Callback, render, types::{button, Reply}};
-
 #[derive(Debug)]
 pub(super) enum Target {
     Introduction(String),
@@ -16,6 +15,11 @@ pub(super) enum UserError {
 
 impl From<String> for UserError {
     fn from(detail: String) -> Self {
+        if let Some(encoded) = detail.strip_prefix(super::engine::FIELD_SAVE_ERROR_PREFIX) {
+            if let Ok([what, detail]) = serde_json::from_str::<[String; 2]>(encoded) {
+                return Self::SaveFailed { what: Some(what), detail };
+            }
+        }
         if let Some(cause) = detail.strip_prefix(super::engine::SAVE_ERROR_PREFIX) {
             return Self::SaveFailed { what: None, detail: cause.to_owned() };
         }

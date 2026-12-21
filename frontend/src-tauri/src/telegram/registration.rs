@@ -606,22 +606,33 @@ pub(crate) async fn resolve_identity_review(pool: &SqlitePool, chat_id: i64, act
     Ok(())
 }
 
-pub(super) async fn onboarding_callback(pool: &SqlitePool, chat_id: i64, username: Option<&str>, callback_id: &str, action: &str) -> R {
+pub(super) async fn onboarding_callback(pool: &SqlitePool, chat_id: i64, username: Option<&str>, callback_id: &str, action: &str, message_id: Option<i64>, locale: Locale) -> R {
     let mut replies = vec![Reply::AnswerCallback { id: callback_id.into(), text: None }];
+    let stale = || super::engine::stale_reply(chat_id, message_id, callback_id, render::StaleKind::Unlinked, locale);
+    if action == "start" {
+        replies.extend(start(pool, chat_id, chat_id, username, locale).await?);
+        return Ok(replies);
+    }
     if action == "phone:skip" {
+        let ready: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_onboarding_sessions WHERE chat_id=? AND state=\'contact\')")
+            .bind(chat_id).fetch_one(pool).await.map_err(err)?;
+        if !ready { return Ok(stale()); }
         replies.extend(onboarding_phone(pool, chat_id, username, None).await?);
         return Ok(replies);
     }
-    if let Some(challenge) = action.strip_prefix("human:") {
+    let changed = if let Some(challenge) = action.strip_prefix("human:") {
         sqlx::query("UPDATE mm_onboarding_sessions SET state = 'consent', updated_at = ? WHERE chat_id = ? AND state = 'human' AND challenge = ?")
-            .bind(repo::now_str()).bind(chat_id).bind(challenge).execute(pool).await.map_err(err)?;
+            .bind(repo::now_str()).bind(chat_id).bind(challenge).execute(pool).await.map_err(err)?
     } else if action == "consent:y" {
         sqlx::query("UPDATE mm_onboarding_sessions SET state = 'contact', keyboard_cleared = 1, updated_at = ? WHERE chat_id = ? AND state = 'consent'")
-            .bind(repo::now_str()).bind(chat_id).execute(pool).await.map_err(err)?;
+            .bind(repo::now_str()).bind(chat_id).execute(pool).await.map_err(err)?
     } else if action == "consent:n" {
         sqlx::query("DELETE FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'consent'")
-            .bind(chat_id).execute(pool).await.map_err(err)?;
-    }
+            .bind(chat_id).execute(pool).await.map_err(err)?
+    } else {
+        return Ok(stale());
+    };
+    if changed.rows_affected() == 0 { return Ok(stale()); }
     replies.extend(onboarding_prompt(pool, chat_id).await?);
     Ok(replies)
 }
@@ -724,22 +735,10 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
     let mut out: Vec<Reply> = vec![];
     let chat_id = link.chat_id;
     let loc = link.locale;
-    let reg = match get(pool, chat_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
-            return Ok(out);
-        }
-        Err(e) => return Err(e),
-    };
+    let stale = || super::engine::stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc);
+    let Some(reg) = get(pool, chat_id).await? else { return Ok(stale()) };
     if !ACTIVE_STATES.contains(&reg.state.as_str()) {
-        let text = if reg.state == "complete" {
-            render::registration_already_complete_text(loc)
-        } else {
-            render::registration_button_stale_text(loc)
-        };
-        out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(text) });
-        return Ok(out);
+        return Ok(stale());
     }
     // Answering removes the keyboard from the message that was tapped.
     if let Some(mid) = message_id {
@@ -748,7 +747,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
     let result = async {
         if let Some(code) = rest.strip_prefix("lang:") {
             let Some(chosen) = Locale::parse(code) else {
-                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
+                out = stale();
                 return Ok(());
             };
             repo::set_language(pool, &link.profile_id, chosen).await.map_err(err)?;
@@ -766,7 +765,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
         }
         if let Some(given) = rest.strip_prefix("human:") {
             if reg.state != "awaiting_challenge" || reg.challenge.as_deref() != Some(given) {
-                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
+                out = stale();
                 return Ok(());
             }
             set_state(pool, chat_id, "awaiting_consent").await?;
@@ -777,7 +776,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
         match rest {
             "consent:y" => {
                 if reg.state != "awaiting_consent" {
-                    out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
+                    out = stale();
                     return Ok(());
                 }
                 repo::set_consent(pool, &link.profile_id).await.map_err(err)?;
@@ -790,6 +789,10 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
                 return Ok(());
             }
             "consent:n" => {
+                if reg.state != "awaiting_consent" {
+                    out = stale();
+                    return Ok(());
+                }
                 discard(pool, &reg.profile_id).await?;
                 out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
                 out.push(Reply::text(chat_id, render::consent_declined_text(loc)));
@@ -814,21 +817,21 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
             }
             _ if rest.starts_with("date:") => {
                 out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
-                out.extend(pending_date_choice(pool, link, rest).await?);
+                out.extend(pending_date_choice(pool, link, rest, message_id).await?);
                 return Ok(());
             }
             _ if rest.starts_with("prov:") => {
                 out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
-                out.extend(pending_province_choice(pool, link, rest).await?);
+                out.extend(pending_province_choice(pool, link, rest, message_id).await?);
                 return Ok(());
             }
             "city:y" | "city:n" => {
                 out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
-                out.extend(pending_city_choice(pool, link, rest == "city:y").await?);
+                out.extend(pending_city_choice(pool, link, rest == "city:y", message_id).await?);
                 return Ok(());
             }
             _ => {
-                out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: Some(render::registration_button_stale_text(loc)) });
+                out = stale();
                 return Ok(());
             }
         }
@@ -1260,11 +1263,16 @@ async fn handle_date(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &J
     }
 }
 
-async fn pending_date_choice(pool: &SqlitePool, link: &Link, rest: &str) -> R {
+fn stale_question_menu(chat_id: i64, message_id: Option<i64>, loc: Locale) -> Reply {
+    let (_, text, keyboard) = render::stale(render::StaleKind::Question, loc);
+    Reply::menu(chat_id, message_id, text, keyboard)
+}
+
+async fn pending_date_choice(pool: &SqlitePool, link: &Link, rest: &str, message_id: Option<i64>) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
     let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else { return Ok(vec![]) };
-    let Some(pending) = st.get("pending_date") else { return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]) };
+    let Some(pending) = st.get("pending_date") else { return Ok(vec![stale_question_menu(chat_id, message_id, loc)]) };
     let raw = pending.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let candidates = pending.get("candidates").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let Some(choice) = rest.strip_prefix("date:") else { return Ok(vec![]) };
@@ -1274,7 +1282,7 @@ async fn pending_date_choice(pool: &SqlitePool, link: &Link, rest: &str) -> R {
         return reprompt_invalid(pool, link, &reg, &st, &def, render::date_invalid_text(loc)).await;
     }
     let Some(index) = choice.parse::<usize>().ok().filter(|i| *i < candidates.len()) else {
-        return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]);
+        return Ok(vec![stale_question_menu(chat_id, message_id, loc)]);
     };
     let iso = candidates[index].get("iso").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let reg = MmRepository::registry(pool).await.map_err(err)?;
@@ -1311,11 +1319,11 @@ async fn handle_province(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st
     )])
 }
 
-async fn pending_province_choice(pool: &SqlitePool, link: &Link, rest: &str) -> R {
+async fn pending_province_choice(pool: &SqlitePool, link: &Link, rest: &str, message_id: Option<i64>) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
     let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else { return Ok(vec![]) };
-    let Some(pending) = st.get("pending_province") else { return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]) };
+    let Some(pending) = st.get("pending_province") else { return Ok(vec![stale_question_menu(chat_id, message_id, loc)]) };
     let key = pending.get("key").and_then(|v| v.as_str()).unwrap_or("province").to_string();
     let raw = pending.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let options: Vec<String> = pending.get("options").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -1324,7 +1332,7 @@ async fn pending_province_choice(pool: &SqlitePool, link: &Link, rest: &str) -> 
         raw.clone()
     } else {
         let Some(index) = choice.parse::<usize>().ok().filter(|i| *i < options.len()) else {
-            return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]);
+            return Ok(vec![stale_question_menu(chat_id, message_id, loc)]);
         };
         options[index].clone()
     };
@@ -1398,11 +1406,11 @@ async fn save_place(
     save_and_advance(pool, link, reg, st, city_key, Value::Text(city.to_string()), Some(raw.to_string())).await
 }
 
-async fn pending_city_choice(pool: &SqlitePool, link: &Link, accept: bool) -> R {
+async fn pending_city_choice(pool: &SqlitePool, link: &Link, accept: bool, message_id: Option<i64>) -> R {
     let chat_id = link.chat_id;
     let loc = link.locale;
     let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else { return Ok(vec![]) };
-    let Some(pending) = st.get("pending_city") else { return Ok(vec![Reply::text(chat_id, render::registration_button_stale_text(loc))]) };
+    let Some(pending) = st.get("pending_city") else { return Ok(vec![stale_question_menu(chat_id, message_id, loc)]) };
     let city_key = pending.get("city_key").and_then(|v| v.as_str()).unwrap_or("city").to_string();
     let province_key = pending.get("province_key").and_then(|v| v.as_str()).unwrap_or("province").to_string();
     let province = pending.get("province").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1446,7 +1454,8 @@ async fn copy_residence_to_birth(pool: &SqlitePool, link: &Link) -> R {
     }
     p.profile.set("birth_province", Value::Text(province), Provenance::User);
     p.profile.set("birth_city", Value::Text(city), Provenance::User);
-    MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(|error|
+        super::engine::field_save_error(link.locale.pick("place of birth", "محل تولد"), error))?;
     let st = repo::get_state(pool, link.chat_id).await.map_err(err)?.unwrap_or_else(|| json!({}));
     // Both birth questions are answered now, so drop them from the queue rather than asking them again.
     let mut wizard = Wizard::from_state(&st);
@@ -1597,7 +1606,8 @@ pub async fn confirm(pool: &SqlitePool, link: &Link, st: &Json, mut out: Vec<Rep
     let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     if matches!(p.profile.get("has_children"), Some(Value::Bool(false))) && p.profile.get("children_count") != Some(&Value::Num(0.0)) {
         super::engine::derive_after_save(&mut p.profile, "has_children");
-        MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
+        MmRepository::update_profile_data(pool, &p.profile).await.map_err(|error|
+            super::engine::field_save_error(link.locale.pick("number of children", "تعداد فرزندان"), error))?;
         out.push(Reply::text(link.chat_id, link.locale.pick(
             "⚠️ Number of children: missing — set to zero because you answered that you have no children.",
             "⚠️ تعداد فرزند: ثبت نشده — چون «فرزند دارد: خیر» ذخیره شده، صفر ثبت شد.",

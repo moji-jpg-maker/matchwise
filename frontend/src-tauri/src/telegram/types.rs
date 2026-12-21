@@ -180,8 +180,8 @@ pub fn danger(text: impl Into<String>, data: impl Into<String>) -> InlineButton 
 /// What the bot wants to do in response to an update. The caller performs these against the real API (or a test double).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    RelayMedia { chat_id: i64, match_id: String, voice: bool, file_id: String, caption: String, keyboard: Keyboard },
-    RelayText { chat_id: i64, match_id: String, text: String, keyboard: Keyboard },
+    RelayMedia { chat_id: i64, sender: super::repo::Link, match_id: String, voice: bool, file_id: String, caption: String, keyboard: Keyboard },
+    RelayText { chat_id: i64, sender: super::repo::Link, match_id: String, text: String, keyboard: Keyboard },
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
     /// A message that also removes an earlier reply keyboard (for example the phone-sharing button).
     RemoveKeyboard { chat_id: i64, text: String },

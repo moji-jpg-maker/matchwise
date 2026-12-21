@@ -25,7 +25,7 @@ pub(super) fn template_progress(locale: Locale, percent: u8, count: usize, outco
 }
 
 pub(super) fn template_busy(locale: Locale) -> &'static str {
-    locale.pick("I'm still reading your profile (40%). Please wait. I'll only ask what's missing. This message wasn't saved. You can send photos while you wait.", "هنوز در حال خواندن پروفایل شما هستم (۴۰٪). لطفاً تا پایان صبر کنید؛ بعد فقط موارد ناقص را می‌پرسم. این پیام ذخیره نشد. در این مدت می‌توانید عکس بفرستید.")
+    locale.pick("I’m still reading your profile. You can send photos while you wait.", "هنوز در حال خواندن پروفایل شما هستم. در این مدت می‌توانید عکس بفرستید.")
 }
 
 pub(super) fn template_review_notice(locale: Locale) -> &'static str {
@@ -838,6 +838,8 @@ pub fn plain(html: &str) -> String {
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub(super) enum StaleKind {
+    Unlinked,
+    Preference,
     Button,
     Question,
     Introduction,
@@ -853,6 +855,8 @@ pub(super) fn closed_introduction_status(loc: Locale, status: MatchStatus) -> St
 pub(super) fn stale(kind: StaleKind, loc: Locale) -> (&'static str, &'static str, super::types::Keyboard) {
     use super::types::button;
     let (text, label, data) = match kind {
+        StaleKind::Unlinked => (loc.pick("This chat isn’t connected. Open the invitation from your matchmaker or start registration.", "این گفتگو متصل نیست. دعوت‌نامه مشاور خود را باز کنید یا ثبت‌نام را شروع کنید."), loc.pick("Start registration", "شروع ثبت‌نام"), "reg:start"),
+        StaleKind::Preference => (loc.pick("This preference question is no longer open. Open your preferences to continue.", "این پرسش ترجیح دیگر باز نیست. برای ادامه ترجیح‌ها را باز کنید."), loc.pick("Open preferences", "باز کردن ترجیح‌ها"), "home:prefs"),
         StaleKind::Button => (loc.pick("This button is no longer valid. Open the menu to continue.", "این دکمه دیگر معتبر نیست. برای ادامه منو را باز کنید."), loc.pick("Open menu", "باز کردن منو"), "home:menu"),
         StaleKind::Question => (loc.pick("This question is no longer open. Continue editing to see the current question.", "این پرسش دیگر باز نیست. برای دیدن پرسش فعلی به ویرایش ادامه دهید."), loc.pick("Continue editing", "ادامه ویرایش"), "home:edit"),
         StaleKind::Introduction => (loc.pick("This introduction is no longer available. Open your introductions to see what’s available.", "این معرفی دیگر در دسترس نیست. فهرست معرفی‌ها را باز کنید."), loc.pick("Open introductions", "باز کردن معرفی‌ها"), "home:matches"),

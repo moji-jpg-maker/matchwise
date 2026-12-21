@@ -6,7 +6,7 @@
 //! `show_questionnaires`, the language picker, `set:n:*` and `forget:*`.
 
 use super::engine::{
-    done, greeting_name, language_keyboard, load_profile, show_matches, show_questionnaires, start_edit, toast,
+    done, greeting_name, language_keyboard, load_profile, show_matches, show_questionnaires, start_edit, stale_reply,
 };
 use super::render;
 use super::repo::{self, Link};
@@ -21,10 +21,6 @@ type R = Result<Vec<Reply>, String>;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
-}
-
-fn invalid(loc: Locale) -> &'static str {
-    loc.pick("This button is no longer valid.", "این دکمه دیگر معتبر نیست.")
 }
 
 fn back_row(loc: Locale) -> Vec<InlineButton> {
@@ -144,6 +140,7 @@ pub async fn callback(
         "profile" => out.extend(profile_screen(pool, link, message_id).await?),
         "inbox" => out.extend(inbox(pool, link, message_id).await?),
         "edit" => out.extend(start_edit(pool, link).await?),
+        "prefs" => out.extend(super::engine::show_preferences(pool, link).await?),
         "photos" => out.extend(photos_screen(pool, link, message_id, true).await?),
         "q" => out.push(menu_from(show_questionnaires(pool, link).await?, link, message_id)),
         "matches" => out.push(menu_from(show_matches(pool, link).await?, link, message_id)),
@@ -181,7 +178,7 @@ pub async fn callback(
             ];
             out.push(Reply::menu(link.chat_id, message_id, render::home_delete_confirm_text(loc), keyboard));
         }
-        _ => return Ok(vec![toast(cb_id, invalid(loc))]),
+        _ => return Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc)),
     }
     let _ = store;
     Ok(out)
@@ -199,10 +196,10 @@ pub async fn photo_callback(
 ) -> R {
     let loc = link.locale;
     let Some(photo_id) = rest.strip_prefix("del:") else {
-        return Ok(vec![toast(cb_id, invalid(loc))]);
+        return Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc));
     };
     if PhotoRepo::get(pool, &link.profile_id, photo_id).await.map_err(err)?.is_none() {
-        return Ok(vec![toast(cb_id, loc.pick("That photo is not yours.", "آن عکس مال شما نیست."))]);
+        return Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc));
     }
     match PhotoRepo::delete(pool, &link.profile_id, photo_id).await.map_err(err)? {
         Some(deleted) => {
@@ -214,6 +211,6 @@ pub async fn photo_callback(
             out.extend(photos_screen(pool, link, message_id, false).await?);
             Ok(out)
         }
-        None => Ok(vec![toast(cb_id, loc.pick("That photo is already gone.", "آن عکس دیگر وجود ندارد."))]),
+        None => Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc)),
     }
 }

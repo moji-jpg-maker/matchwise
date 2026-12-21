@@ -988,7 +988,9 @@ async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, repl
             } else {
                 log::warn!("dropped a candidate reply after repeated rate limits");
             }
-            return false;
+            if !matches!(reply, Reply::RelayText { .. } | Reply::RelayMedia { .. }) {
+                return false;
+            }
         }
     }
     match result {
@@ -1008,7 +1010,24 @@ async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, repl
                     touch(&ctx.status, |s| s.blocked_users += 1);
                 }
                 (_, Reply::Send { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
-                (_, Reply::RelayText { .. } | Reply::RelayMedia { .. }) => log::warn!("could not relay a chat message: {e}"),
+                (_, Reply::RelayText { sender, match_id, .. } | Reply::RelayMedia { sender, match_id, .. }) => {
+                    log::warn!("could not relay a chat message: {e}");
+                    let informed = repo::record_relay_failure(pool, sender, match_id, key).await;
+                    if let Err(error) = &informed {
+                        log::warn!("could not record a relay delivery failure: {error}");
+                    }
+                    let text = if informed.is_ok() {
+                        sender.locale.pick("Not delivered. Your matchmaker has been told.", "پیام ارسال نشد. مشاورتان در جریان قرار گرفت.")
+                    } else {
+                        sender.locale.pick("Not delivered. Contact your matchmaker for help.", "پیام ارسال نشد. برای کمک با مشاورتان تماس بگیرید.")
+                    };
+                    let keyboard = vec![vec![super::types::button(sender.locale.pick("Open chats", "باز کردن گفتگوها"), "talk:list")]];
+                    if api.send_message(sender.chat_id, text, Some(&keyboard)).await.is_err() {
+                        if let Some((update_id, index)) = key {
+                            let _ = repo::enqueue_reply_retry(pool, ctx.bot, update_id, index, sender.chat_id, text, Some(&keyboard)).await;
+                        }
+                    }
+                }
                 _ => {}
             }
             false

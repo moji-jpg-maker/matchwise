@@ -161,7 +161,7 @@ pub async fn set_notifications_by_chat(pool: &SqlitePool, chat_id: i64, enabled:
 
 // ------------------------------------------------------------------ links
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub profile_id: String,
     pub chat_id: i64,
@@ -611,8 +611,17 @@ pub(crate) fn delivery_error_category(error: Option<&str>) -> &'static str {
     }
 }
 
+pub(super) async fn record_relay_failure(pool: &SqlitePool, sender: &Link, match_id: &str, key: Option<(i64, usize)>) -> Result<(), sqlx::Error> {
+    let unique = key.map_or_else(|| uuid::Uuid::new_v4().to_string(), |(update, index)| format!("{update}:{index}"));
+    let now = now_str();
+    sqlx::query("INSERT INTO mm_activity (audience, profile_id, parameters, kind, dedupe_key, delivery_state, created_at, updated_at)
+        VALUES ('staff', ?, ?, 'delivery_failed', ?, 'failed', ?, ?) ON CONFLICT(dedupe_key) DO NOTHING")
+        .bind(&sender.profile_id).bind(serde_json::json!({"match_id": match_id}).to_string()).bind(format!("relay:{unique}")).bind(&now).bind(&now).execute(pool).await?;
+    Ok(())
+}
+
 pub(crate) async fn delivery_failures(pool: &SqlitePool) -> Result<Vec<(String, Option<String>, String, Option<String>)>, sqlx::Error> {
-    sqlx::query_as("SELECT COALESCE(o.kind, 'identity_notice'), a.profile_id, a.created_at, o.last_error
+    sqlx::query_as("SELECT COALESCE(o.kind, CASE WHEN a.dedupe_key LIKE 'relay:%' THEN 'chat_relay' ELSE 'identity_notice' END), a.profile_id, a.created_at, o.last_error
         FROM mm_activity a LEFT JOIN mm_outbox o ON a.dedupe_key = 'outbox:' || o.id || ':staff:failed'
         WHERE a.audience = 'staff' AND a.kind = 'delivery_failed' ORDER BY a.id DESC LIMIT 20")
         .fetch_all(pool).await
