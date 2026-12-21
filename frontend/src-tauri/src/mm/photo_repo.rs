@@ -37,7 +37,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 /// One stored profile photo, as the database knows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PhotoRow {
     pub id: String,
     pub profile_id: String,
@@ -185,6 +185,24 @@ fn from_row(r: &sqlx::sqlite::SqliteRow) -> PhotoRow {
     }
 }
 impl PhotoRepo {
+    pub(crate) async fn take_on(conn: &mut sqlx::SqliteConnection, profile: &str, id: &str) -> Result<Option<PhotoRow>, sqlx::Error> {
+        let row = sqlx::query(&format!("DELETE FROM mm_profile_photos WHERE profile_id=? AND id=? AND org_id=? RETURNING {COLS}"))
+            .bind(profile).bind(id).bind(ORG).fetch_optional(conn).await?;
+        Ok(row.as_ref().map(from_row))
+    }
+
+    pub(crate) async fn restore_on(conn: &mut sqlx::SqliteConnection, photo: &PhotoRow) -> Result<bool, sqlx::Error> {
+        let changed = sqlx::query("INSERT OR IGNORE INTO mm_profile_photos
+            (id,profile_id,org_id,stored_name,original_name,mime,size_bytes,sha256,position,source,status,telegram_file_id,download_attempts,ack_message_id,created_at)
+            VALUES (?,?,?,?,?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM mm_profile_photos WHERE profile_id=? AND position=?)
+            THEN (SELECT COALESCE(MAX(position),-1)+1 FROM mm_profile_photos WHERE profile_id=?) ELSE ? END,?,?,?,?,?,?)")
+            .bind(&photo.id).bind(&photo.profile_id).bind(ORG).bind(&photo.stored_name).bind(&photo.original_name)
+            .bind(&photo.mime).bind(photo.size_bytes).bind(&photo.sha256)
+            .bind(&photo.profile_id).bind(photo.position).bind(&photo.profile_id).bind(photo.position)
+            .bind(&photo.source).bind(&photo.status).bind(&photo.telegram_file_id).bind(photo.download_attempts)
+            .bind(photo.ack_message_id).bind(&photo.created_at).execute(conn).await?;
+        Ok(changed.rows_affected() == 1)
+    }
     pub async fn list(pool: &SqlitePool, profile_id: &str) -> Result<Vec<PhotoRow>, sqlx::Error> {
         let rows = sqlx::query(&format!(
             "SELECT {COLS} FROM mm_profile_photos WHERE profile_id = ? AND org_id = ? ORDER BY position, created_at"

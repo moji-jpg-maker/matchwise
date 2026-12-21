@@ -165,8 +165,7 @@ pub(crate) fn ask_field_opts(
         }
     };
     let wizard_nav = |kb: &mut Keyboard| {
-        kb.push(vec![button(render::back_button(loc), cb("back"))]);
-        kb.push(vec![button(render::exit_wizard_button(loc), cb("exit"))]);
+        kb.push(vec![button(render::back_button(loc), cb("back")), button(loc.pick("Skip", "رد کردن"), cb("skip")), button(render::exit_wizard_button(loc), cb("exit"))]);
     };
     match &def.kind {
         FieldKind::Choice(opts) => {

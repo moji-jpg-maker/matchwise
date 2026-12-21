@@ -27,7 +27,7 @@ pub async fn erase_profile(pool: &SqlitePool, store: &PhotoStore, profile_id: &s
             .map_err(err)?;
         // Conversation state is keyed by chat, not profile, so it is not reached by the profile cascade.
         for statement in [
-            "DELETE FROM mm_telegram_state WHERE chat_id = ?",
+            "DELETE FROM mm_telegram_state WHERE chat_id IN (?1,-?1)",
             "DELETE FROM mm_telegram_chat_targets WHERE chat_id = ?",
             "DELETE FROM mm_telegram_ended_targets WHERE chat_id = ?",
             "DELETE FROM mm_match_chat_deliveries WHERE chat_id = ?",

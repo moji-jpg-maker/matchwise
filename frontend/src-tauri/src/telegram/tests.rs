@@ -329,11 +329,21 @@ async fn preferences_can_be_added_listed_and_removed() {
 
     // number field: age at least 25, no upper limit
     press(&pool, 100, "pref:add").await;
+    let low = press(&pool, 100, "pref:f:age").await;
+    let cancel = first_keyboard(&low).unwrap().into_iter().flatten()
+        .find(|button| button.callback_data.starts_with("pref:cancel:")).unwrap().callback_data;
+    press(&pool, 100, &cancel).await;
+    assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
+    press(&pool, 100, "pref:add").await;
     press(&pool, 100, "pref:f:age").await;
-    assert!(texts(&say(&pool, 100, "banana").await).contains("send a number"));
-    say(&pool, 100, "25").await;
-    let r = say(&pool, 100, "skip").await;
+    assert!(texts(&say(&pool, 100, "banana").await).contains("Enter a number"));
+    let high = say(&pool, 100, "25").await;
+    let skip = first_keyboard(&high).unwrap().into_iter().flatten()
+        .find(|button| button.callback_data.starts_with("pref:skip:")).unwrap().callback_data;
+    let r = press(&pool, 100, &skip).await;
     assert!(first_keyboard(&r).is_some());
+    let repeated = press(&pool, 100, &skip).await;
+    assert_eq!(repeated.iter().filter(|reply| matches!(reply, Reply::AnswerCallback { .. })).count(), 1);
     let r = press(&pool, 100, "pref:s:preferred").await;
     assert!(texts(&r).contains("Age is at least 25 (preferred)"), "{}", texts(&r));
 
@@ -349,6 +359,10 @@ async fn preferences_can_be_added_listed_and_removed() {
     assert!(!texts(&r).contains("Smoking"));
     assert_eq!(MmRepository::get_preferences(&pool, "p1").await.unwrap().len(), 1);
     assert!(texts(&press(&pool, 100, &del).await).contains("preference question is no longer open"));
+    let undo = r.iter().filter_map(|reply| first_keyboard(std::slice::from_ref(reply)))
+        .flatten().flatten().find(|button| button.callback_data.starts_with("undo:")).unwrap().callback_data;
+    assert!(texts(&press(&pool, 100, &undo).await).contains("Preference restored"));
+    assert_eq!(MmRepository::get_preferences(&pool, "p1").await.unwrap()[0].id, prefs[0].id);
     // the matchmaker's engine reads exactly what the person entered
     assert!(matchmaking_core::validate_preference(&MmRepository::get_preferences(&pool, "p1").await.unwrap()[0], &MmRepository::registry(&pool).await.unwrap()).is_ok());
 }
@@ -441,6 +455,9 @@ async fn introduction_flow_both_say_yes() {
     }
     // a person may still change their mind before contact is exchanged: that ends the introduction, neutrally for the other
     let r = press(&pool, 100, &format!("intro:n:{m}")).await;
+    assert!(texts(&r).contains("Decline this introduction?"));
+    assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::BothInterested);
+    let r = press(&pool, 100, &format!("cf:d:{m}:both_interested")).await;
     assert!(texts(&r).contains("noted that you are not interested"));
     assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::Declined);
     let note = outbox(&pool, "pb").await.into_iter().find(|r| r.kind == "not_going_ahead").expect("neutral notice for the other person");
@@ -459,6 +476,8 @@ async fn a_decline_is_neutral_and_private() {
     let m = new_match(&pool, "pa", "pb").await;
     propose(&pool, &m).await;
     let r = press(&pool, 200, &format!("intro:n:{m}")).await;
+    assert!(texts(&r).contains("Decline this introduction?"));
+    let r = press(&pool, 200, &format!("cf:d:{m}:introduction_proposed")).await;
     assert!(texts(&r).contains("noted that you are not interested"));
     assert_eq!(MatchRepo::get(&pool, &m).await.unwrap().unwrap().status, MatchStatus::Declined);
     let a = outbox(&pool, "pa").await;
@@ -556,8 +575,10 @@ async fn free_text_reaches_the_matchmaker_and_settings_work() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
     link(&pool, "p1", 100).await;
-    let r = say(&pool, 100, "Can we talk on Friday?").await;
-    assert!(texts(&r).contains("passed your message to your matchmaker"));
+    let picker = say(&pool, 100, "Can we talk on Friday?").await;
+    assert!(texts(&picker).contains("Who should receive this message?"));
+    let r = press(&pool, 100, "talk:mm").await;
+    assert!(texts(&r).contains("Sent to your matchmaker"));
     assert_eq!(repo::unread_counts(&pool).await.unwrap().get("p1"), Some(&1));
     let msgs = repo::messages(&pool, "p1", 10).await.unwrap();
     assert_eq!(msgs[0].text, "Can we talk on Friday?");
@@ -592,7 +613,8 @@ async fn agent_inbound_reply_triggers_only_with_an_open_gate_and_a_built_step() 
     make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
     link(&pool, "p1", 100).await;
     // L0 keeps the message with the matchmaker and never queues it for the agent.
-    assert!(texts(&say(&pool, 100, "Hello there").await).contains("passed your message"));
+    press(&pool, 100, "talk:mm").await;
+    assert!(texts(&say(&pool, 100, "Hello there").await).contains("Sent to your matchmaker"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_agent_inbound")
             .fetch_one(&pool)
@@ -605,7 +627,7 @@ async fn agent_inbound_reply_triggers_only_with_an_open_gate_and_a_built_step() 
     AutonomyRepo::save_policy(&pool, &AutonomyPolicy::preset(Level::L2Supervised))
         .await
         .unwrap();
-    assert!(texts(&say(&pool, 100, "Can we talk Friday?").await).contains("passed your message"));
+    assert!(texts(&say(&pool, 100, "Can we talk Friday?").await).contains("Sent to your matchmaker"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mm_agent_inbound WHERE profile_id='p1'")
             .fetch_one(&pool)
@@ -1364,7 +1386,7 @@ async fn persian_input_and_sensitive_values() {
 
     press(&pool, 100, "pref:add").await;
     press(&pool, 100, "pref:f:age").await;
-    assert!(texts(&say(&pool, 100, "موز").await).contains("لطفاً یک عدد بفرستید"));
+    assert!(texts(&say(&pool, 100, "موز").await).contains("یک عدد، مثلاً ۳۰"));
     say(&pool, 100, "۲۵").await;
     let r = say(&pool, 100, "رد").await;
     assert!(first_keyboard(&r).is_some());
@@ -1767,6 +1789,7 @@ async fn agent_template_conversations_accept_with_buttons_or_decline_neutrally_i
                 &format!("intro:{}:{m}", if accept { "y" } else { "n" }),
             )
             .await;
+            if !accept { press(&pool, 200, &format!("cf:d:{m}:introduction_proposed")).await; }
             let row = MatchRepo::get(&pool, &m).await.unwrap().unwrap();
             if accept {
                 assert_eq!(row.status, MatchStatus::BothInterested);
@@ -1994,6 +2017,7 @@ async fn agent_follow_up_templates_deliver_and_buttons_preserve_candidate_author
                 &format!("intro:{}:{id}", if accept { "y" } else { "n" }),
             )
             .await;
+            if !accept { press(&pool, 200, &format!("cf:d:{id}:introduction_proposed")).await; }
             let m = MatchRepo::get(&pool, &id).await.unwrap().unwrap();
             if accept {
                 assert_eq!(m.status, MatchStatus::BothInterested);
@@ -2892,7 +2916,7 @@ async fn weak_or_ambiguous_identity_matches_go_to_review() {
         press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
         press(&pool, 100, "reg:consent:y").await;
         let replies = texts(&say(&pool, 100, input).await);
-        assert!(replies.contains("انتظار بررسی"), "{input}: {replies}");
+        assert!(replies.contains("درخواست شما را بررسی می‌کند"), "{input}: {replies}");
         assert!(!replies.contains("Private Name"));
         assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
         let review = super::registration::identity_reviews(&pool).await.unwrap().pop().unwrap();
@@ -2983,7 +3007,7 @@ async fn onboarding_checks_phone_and_private_answers_before_linking() {
         assert_eq!(repo::link_by_chat(&pool, chat).await.unwrap().is_some(), expected_link);
         if !expected_link {
             let rest = say(&pool, chat, "/start").await;
-            assert!(texts(&rest).contains("انتظار بررسی"));
+            assert!(texts(&rest).contains("درخواست شما را بررسی می‌کند"));
             let lock: String = sqlx::query_scalar("SELECT locked_until FROM mm_onboarding_sessions WHERE chat_id = ?")
                 .bind(chat).fetch_one(&pool).await.unwrap();
             assert!(lock > repo::now_str());
@@ -3045,7 +3069,7 @@ async fn registration_happy_path_activates_the_profile_and_queues_work() {
 
     let last = finish_registration(&pool, 100).await;
     let done = texts(&last);
-    assert!(done.contains("profile is complete"), "{done}");
+    assert!(done.contains("profile was saved"), "{done}");
 
     let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
         .bind(100)
@@ -3106,7 +3130,7 @@ async fn editing_mid_registration_activates_the_profile_and_queues_registration(
     }
     let last = confirm_review(&pool, 100).await;
     let done = texts(&last);
-    assert!(done.contains("profile is complete"), "{done}");
+    assert!(done.contains("profile was saved"), "{done}");
 
     let (state, completed): (String, Option<String>) = sqlx::query_as("SELECT state, completed_at FROM mm_registrations WHERE chat_id = ?")
         .bind(100)
@@ -3507,8 +3531,8 @@ async fn consent_sends_the_welcome_separately_then_the_first_question() {
     let kb = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"قبلی"), "{labels:?}");
-    assert!(labels.contains(&"بازگشت به صفحه اصلی"), "{labels:?}");
-    assert!(!labels.contains(&"رد کردن"), "{labels:?}");
+    assert!(labels.contains(&"توقف موقت"), "{labels:?}");
+    assert!(labels.contains(&"رد کردن"), "{labels:?}");
 }
 
 #[tokio::test]
@@ -3523,7 +3547,7 @@ async fn the_registration_challenge_uses_the_new_wording() {
             _ => None,
         })
         .collect();
-    assert_eq!(sends, vec!["برای اینکه مطمئن شویم شما آدمیزاد هستید و ربات نیستید، دکمه زیر را بزنید."]);
+    assert_eq!(sends, vec!["مرحله ۱ از ۳\nبرای اینکه مطمئن شویم شما آدمیزاد هستید و ربات نیستید، دکمه زیر را بزنید."]);
     assert!(!texts(&r).contains("یک انسان هستید"), "{}", texts(&r));
 }
 
@@ -3583,8 +3607,8 @@ async fn a_question_shows_only_its_label_and_navigation() {
     let kb = first_keyboard(&last).unwrap();
     let labels: Vec<&str> = kb.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"Back"), "{labels:?}");
-    assert!(labels.contains(&"Back to the main menu"), "{labels:?}");
-    assert!(!labels.contains(&"Skip"), "the generic skip is gone: {labels:?}");
+    assert!(labels.contains(&"Pause"), "{labels:?}");
+    assert!(labels.contains(&"Skip"), "{labels:?}");
     assert!(!labels.contains(&"None / not applicable"), "the N/A button is gone: {labels:?}");
 
     let r = say(&pool, 100, "None").await;
@@ -3621,7 +3645,7 @@ async fn sensitive_fields_show_no_note_and_the_phone_step_is_typed() {
     let keyboard = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"قبلی"), "{labels:?}");
-    assert!(labels.contains(&"بازگشت به صفحه اصلی"), "{labels:?}");
+    assert!(labels.contains(&"توقف موقت"), "{labels:?}");
 
     let r = say(&pool, 100, "not-a-phone").await;
     let text = texts(&r);
@@ -3655,14 +3679,14 @@ async fn exit_on_a_free_text_question_pauses_and_start_resumes_there() {
         .unwrap()
         .iter()
         .flatten()
-        .find(|b| b.text == "Back to the main menu")
+        .find(|b| b.text == "Pause")
         .unwrap()
         .callback_data
         .clone();
     let r = press(&pool, 100, &exit).await;
     assert!(texts(&r).contains("Send /start whenever you want to continue."), "{}", texts(&r));
     assert!(texts(&r).contains("What would you like to do?"), "the home menu follows: {}", texts(&r));
-    assert!(repo::get_state(&pool, 100).await.unwrap().is_none(), "the state is cleared");
+    assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["paused"], true);
     assert_eq!(registration_state(&pool, 100).await, "collecting", "the registration stays open");
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert!(stored.profile.get("health_notes").is_none(), "nothing is saved");
@@ -3672,7 +3696,7 @@ async fn exit_on_a_free_text_question_pauses_and_start_resumes_there() {
 }
 
 #[tokio::test]
-async fn exit_in_the_edit_flow_clears_the_state_without_saving() {
+async fn exit_in_the_edit_flow_preserves_the_question_without_saving() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[("full_name", txt("Sara"))]).await;
     link(&pool, "p1", 100).await;
@@ -3682,14 +3706,15 @@ async fn exit_in_the_edit_flow_clears_the_state_without_saving() {
         .unwrap()
         .iter()
         .flatten()
-        .find(|b| b.text == "Back to the main menu")
+        .find(|b| b.text == "Pause")
         .unwrap()
         .callback_data
         .clone();
     let r = press(&pool, 100, &exit).await;
     assert!(texts(&r).contains("Send /start whenever you want to continue."), "{}", texts(&r));
     assert!(texts(&r).contains("What would you like to do?"), "the home menu follows: {}", texts(&r));
-    assert!(repo::get_state(&pool, 100).await.unwrap().is_none());
+    assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["paused"], true);
+    assert!(texts(&say(&pool, 100, "/edit").await).contains("Question 1 of"));
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(p.profile.get("full_name"), Some(&txt("Sara")));
 }
@@ -3710,7 +3735,7 @@ async fn the_phone_question_is_a_plain_typed_question() {
 
     let keyboard = first_keyboard(&last).unwrap();
     let labels: Vec<&str> = keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
-    assert!(labels.contains(&"Back to the main menu"), "{labels:?}");
+    assert!(labels.contains(&"Pause"), "{labels:?}");
 
     let r = say(&pool, 100, "09123456789").await;
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
@@ -4022,8 +4047,8 @@ async fn a_partner_question_keeps_not_important_and_skip_all() {
     assert!(labels.contains(&"مهم نیست"), "{labels:?}");
     assert!(labels.contains(&"همه را رد کن"), "{labels:?}");
     assert!(labels.contains(&"قبلی"), "{labels:?}");
-    assert!(labels.contains(&"بازگشت به صفحه اصلی"), "{labels:?}");
-    assert!(!labels.contains(&"رد کردن"), "{labels:?}");
+    assert!(labels.contains(&"توقف موقت"), "{labels:?}");
+    assert!(labels.contains(&"رد کردن"), "{labels:?}");
 }
 
 #[tokio::test]
@@ -4048,14 +4073,14 @@ async fn review_gate_lists_display_labels_and_blocks_completion_until_confirmed(
     assert!(text.contains("زن"), "gender is shown with its Persian label: {text}");
     assert!(text.contains("هرگز ازدواج نکرده"), "marital status is shown with its Persian label: {text}");
     let kb = first_keyboard(&review).unwrap();
-    assert!(kb.iter().flatten().any(|b| b.callback_data.ends_with(":sec:0") || b.callback_data == "edit:sec:0"), "each section can be reopened");
+    assert!(kb.iter().flatten().any(|b| b.callback_data.ends_with(":sections")), "sections can be reopened");
     assert!(kb.iter().flatten().any(|b| b.callback_data.ends_with(":finish") || b.callback_data == "edit:finish"), "the confirm button gates completion");
     // The review is not completion: the profile stays a draft until the explicit confirm.
     assert_eq!(registration_state(&pool, 100).await, "collecting");
     assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "draft");
 
     let done = texts(&press(&pool, 100, "edit:finish").await);
-    assert!(done.contains("کامل") || done.contains("complete"), "{done}");
+    assert!(done.contains("ذخیره شد") || done.contains("was saved"), "{done}");
     assert_eq!(registration_state(&pool, 100).await, "complete");
     assert_eq!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().status, "active");
 }
@@ -4694,6 +4719,7 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
     };
     let (mine, mine_path) = add_photo("p1").await;
     let (theirs, _) = add_photo("p2").await;
+    link(&pool, "p2", 200).await;
 
     assert_reply_payloads(&press(&pool, 100, "home:photos").await);
     let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", theirs.id)), Some(&store)).await.unwrap();
@@ -4703,7 +4729,18 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
     let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", mine.id)), Some(&store)).await.unwrap();
     assert!(edited_menu(&r, 77));
     assert!(PhotoRepo::get(&pool, "p1", &mine.id).await.unwrap().is_none());
-    assert!(!mine_path.exists(), "the photo file is removed too");
+    assert!(mine_path.exists(), "the photo file survives during the Undo window");
+    let undo = r.iter().filter_map(|reply| first_keyboard(std::slice::from_ref(reply)))
+        .flatten().flatten().find(|button| button.callback_data.starts_with("undo:")).unwrap().callback_data;
+    assert!(texts(&press(&pool, 200, &undo).await).contains("no longer valid"));
+    assert!(texts(&press(&pool, 100, &undo).await).contains("Photo restored"));
+    assert!(PhotoRepo::get(&pool, "p1", &mine.id).await.unwrap().is_some());
+    assert!(texts(&press(&pool, 100, &undo).await).contains("no longer valid"));
+    press(&pool, 100, &format!("ph:del:{}", mine.id)).await;
+    sqlx::query("UPDATE mm_telegram_state SET state=json_set(state, '$[0].expires', 0) WHERE chat_id=-100")
+        .execute(&pool).await.unwrap();
+    super::flow_undo::sweep(&pool, &store).await.unwrap();
+    assert!(!mine_path.exists(), "the sweeper deletes the expired photo file");
 }
 
 #[tokio::test]
@@ -4723,6 +4760,13 @@ async fn an_assigned_questionnaire_push_carries_a_start_button_that_asks_the_fir
     let r = press(&pool, 100, &token).await;
     assert_reply_payloads(&r);
     assert!(texts(&r).contains("Question 1"), "{}", texts(&r));
+    let buttons = first_keyboard(&r).unwrap();
+    let pause = buttons.iter().flatten().find(|button| button.callback_data.starts_with("q:pause:")).unwrap();
+    let answer = buttons.iter().flatten().find(|button| button.callback_data.starts_with("q:a:")).unwrap();
+    assert!(texts(&press(&pool, 100, &pause.callback_data).await).contains("Questionnaire paused"));
+    press(&pool, 100, &answer.callback_data).await;
+    assert!(crate::questionnaires::repo::get_response(&pool, assigned.response.id).await.unwrap().unwrap().answers.is_empty());
+    assert!(texts(&press(&pool, 100, &token).await).contains("Question 1"));
 }
 
 #[tokio::test]
@@ -5174,6 +5218,10 @@ async fn paid_introduction_chat_relays_and_releases_only_after_both_payments() {
     }
     assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::BothInterested);
     assert!(match_chat::is_open(&pool, &id).await.unwrap());
+    let unaddressed = say(&pool, 100, "Choose the recipient").await;
+    assert!(texts(&unaddressed).contains("Who should receive this message?"));
+    assert!(!unaddressed.iter().any(|reply| matches!(reply, Reply::RelayText { .. })));
+    press(&pool, 100, "talk:mm").await;
     for (sender, recipient) in [(100, 200), (200, 100)] {
         press(&pool, sender, &format!("chat:{id}")).await;
         let replies = say(&pool, sender, "سلام <دوست>").await;
@@ -5235,6 +5283,8 @@ async fn declining_an_open_chat_ends_the_relay() {
         if chat == 200 { press(&pool, chat, &format!("chat:{id}")).await; }
     }
     press(&pool, 100, &format!("outcome:no:{id}")).await;
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::BothInterested);
+    press(&pool, 100, &format!("cf:s:{id}:both_interested")).await;
     assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::Declined);
     assert!(matches!(&say(&pool, 200, "سلام").await[..], [Reply::Send { chat_id: 200, .. }]));
     assert!(outbox(&pool, "pb").await.iter().any(|notice| notice.kind == "not_going_ahead"));
@@ -5258,6 +5308,7 @@ async fn chat_picker_routes_pending_messages_and_replies_to_deliveries() {
     assert!(picker.iter().flatten().any(|button| button.callback_data == "home:menu"));
     assert!(matches!(press(&pool, 100, &format!("talk:{first}")).await.last(), Some(Reply::RelayText { chat_id: 200, .. })));
     let api = ScriptApi::default();
+    press(&pool, 300, &format!("talk:{second}")).await;
     let relayed = say(&pool, 300, "سلام خوبی").await;
     assert!(matches!(&relayed[..], [Reply::RelayText { chat_id: 100, .. }]));
     assert!(super::worker::deliver_reply(&pool, &api, &relayed[0], &ctx(900)).await);

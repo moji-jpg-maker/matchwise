@@ -46,6 +46,10 @@ async fn chats(pool: &SqlitePool, link: &repo::Link) -> Result<Vec<(String, Stri
         .fetch_all(pool).await.map_err(err)
 }
 
+pub(super) async fn has_chats(pool: &SqlitePool, link: &repo::Link) -> Result<bool, String> {
+    Ok(!chats(pool, link).await?.is_empty())
+}
+
 pub(crate) async fn label(pool: &SqlitePool, profile: &str, loc: Locale) -> Result<String, String> {
     let fallback = matchmaking_core::anonymous_name(loc);
     let Some(profile) = MmRepository::get_profile(pool, profile).await.map_err(err)? else { return Ok(fallback.into()) };
@@ -122,11 +126,10 @@ pub(crate) async fn route(pool: &SqlitePool, link: &repo::Link, message: &Messag
     let ended: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_telegram_ended_targets WHERE chat_id=?)")
         .bind(link.chat_id).fetch_one(pool).await.map_err(err)?;
     if ended { return choose_later(pool, link, message, true).await.map(Some); }
-    match chats(pool, link).await?.as_slice() {
-        [] => Ok(None),
-        [(id, _, _)] => match_chat::relay(pool, link, message, id).await.map(Some),
-        _ => choose_later(pool, link, message, false).await.map(Some),
+    if message.text.as_deref().is_some_and(|text| !text.trim().is_empty()) || has_chats(pool, link).await? {
+        return choose_later(pool, link, message, false).await.map(Some);
     }
+    Ok(None)
 }
 
 pub(crate) async fn switch(pool: &SqlitePool, link: &repo::Link, choice: &str) -> Replies {
@@ -143,10 +146,14 @@ pub(crate) async fn switch(pool: &SqlitePool, link: &repo::Link, choice: &str) -
     let pending = target(pool, link.chat_id).await?.and_then(|row| row.1)
         .map(|json| serde_json::from_str::<Message>(&json)).transpose().map_err(err)?;
     let name = render::esc(&name);
-    let mut replies = vec![Reply::text(link.chat_id, match loc {
+    let mut actions = vec![button(loc.pick("Switch chat", "تغییر گفتگو"), "talk:list")];
+    if id.is_some() {
+        actions.push(button(loc.pick("Message my matchmaker", "پیام به مشاورم"), "talk:mm"));
+    }
+    let mut replies = vec![Reply::with_keyboard(link.chat_id, match loc {
         Locale::En => format!("You’re now chatting with {name}."),
         Locale::Fa => format!("اکنون با {name} گفتگو می‌کنید."),
-    })];
+    }, vec![actions])];
     if let (Some(message), Some(id)) = (&pending, id) {
         replies.extend(match_chat::relay(pool, link, message, id).await?);
         return Ok(replies);

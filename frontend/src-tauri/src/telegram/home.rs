@@ -266,23 +266,18 @@ pub async fn photo_callback(
     cb_id: &str,
     rest: &str,
     message_id: Option<i64>,
-    store: Option<&PhotoStore>,
+    _store: Option<&PhotoStore>,
 ) -> R {
     let loc = link.locale;
     let Some(photo_id) = rest.strip_prefix("del:") else {
         return Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc));
     };
-    if PhotoRepo::get(pool, &link.profile_id, photo_id).await.map_err(err)?.is_none() {
-        return Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc));
-    }
-    match PhotoRepo::delete(pool, &link.profile_id, photo_id).await.map_err(err)? {
-        Some(deleted) => {
-            if let (Some(store), Some(name)) = (store, deleted.stored_name.as_deref()) {
-                let _ = store.remove(&link.profile_id, name);
-            }
+    match super::flow_undo::remove_photo(pool, link, photo_id).await? {
+        Some(token) => {
             MmRepository::audit_as(pool, Actor::Candidate, "telegram_photo_removed", "profile", &link.profile_id, None).await;
             let mut out = vec![done(cb_id)];
             out.extend(photos_screen(pool, link, message_id, false, 0).await?);
+            out.push(super::flow_undo::receipt(link, loc.pick("Photo removed.", "عکس حذف شد."), &token));
             Ok(out)
         }
         None => Ok(stale_reply(link.chat_id, message_id, cb_id, render::StaleKind::Button, loc)),

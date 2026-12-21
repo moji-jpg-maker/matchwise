@@ -22,6 +22,7 @@ pub(super) enum Callback<'a> {
     Registration(&'a str),
     Settings(&'a str),
     Unlink(&'a str),
+    Undo(&'a str),
     Confirm(Confirmation<'a>),
 }
 
@@ -86,7 +87,7 @@ fn language(value: &str) -> Option<Locale> {
 fn edit(rest: &str) -> bool {
     let rest = rest.split_once(':').filter(|(revision, _)| hex(revision, 32)).map_or(rest, |(_, rest)| rest);
     match rest.split_once(':') {
-        None => matches!(rest, "exit" | "finish" | "back" | "next" | "skipsec" | "skip" | "na" | "done"),
+        None => matches!(rest, "exit" | "finish" | "sections" | "back" | "next" | "skipsec" | "skip" | "na" | "done"),
         Some(("f", key)) => segment(key),
         Some(("sec" | "c" | "m", value)) => index(value),
         Some(("b" | "childmore", value)) => matches!(value, "0" | "1"),
@@ -116,10 +117,12 @@ impl<'a> Callback<'a> {
             ("ph", ["del", id]) if segment(id) => Self::Photo(rest),
             ("pref", ["add" | "done"] | ["b", "0" | "1"] | ["s", "required" | "deal_breaker" | "preferred" | "flexible"]) => Self::Preference(rest),
             ("pref", ["del" | "f", id]) if segment(id) => Self::Preference(rest),
+            ("pref", ["skip" | "cancel", "lo" | "hi", token]) if hex(token, 32) => Self::Preference(rest),
+            ("undo", [token]) if hex(token, 32) => Self::Undo(token),
             ("pref", ["m", value]) if index(value) => Self::Preference(rest),
-            ("q", ["start", id]) if id.parse::<i64>().is_ok_and(|id| id > 0) => Self::Questionnaire(rest),
+            ("q", ["start" | "pause", id]) if id.parse::<i64>().is_ok_and(|id| id > 0) => Self::Questionnaire(rest),
             ("q", ["a", id, item, value]) if id.parse::<i64>().is_ok_and(|id| id > 0) && index(item) && value.parse::<i32>().is_ok() => Self::Questionnaire(rest),
-            ("reg", ["start"] | ["phone", "skip"] | ["consent" | "city", "y" | "n"] | ["likehome"] | ["photo", "done"] | ["date", "none"] | ["prov", "raw"]) => Self::Registration(rest),
+            ("reg", ["start" | "cancel"] | ["phone", "skip"] | ["consent" | "city", "y" | "n"] | ["likehome"] | ["photo", "done"] | ["date", "none"] | ["prov", "raw"]) => Self::Registration(rest),
             ("reg", ["date" | "prov", value]) if index(value) => Self::Registration(rest),
             ("reg", ["human", value]) if hex(value, 32) => Self::Registration(rest),
             ("reg", ["lang", code]) if language(code).is_some() => Self::Registration(rest),

@@ -189,6 +189,9 @@ pub async fn flush_outbox(pool: &SqlitePool, api: &dyn TelegramApi, store: &Phot
 pub async fn flush_outbox_bot(pool: &SqlitePool, bot: repo::Bot, api: &dyn TelegramApi, store: &PhotoStore) -> Result<FlushStats, String> {
     let mut stats = FlushStats::default();
     if bot == repo::Bot::Candidate {
+        if let Err(error) = super::flow_undo::sweep(pool, store).await {
+            log::warn!("Could not sweep candidate Undo records: {error}");
+        }
         flush_onboarding_notices(pool, api, &mut stats).await?;
         if stats.rate_limited > 0 {
             return Ok(stats);

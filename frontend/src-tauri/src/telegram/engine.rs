@@ -43,7 +43,7 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 }
 
 const MAX_TEXT_CHARS: usize = 2000;
-const MAX_PREFERENCES: usize = 100;
+pub(super) const MAX_PREFERENCES: usize = 100;
 
 pub async fn handle_update(pool: &SqlitePool, update: Update) -> R {
     handle_update_with_store(pool, update, None).await.map_err(|error| error.detail().to_owned())
@@ -140,7 +140,7 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     let mut state = None;
     if let Some(link) = link {
         state = repo::get_state(pool, chat_id).await.map_err(err)?
-            .filter(|state| state["flow"] != "onboarding_locale");
+            .filter(|state| state["flow"] != "onboarding_locale" && state["paused"] != true);
         if let Some(legacy) = state.as_ref().filter(|state| state["flow"] == "match_chat") {
             super::chat_targets::migrate(pool, link, legacy).await?;
             state = None;
@@ -157,8 +157,16 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
                 return super::match_chat::relay(pool, link, &msg, &id).await;
             }
             if !registering && state.is_none() {
-                if let Some(replies) = super::chat_targets::route(pool, link, &msg).await? {
-                    return Ok(replies);
+                let is_template = if let Some(text) = msg.text.as_deref().filter(|text| text.lines().count() >= 10) {
+                    let registry = MmRepository::registry(pool).await.map_err(err)?;
+                    matchmaking_core::candidate_template_match(&registry, text).matched >= 10
+                } else {
+                    false
+                };
+                if !is_template {
+                    if let Some(replies) = super::chat_targets::route(pool, link, &msg).await? {
+                        return Ok(replies);
+                    }
                 }
             }
         }
@@ -225,6 +233,10 @@ async fn ordinary_message(pool: &SqlitePool, msg: Message, existing: Option<Link
     }
     match existing {
         None => {
+            if parse_command(text).is_some_and(|(cmd, _)| cmd == "cancel")
+                && super::registration::cancel_ownership(pool, chat_id).await? {
+                return Ok(vec![Reply::text(chat_id, loc.pick("Identity check canceled. Send /start to begin again.", "بررسی هویت لغو شد. برای شروع دوباره بفرستید:\n/start"))]);
+            }
             let loc = if parse_command(text).is_some_and(|(cmd, arg)| matches!(cmd.as_str(), "start" | "menu") && arg.is_empty()) {
                 super::registration::onboarding_locale(pool, chat_id, from.language_code.as_deref()).await?
             } else { loc };
@@ -473,7 +485,8 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     if let Some((cmd, arg)) = parse_command(text) {
         // `/start` mid-registration must not wipe the wizard: it resumes it instead.
         let resuming = matches!(cmd.as_str(), "start" | "menu") && super::registration::active(pool, chat_id).await.map_err(err)?;
-        if !matches!(cmd.as_str(), "cancel" | "template") && !resuming {
+        if !matches!(cmd.as_str(), "cancel" | "template" | "edit") && !resuming
+            && !repo::get_state(pool, chat_id).await.map_err(err)?.is_some_and(|state| state["paused"] == true) {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
         }
         return command(pool, link, &cmd, &arg).await;
@@ -493,7 +506,7 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
             )), Reply::text(chat_id, render::profile_template_text())]);
         }
     }
-    if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? {
+    if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|state| state["paused"] != true) {
         return flow_text(pool, link, state, text).await;
     }
     // Free text: it goes to the matchmaker.
@@ -503,7 +516,13 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     if let Err(e) = crate::agent::note_inbound(pool, &link.profile_id, text).await {
         log::warn!("could not queue an inbound reply for the assistant: {e}");
     }
-    Ok(vec![Reply::text(chat_id, link.locale.pick("Thank you. I have passed your message to your matchmaker.", "ممنون. پیام شما را به مشاورتان رساندم."))])
+    let text = link.locale.pick("Sent to your matchmaker", "برای مشاورتان ارسال شد");
+    let reply = if super::chat_targets::has_chats(pool, link).await.unwrap_or(false) {
+        Reply::with_keyboard(chat_id, text, vec![vec![button(link.locale.pick("Switch chat", "تغییر گفتگو"), "talk:list")]])
+    } else {
+        Reply::text(chat_id, text)
+    };
+    Ok(vec![reply])
 }
 
 async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
@@ -513,6 +532,8 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "start" => {
             let mut replies = if super::registration::active(pool, chat_id).await.map_err(err)? {
                 super::registration::resume(pool, link).await?
+            } else if repo::get_state(pool, chat_id).await.map_err(err)?.is_some_and(|state| state["paused"] == true) {
+                start_edit(pool, link).await?
             } else {
                 super::home::open(pool, link, None).await?
             };
@@ -776,7 +797,7 @@ pub(super) async fn show_questionnaires(pool: &SqlitePool, link: &Link, requeste
 
 /// The next unanswered question as a message with one button per scale point.
 async fn ask_question(pool: &SqlitePool, chat_id: i64, loc: Locale, r: &qrepo::ResponseRow) -> R {
-    let inst = qservice::instrument_for(pool, r).await?;
+    let inst = qservice::instrument_for_locale(pool, r, loc).await?;
     let Some((idx, item)) = matchmaking_core::next_item(&inst, &r.answers) else {
         return Ok(vec![Reply::text(chat_id, loc.pick("You have answered every question. Thank you!", "به همه پرسش‌ها پاسخ دادید. ممنون!"))]);
     };
@@ -785,11 +806,23 @@ async fn ask_question(pool: &SqlitePool, chat_id: i64, loc: Locale, r: &qrepo::R
         Locale::Fa => format!("پرسش {} از {}", num(loc, idx + 1), num(loc, inst.items.len())),
     };
     let mut text = format!("<b>{}</b>\n{}\n\n{}\n\n", render::user_text(loc, &inst.name), position, render::user_text(loc, &item.text));
-    for (n, label) in inst.scale.labels.iter().enumerate() {
-        text.push_str(&format!("{} = {}\n", num(loc, inst.scale.min + n as i32), render::user_text(loc, label)));
+    let count = i64::from(inst.scale.max) - i64::from(inst.scale.min) + 1;
+    let labeled = (1..=5).contains(&count) && inst.scale.labels.len() == count as usize
+        && inst.scale.labels.iter().all(|label| !label.trim().is_empty() && label.chars().count() <= 24);
+    if !labeled {
+        for (index, label) in inst.scale.labels.iter().enumerate() {
+            text.push_str(&format!("{} = {}\n", num(loc, inst.scale.min + index as i32), render::user_text(loc, label)));
+        }
     }
-    let buttons: Vec<InlineButton> = (inst.scale.min..=inst.scale.max).map(|v| button(num(loc, v), format!("q:a:{}:{}:{}", r.id, idx, v))).collect();
-    Ok(vec![Reply::with_keyboard(chat_id, text, vec![buttons, super::home::navigation(loc, "home:q")])])
+    let buttons: Vec<InlineButton> = (inst.scale.min..=inst.scale.max).enumerate().map(|(index, value)| {
+        let number = num(loc, value);
+        let label = if labeled { format!("{number} · {}", inst.scale.labels[index]) } else { number };
+        button(label, format!("q:a:{}:{}:{}", r.id, idx, value))
+    }).collect();
+    let mut keyboard = if labeled { rows(buttons, 1) } else { vec![buttons] };
+    keyboard.push(vec![button(loc.pick("Pause", "توقف موقت"), format!("q:pause:{}", r.id))]);
+    keyboard.push(super::home::navigation(loc, "home:q"));
+    Ok(vec![Reply::with_keyboard(chat_id, text, keyboard)])
 }
 
 async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, message_id: Option<i64>) -> R {
@@ -803,12 +836,25 @@ async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, res
         return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Questionnaire, loc));
     };
     match kind {
+        "pause" => {
+            let changed = sqlx::query("UPDATE mm_questionnaire_responses SET status='paused' WHERE id=? AND profile_id=? AND status NOT IN ('complete','paused')")
+                .bind(id).bind(&link.profile_id).execute(pool).await.map_err(err)?;
+            if changed.rows_affected() != 1 { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Questionnaire, loc)); }
+            Ok(vec![done(cb_id), Reply::menu(chat_id, message_id,
+                loc.pick("Questionnaire paused. Resume it from Questionnaires.", "پرسشنامه متوقف شد. از بخش پرسشنامه‌ها ادامه دهید."),
+                vec![vec![button(loc.pick("Back to menu", "بازگشت به منو"), "home:menu")]])])
+        }
         "start" => {
+            if r.status == "paused" {
+                sqlx::query("UPDATE mm_questionnaire_responses SET status=CASE WHEN started_at IS NULL THEN 'assigned' ELSE 'in_progress' END WHERE id=? AND profile_id=? AND status='paused'")
+                    .bind(id).bind(&link.profile_id).execute(pool).await.map_err(err)?;
+            }
             let mut out = vec![done(cb_id)];
             out.extend(super::home::menu_from(ask_question(pool, chat_id, loc, &r).await?, link, message_id));
             Ok(out)
         }
         "a" => {
+            if r.status == "paused" { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Questionnaire, loc)); }
             let (Some(idx), Some(val)) = (parts.next().and_then(|v| v.parse::<usize>().ok()), parts.next().and_then(|v| v.parse::<i32>().ok())) else {
                 return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Questionnaire, loc));
             };
@@ -837,7 +883,7 @@ async fn questionnaire_callback(pool: &SqlitePool, link: &Link, cb_id: &str, res
                         "Thank you, you have finished this questionnaire. Your matchmaker will go through the results with you.",
                         "ممنون، این پرسشنامه را تمام کردید. مشاورتان نتایج را همراه شما مرور می‌کند.",
                     ),
-                    vec![super::home::navigation(loc, "home:q")],
+                    vec![vec![button(loc.pick("Back to menu", "بازگشت به منو"), "home:menu")]],
                 ));
             } else {
                 let fresh = qrepo::get_response(pool, id).await.map_err(err)?.ok_or("Response not found")?;
@@ -884,6 +930,7 @@ fn child_state(
         "sections": sections,
         "queue": queue,
         "current": "children",
+        "rev": uuid::Uuid::new_v4().simple().to_string(),
         "child": {
             "rows": serde_json::to_value(rows).unwrap_or(Json::Null),
             "row": row,
@@ -926,14 +973,34 @@ pub(super) fn resume_child_editor(link: &Link, registry: &FieldRegistry, state: 
     let row = child["row"].as_u64()? as usize;
     let sub = child["sub"].as_u64()? as usize;
     let count = child["count"].as_u64()? as usize;
-    if row >= child["rows"].as_array()?.len() {
-        return Some(Reply::with_keyboard(link.chat_id, link.locale.pick("Add another child?", "فرزند دیگری هم هست؟"),
-            vec![vec![button(link.locale.pick("Yes, add another", "بله، یکی دیگر"), "edit:childmore:1"),
-                button(link.locale.pick("No, that is all", "نه، همین‌هاست"), "edit:childmore:0")]]));
-    }
     let parent = registry.get("children")?;
     let FieldKind::Records(fields) = &parent.kind else { return None };
-    Some(ask_child_field(link.chat_id, link.locale, parent, fields.get(sub)?, row, count))
+    let mut reply = if row >= child["rows"].as_array()?.len() {
+        Reply::with_keyboard(link.chat_id, link.locale.pick("Add another child?", "فرزند دیگری هم هست؟"),
+            vec![vec![button(link.locale.pick("Yes, add another", "بله، یکی دیگر"), "edit:childmore:1"),
+                button(link.locale.pick("No, that is all", "نه، همین‌هاست"), "edit:childmore:0")]])
+    } else {
+        ask_child_field(link.chat_id, link.locale, parent, fields.get(sub)?, row, count)
+    };
+    if let Reply::Send { text, keyboard, .. } = &mut reply {
+        let loc = link.locale;
+        let position = if row >= child["rows"].as_array()?.len() { String::new() } else {
+            format!(" · {} {} {} {}", loc.pick("Question", "پرسش"), num(loc, sub + 1), loc.pick("of", "از"), num(loc, fields.len()))
+        };
+        let section = state["section"].as_u64().map(|value| value as usize).unwrap_or_else(|| super::registration::section_of("children"));
+        *text = format!("<b>{}</b>{position}\n{text}", render::esc(render::section_title(loc, section)));
+        let keyboard = keyboard.get_or_insert_with(Vec::new);
+        keyboard.retain(|buttons| !buttons.iter().any(|button| button.callback_data == "edit:exit"));
+        keyboard.push(vec![button(render::back_button(loc), "edit:back"), button(loc.pick("Skip", "رد کردن"), "edit:skip"), button(render::exit_wizard_button(loc), "edit:exit")]);
+        if let Some(revision) = state["rev"].as_str() {
+            for action in keyboard.iter_mut().flatten() {
+                if let Some(data) = action.callback_data.strip_prefix("edit:") {
+                    action.callback_data = format!("edit:{revision}:{data}");
+                }
+            }
+        }
+    }
+    Some(reply)
 }
 
 async fn start_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, queue: Vec<String>) -> R {
@@ -953,8 +1020,9 @@ async fn start_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry,
     let prev = repo::get_state(pool, link.chat_id).await.map_err(err)?;
     let section = prev.as_ref().and_then(|s| s.get("section")).cloned().unwrap_or(json!(0));
     let sections = prev.as_ref().and_then(|s| s.get("sections")).cloned().unwrap_or(Json::Null);
-    repo::set_state(pool, link.chat_id, &child_state(flow, queue, &rows, row, 0, count, section, sections)).await.map_err(err)?;
-    Ok(vec![ask_child_field(link.chat_id, link.locale, &def, &subs[0], row, count)])
+    let state = child_state(flow, queue, &rows, row, 0, count, section, sections);
+    repo::set_state(pool, link.chat_id, &state).await.map_err(err)?;
+    Ok(resume_child_editor(link, reg, &state).into_iter().collect())
 }
 
 /// Record one child sub-field value, then ask the next sub-field or finish the editor.
@@ -971,6 +1039,7 @@ async fn apply_child_value(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, 
     }
     let mut next_row = row;
     let mut next_sub = sub + 1;
+    st["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
     if next_sub >= subs.len() {
         next_row += 1;
         next_sub = 0;
@@ -982,20 +1051,13 @@ async fn apply_child_value(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, 
         st["child"]["sub"] = json!(0);
         st["child"]["count"] = json!(next_row + 1);
         repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
-        return Ok(vec![Reply::with_keyboard(
-            link.chat_id,
-            link.locale.pick("Add another child?", "فرزند دیگری هم هست؟"),
-            vec![vec![
-                button(link.locale.pick("Yes, add another", "بله، یکی دیگر"), "edit:childmore:1"),
-                button(link.locale.pick("No, that is all", "نه، همین‌هاست"), "edit:childmore:0"),
-            ]],
-        )]);
+        return Ok(resume_child_editor(link, reg, &st).into_iter().collect());
     }
     st["child"]["rows"] = serde_json::to_value(&rows).unwrap_or(Json::Null);
     st["child"]["row"] = json!(next_row);
     st["child"]["sub"] = json!(next_sub);
     repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
-    Ok(vec![ask_child_field(link.chat_id, link.locale, &def, &subs[next_sub], next_row, count)])
+    Ok(resume_child_editor(link, reg, &st).into_iter().collect())
 }
 
 /// Save all collected child rows atomically and continue the queue.
@@ -1055,11 +1117,11 @@ async fn child_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
     let def = reg.get("children").cloned().ok_or("children field missing")?;
     let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
     let sub = st["child"]["sub"].as_u64().unwrap_or(0) as usize;
-    let row = st["child"]["row"].as_u64().unwrap_or(0) as usize;
-    let count = st["child"]["count"].as_u64().unwrap_or(0) as usize;
     let Some(sd) = subs.get(sub) else { return Ok(vec![]) };
     let Some(value) = parse_typed(sd, text) else {
-        return Ok(vec![Reply::text(link.chat_id, link.locale.pick("I could not read that.", "نتوانستم این را بخوانم.")), ask_child_field(link.chat_id, link.locale, &def, sd, row, count)]);
+        let mut replies = vec![Reply::text(link.chat_id, super::registration::invalid_answer(sd, link.locale))];
+        replies.extend(resume_child_editor(link, &reg, &st));
+        return Ok(replies);
     };
     apply_child_value(pool, link, &reg, st, value).await
 }
@@ -1079,8 +1141,9 @@ async fn child_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str,
             st["child"]["row"] = json!(row);
             st["child"]["sub"] = json!(0);
             st["child"]["count"] = json!(row + 1);
+            st["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
             repo::set_state(pool, link.chat_id, &st).await.map_err(err)?;
-            out.push(ask_child_field(link.chat_id, link.locale, &def, &subs[0], row, row + 1));
+            out.extend(resume_child_editor(link, &reg, &st));
             return Ok(out);
         }
         return finish_child_editor(pool, link, &reg, st, rows).await;
@@ -1114,6 +1177,9 @@ pub(super) async fn maybe_start_children(pool: &SqlitePool, link: &Link, reg: &F
 
 pub(super) async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
+    if let Some(state) = repo::get_state(pool, link.chat_id).await.map_err(err)?.filter(|state| state["paused"] == true) {
+        return super::registration::resume_paused(pool, link, &reg, state).await;
+    }
     let p = load_profile(pool, &link.profile_id).await?;
     // A registration in progress keeps its guided wizard; anything else gets the six-section picker.
     if p.status == "draft" && super::registration::collecting(pool, link.chat_id).await.map_err(err)? {
@@ -1134,10 +1200,6 @@ pub(super) async fn start_edit(pool: &SqlitePool, link: &Link) -> R {
     let mut out = vec![intro];
     out.extend(super::registration::section_menu(pool, link, &reg, vec![]).await?);
     Ok(out)
-}
-
-pub(super) fn ask_field(chat_id: i64, loc: Locale, def: &FieldDef, selected: &[String]) -> Reply {
-    ask_field_opts(chat_id, loc, def, selected, true, None, false, None)
 }
 
 /// The question message. `wizard` adds the «قبلی»/exit navigation row; `note` is an optional line shown above the
@@ -1268,17 +1330,20 @@ async fn flow_text(pool: &SqlitePool, link: &Link, st: Json, text: &str) -> R {
             let def = reg.get(&key).ok_or("field missing")?.clone();
             let Some(value) = parse_typed(&def, text) else {
                 let message = if key == "date_of_birth" {
-                    render::date_invalid_text(loc)
+                    render::date_invalid_text(loc).to_string()
                 } else if key == "phone" {
-                    render::phone_invalid_text(loc)
+                    render::phone_invalid_text(loc).to_string()
                 } else {
-                    loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string()
+                    super::registration::invalid_answer(&def, loc)
                 };
-                return Ok(vec![Reply::text(chat_id, message), ask_field_opts(chat_id, loc, &def, &state_list(&st, "multi"), true, None, false, None)]);
+                return super::registration::reprompt_invalid(pool, link, &reg, &st, &def, message).await;
             };
             let actor = edit_actor(pool, chat_id).await?;
             match save_answer_as(pool, link, &reg, &key, value, actor, Some(text.to_string())).await? {
-                SaveOutcome::Invalid(msg) => Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&msg))), ask_field_opts(chat_id, loc, &def, &[], true, None, false, None)]),
+                SaveOutcome::Invalid(msg) => {
+                    let message = format!("{} {}", render::esc(&msg), super::registration::invalid_answer(&def, loc));
+                    super::registration::reprompt_invalid(pool, link, &reg, &st, &def, message).await
+                }
                 SaveOutcome::Refused(msg) => advance_edit(pool, link, &reg, &st, vec![Reply::text(chat_id, msg)]).await,
                 SaveOutcome::Saved => advance_edit(pool, link, &reg, &st, vec![]).await,
             }
@@ -1411,7 +1476,7 @@ async fn finish_preference(pool: &SqlitePool, link: &Link, st: &Json, strength: 
     let mut prefs = MmRepository::get_preferences(pool, &link.profile_id).await.map_err(err)?;
     if prefs.len() >= MAX_PREFERENCES {
         repo::clear_state(pool, chat_id).await.map_err(err)?;
-        return Ok(vec![Reply::text(chat_id, loc.pick("You already have the maximum number of preferences.", "شما به حداکثر تعداد ترجیح‌ها رسیده‌اید."))]);
+        return Ok(vec![preference_limit(link)]);
     }
     let described = describe_preference_for(&pref, &reg, loc);
     prefs.push(pref);
@@ -1419,6 +1484,22 @@ async fn finish_preference(pool: &SqlitePool, link: &Link, st: &Json, strength: 
     MmRepository::audit(pool, "update_preferences", "profile", &link.profile_id, Some(&format!("{} items", prefs.len()))).await;
     repo::clear_state(pool, chat_id).await.map_err(err)?;
     Ok(vec![Reply::text(chat_id, format!("{} {}\n{}", loc.pick("Added:", "اضافه شد:"), render::user_text(loc, &described), loc.pick("Send /preferences to review.", "برای مرور /preferences را بفرستید.")))])
+}
+
+fn preference_limit(link: &Link) -> Reply {
+    let loc = link.locale;
+    Reply::with_keyboard(link.chat_id, loc.pick("You have 100 preferences. Remove one to add another.", "۱۰۰ ترجیح دارید. برای افزودن ترجیح جدید، یکی را حذف کنید."),
+        vec![vec![button(loc.pick("Manage preferences", "مدیریت ترجیح‌ها"), "home:prefs")]])
+}
+
+fn preference_number(link: &Link, state: &Json, text: impl Into<String>) -> Reply {
+    let loc = link.locale;
+    let step = state["step"].as_str().unwrap_or("lo");
+    let rev = state["rev"].as_str().unwrap_or_default();
+    Reply::with_keyboard(link.chat_id, text, vec![vec![
+        button(loc.pick("Skip", "رد کردن"), format!("pref:skip:{step}:{rev}")),
+        button(loc.pick("Cancel", "لغو"), format!("pref:cancel:{step}:{rev}")),
+    ]])
 }
 
 async fn pref_text(pool: &SqlitePool, link: &Link, mut st: Json, text: &str) -> R {
@@ -1431,13 +1512,18 @@ async fn pref_text(pool: &SqlitePool, link: &Link, mut st: Json, text: &str) -> 
     let t = text.trim();
     let value = if is_skip_word(t) { Some(Json::Null) } else { parse_number(t).filter(|n| n.is_finite()).map(|n| json!(n)) };
     let Some(value) = value else {
-        return Ok(vec![Reply::text(chat_id, loc.pick("Please send a number, or the word skip.", "لطفاً یک عدد بفرستید یا بنویسید «رد»."))]);
+        if st["rev"].is_null() {
+            st["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
+            repo::set_state(pool, chat_id, &st).await.map_err(err)?;
+        }
+        return Ok(vec![preference_number(link, &st, loc.pick("Enter a number, for example 30, or select Skip.", "یک عدد، مثلاً ۳۰، وارد کنید یا رد کردن را بزنید."))]);
     };
     st[&step] = value;
     if step == "lo" {
         st["step"] = json!("hi");
+        st["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
         repo::set_state(pool, chat_id, &st).await.map_err(err)?;
-        return Ok(vec![Reply::text(chat_id, loc.pick("And the highest? Send a number, or the word skip.", "و بیشترین مقدار؟ یک عدد بفرستید یا بنویسید «رد»."))]);
+        return Ok(vec![preference_number(link, &st, loc.pick("Enter the highest value you’d accept.", "بیشترین مقداری را که می‌پذیرید وارد کنید."))]);
     }
     st["step"] = json!("strength");
     repo::set_state(pool, chat_id, &st).await.map_err(err)?;
@@ -1468,6 +1554,20 @@ pub(super) fn toast(id: &str, text: &str) -> Reply {
 
 pub(super) fn done(id: &str) -> Reply {
     Reply::AnswerCallback { id: id.to_string(), text: None }
+}
+
+fn confirm_introduction(link: &Link, cb_id: &str, message_id: Option<i64>, id: &str, confirmation: super::callback::Confirmation<'_>, ending: bool) -> Vec<Reply> {
+    let loc = link.locale;
+    let (title, label) = if ending {
+        (loc.pick("End this introduction?", "این معرفی پایان یابد؟"), loc.pick("End introduction", "پایان معرفی"))
+    } else {
+        (loc.pick("Decline this introduction?", "این معرفی رد شود؟"), loc.pick("Decline introduction", "رد معرفی"))
+    };
+    let body = loc.pick("Nothing more will be shared. You can’t undo this.", "اطلاعات بیشتری به اشتراک گذاشته نمی‌شود. این کار قابل بازگشت نیست.");
+    vec![done(cb_id), Reply::menu(link.chat_id, message_id, format!("<b>{title}</b>\n{body}"), vec![vec![
+        super::types::danger(label, confirmation.encode()),
+        button(loc.pick("Keep introduction", "حفظ معرفی"), format!("match:open:{id}")),
+    ]])]
 }
 
 async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&crate::mm::photo_repo::PhotoStore>) -> Result<Vec<Reply>, super::user_error::UserError> {
@@ -1651,6 +1751,9 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             if mine == response {
                 return Ok(stale(render::StaleKind::Introduction));
             }
+            if answer == "n" && confirmation.is_none() {
+                return Ok(confirm_introduction(&link, &cb.id, message_id, &m.id, Confirmation::Decline { id: &m.id, status: m.status }, false));
+            }
             let (_, new_status) = crate::mm::match_commands::set_response_if_current(pool, &m.id, side, response, loc, expected)
                 .await.map_err(|error| UserError::introduction(&m.id, error))?;
             out.push(done(&cb.id));
@@ -1699,6 +1802,9 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                 return Ok(stale(render::StaleKind::Introduction));
             }
             if code == "no" && m.status == MatchStatus::BothInterested {
+                if confirmation.is_none() {
+                    return Ok(confirm_introduction(&link, &cb.id, message_id, &m.id, Confirmation::Stop { id: &m.id, status: m.status }, false));
+                }
                 let (side, _, _) = my_side(&m, &link.profile_id);
                 crate::mm::match_commands::set_response_if_current(pool, &m.id, side, Interest::NotInterested, loc, expected)
                     .await.map_err(|error| UserError::introduction(&m.id, error))?;
@@ -1722,6 +1828,22 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             match matchmaking_core::validate_transition_by_for(matchmaking_core::autonomy::Actor::Candidate, &ctx, to, &req, loc) {
                 Err(_) => Ok(stale(render::StaleKind::Introduction)),
                 Ok(_) => {
+                    if confirmation.is_none() && matches!(code, "no" | "done") {
+                        let check = if code == "done" { Confirmation::End { id: &m.id, status: m.status } }
+                            else { Confirmation::Stop { id: &m.id, status: m.status } };
+                        return Ok(confirm_introduction(&link, &cb.id, message_id, &m.id, check, code == "done"));
+                    }
+                    let receipt = loc.pick("Introduction update saved for your matchmaker.", "وضعیت معرفی برای مشاورتان ثبت شد.");
+                    if matches!(code, "met" | "talking") && to.allowed_next().contains(&m.status) {
+                        crate::mm::match_commands::check_transition_as(pool, matchmaking_core::autonomy::Actor::Candidate, &m.id, to, &req, loc)
+                            .await.map_err(|error| UserError::introduction(&m.id, error))?;
+                        let token = super::flow_undo::record_reversible_outcome(pool, &link, &m.id, m.status, to)
+                            .await.map_err(|error| UserError::introduction(&m.id, error))?;
+                        MmRepository::audit_as(pool, matchmaking_core::autonomy::Actor::Candidate, "match_transition", "match", &m.id,
+                            Some(&format!("{} -> {}", m.status.as_str(), to.as_str()))).await;
+                        notify::after_status_change(pool, &m.id, m.status, to).await;
+                        return Ok(vec![done(&cb.id), super::flow_undo::receipt(&link, receipt, &token)]);
+                    }
                     crate::mm::match_commands::transition_match_if_current(
                         pool,
                         matchmaking_core::autonomy::Actor::Candidate,
@@ -1737,7 +1859,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                     out.push(done(&cb.id));
                     out.push(Reply::text(
                         chat_id,
-                        loc.pick("Thank you, I have noted that for your matchmaker.", "ممنون، این را برای مشاورتان ثبت کردم."),
+                        receipt,
                     ));
                     Ok(out)
                 }
@@ -1806,6 +1928,17 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
         }
         Callback::Home(rest) => Ok(super::home::callback(pool, &link, &cb.id, rest, message_id, store).await?),
         Callback::Photo(rest) => Ok(super::home::photo_callback(pool, &link, &cb.id, rest, message_id, store).await?),
+        Callback::Undo(token) => {
+            let Some(list) = super::flow_undo::restore(pool, &link, token).await? else { return Ok(stale(render::StaleKind::Button)) };
+            let (label, target) = if list == "photos" {
+                (loc.pick("Photo restored.", "عکس بازگردانده شد."), "home:photos")
+            } else if list == "matches" {
+                (loc.pick("Introduction update undone.", "به‌روزرسانی معرفی بازگردانده شد."), "home:matches")
+            } else {
+                (loc.pick("Preference restored.", "ترجیح بازگردانده شد."), "home:prefs")
+            };
+            Ok(vec![done(&cb.id), Reply::menu(chat_id, message_id, label, vec![super::home::navigation(loc, target)])])
+        }
         Callback::Questionnaire(rest) => Ok(questionnaire_callback(pool, &link, &cb.id, rest, message_id).await?),
         Callback::Edit(rest) => Ok(super::home::with_navigation(with_message_id(edit_callback(pool, &link, &cb.id, rest, out, message_id).await?, chat_id, message_id), &link, "home:edit")),
         Callback::Preference(rest) => Ok(super::home::with_navigation(with_message_id(pref_callback(pool, &link, &cb.id, rest, out, message_id).await?, chat_id, message_id), &link, "home:prefs")),
@@ -1834,11 +1967,17 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     out.push(done(cb_id));
 
+    if repo::get_state(pool, chat_id).await.map_err(err)?.is_some_and(|state| state["paused"] == true) {
+        return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
+    }
+
     if rest == "exit" {
-        if repo::get_state(pool, chat_id).await.map_err(err)?.is_none() {
+        let Some(mut state) = repo::get_state(pool, chat_id).await.map_err(err)? else {
             return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
-        }
-        repo::clear_state(pool, chat_id).await.map_err(err)?;
+        };
+        state["paused"] = json!(true);
+        state["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
+        repo::set_state(pool, chat_id, &state).await.map_err(err)?;
         out.push(Reply::text(chat_id, render::wizard_paused_text(loc)));
         out.extend(super::home::open(pool, link, None).await?);
         return Ok(out);
@@ -1852,8 +1991,14 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
             out.extend(start_child_editor(pool, link, &reg, "edit", vec![key.to_string()]).await?);
             return Ok(out);
         }
-        repo::set_state(pool, chat_id, &json!({"flow": "edit", "queue": [key], "current": key, "multi": []})).await.map_err(err)?;
-        out.push(ask_field(chat_id, loc, def, &[]));
+        let rev = uuid::Uuid::new_v4().simple().to_string();
+        let section = super::registration::section_of(key);
+        let mut sections = vec![Vec::<&str>::new(); section + 1];
+        sections[section].push(key);
+        let state = json!({"flow": "edit", "queue": [key], "current": key, "multi": [], "rev": rev, "section": section, "sections": sections});
+        repo::set_state(pool, chat_id, &state).await.map_err(err)?;
+        let header = format!("{} · {} {} {} {}", render::esc(render::section_title(loc, section)), loc.pick("Question", "پرسش"), num(loc, 1), loc.pick("of", "از"), num(loc, 1));
+        out.push(ask_field_opts(chat_id, loc, def, &[], true, Some(header), false, Some(&rev)));
         return Ok(out);
     }
     if let Some(index) = rest.strip_prefix("sec:") {
@@ -1867,13 +2012,41 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
         let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else {
             return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
         };
+        if st["step"] != "review" || st["paused"] == true {
+            return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
+        }
         return super::registration::confirm(pool, link, &st, out).await;
+    }
+    if rest == "sections" {
+        let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|st| st["step"] == "review" && st["paused"] != true) else {
+            return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
+        };
+        return super::registration::review_sections(pool, link, st, out).await;
     }
     if rest == "back" || rest == "next" || rest == "skipsec" {
         let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? else {
             return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
         };
+        if rest == "back" && st.get("child").is_some() {
+            let mut state = st.clone();
+            let sub = st["child"]["sub"].as_u64().unwrap_or(0);
+            let row = st["child"]["row"].as_u64().unwrap_or(0);
+            if sub == 0 && row == 0 {
+                return super::registration::back(pool, link, &reg, &st, out).await;
+            }
+            if sub > 0 {
+                state["child"]["sub"] = json!(sub - 1);
+            } else if let Some(FieldKind::Records(fields)) = reg.get("children").map(|def| &def.kind) {
+                state["child"]["row"] = json!(row - 1);
+                state["child"]["sub"] = json!(fields.len().saturating_sub(1));
+            }
+            state["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
+            repo::set_state(pool, chat_id, &state).await.map_err(err)?;
+            out.extend(resume_child_editor(link, &reg, &state));
+            return Ok(out);
+        }
         return match rest {
+            "back" if st["step"] == "review_sections" => super::registration::return_to_review(pool, link, &reg, &st, out).await,
             "back" => super::registration::back(pool, link, &reg, &st, out).await,
             "skipsec" => super::registration::skip_section(pool, link, &reg, &st, out).await,
             _ => super::registration::advance(pool, link, &reg, &st, out).await,
@@ -1885,6 +2058,9 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     };
     let registering = state_str(&st, "flow").as_deref() == Some("register");
     if st.get("child").is_some() {
+        if rest == "skip" {
+            return super::registration::advance(pool, link, &reg, &st, out).await;
+        }
         return child_callback(pool, link, cb_id, rest, st, out).await;
     }
     let Some(key) = state_str(&st, "current") else { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc)) };
@@ -1910,7 +2086,7 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
             repo::set_state(pool, chat_id, &st2).await.map_err(err)?;
             out.pop();
             out.push(done(cb_id));
-            if let Reply::Send { keyboard, .. } = ask_field(chat_id, loc, &def, &sel) {
+            if let Reply::Send { keyboard, .. } = ask_field_opts(chat_id, loc, &def, &sel, true, None, false, rev) {
                 out.push(Reply::EditMarkup { chat_id, message_id: 0, keyboard }); // caller fills in the message id
             }
             return Ok(out);
@@ -1958,28 +2134,42 @@ async fn pref_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     out.push(done(cb_id));
 
     if rest == "add" {
+        if MmRepository::get_preferences(pool, &link.profile_id).await.map_err(err)?.len() >= MAX_PREFERENCES {
+            out.push(preference_limit(link));
+            return Ok(out);
+        }
         let buttons: Vec<InlineButton> = pref_fields(&reg).into_iter().map(|d| button(d.label_for(loc).to_string(), format!("pref:f:{}", d.key))).collect();
         repo::set_state(pool, chat_id, &json!({"flow": "pref", "step": "field"})).await.map_err(err)?;
         out.push(Reply::with_keyboard(chat_id, loc.pick("What is it about?", "درباره چیست؟"), rows(buttons, 2)));
         return Ok(out);
     }
     if let Some(id) = rest.strip_prefix("del:") {
-        let mut prefs = MmRepository::get_preferences(pool, &link.profile_id).await.map_err(err)?;
-        let Some(index) = prefs.iter().position(|pref| pref.id == id) else {
+        let Some((token, index)) = super::flow_undo::remove_preference(pool, link, id).await? else {
             return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Preference, loc));
         };
-        let removed = prefs.remove(index);
-        let label = reg.get(&removed.condition.field).map(|def| def.label_for(loc)).unwrap_or(loc.pick("preference", "ترجیح"));
-        MmRepository::save_preferences(pool, &link.profile_id, &prefs).await.map_err(|error| field_save_error(label, error))?;
-        MmRepository::audit(pool, "update_preferences", "profile", &link.profile_id, Some(&format!("{} items", prefs.len()))).await;
+        MmRepository::audit_as(pool, matchmaking_core::autonomy::Actor::Candidate, "update_preferences", "profile", &link.profile_id, None).await;
         out.extend(super::home::list(pool, link, "prefs", index / 8, message_id).await?);
+        out.push(super::flow_undo::receipt(link, loc.pick("Preference removed.", "ترجیح حذف شد."), &token));
         return Ok(out);
     }
     let Some(mut st) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|s| state_str(s, "flow").as_deref() == Some("pref")) else {
         return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Preference, loc));
     };
 
+    if let Some((action @ ("skip" | "cancel"), version)) = rest.split_once(':') {
+        let Some((step, rev)) = version.split_once(':') else { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Preference, loc)) };
+        if st["step"] != step || st["rev"] != rev { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Preference, loc)); }
+        if action == "cancel" {
+            repo::clear_state(pool, chat_id).await.map_err(err)?;
+            out.extend(super::home::list(pool, link, "prefs", 0, message_id).await?);
+        } else {
+            out.extend(super::home::menu_from(pref_text(pool, link, st, "skip").await?, link, message_id));
+        }
+        return Ok(out);
+    }
+
     if let Some(key) = rest.strip_prefix("f:") {
+        if st["step"] != "field" { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Preference, loc)); }
         let Some(def) = pref_fields(&reg).into_iter().find(|d| d.key == key).cloned() else { return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Preference, loc)) };
         st = json!({"flow": "pref", "step": "value", "field": key, "values": []});
         match &def.kind {
@@ -1995,8 +2185,9 @@ async fn pref_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
             }
             _ => {
                 st["step"] = json!("lo");
+                st["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
                 repo::set_state(pool, chat_id, &st).await.map_err(err)?;
-                out.push(Reply::text(chat_id, format!("<b>{}</b>\n{}", render::esc(def.label_for(loc)), loc.pick("What is the lowest you would accept? Send a number, or the word skip.", "کمترین مقداری که می‌پذیرید چیست؟ یک عدد بفرستید یا بنویسید «رد».")) ));
+                out.push(preference_number(link, &st, format!("<b>{}</b>\n{}", render::esc(def.label_for(loc)), loc.pick("Enter the lowest value you’d accept.", "کمترین مقداری را که می‌پذیرید وارد کنید."))));
             }
         }
         return Ok(out);

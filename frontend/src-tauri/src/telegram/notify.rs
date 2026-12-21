@@ -27,7 +27,7 @@ pub async fn card_for(pool: &SqlitePool, profile: &StoredProfile, locale: Locale
 
 pub fn intro_keyboard(locale: Locale, match_id: &str) -> Keyboard {
     vec![vec![
-        button(locale.pick("I'm interested", "علاقه‌مندم"), format!("intro:y:{match_id}")),
+        super::types::success(locale.pick("I'm interested", "علاقه‌مندم"), format!("intro:y:{match_id}")),
         button(locale.pick("Not interested", "علاقه‌ای ندارم"), format!("intro:n:{match_id}")),
     ]]
 }

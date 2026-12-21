@@ -11,6 +11,7 @@ mod callback;
 mod user_error;
 pub(crate) mod candidate_jobs;
 mod chat_targets;
+mod flow_undo;
 pub(crate) mod agent_message;
 pub mod commands;
 pub mod engine;

@@ -152,15 +152,15 @@ pub fn profile_template_text() -> String {
 pub fn registration_complete_text(locale: Locale) -> String {
     locale
         .pick(
-            "Your profile is complete and your matchmaker can now see it.",
-            "پروفایل شما کامل شد و مشاورتان اکنون آن را می‌بیند.",
+            "Your profile was saved. Your matchmaker can now see it.",
+            "پروفایل شما ذخیره شد و مشاورتان اکنون آن را می‌بیند.",
         )
         .to_string()
 }
 
 /// The candidate can leave the questionnaire without losing the draft.
 pub fn exit_wizard_button(locale: Locale) -> &'static str {
-    locale.pick("Back to the main menu", "بازگشت به صفحه اصلی")
+    locale.pick("Pause", "توقف موقت")
 }
 
 pub fn wizard_paused_text(locale: Locale) -> String {
@@ -249,18 +249,18 @@ pub fn date_invalid_text(locale: Locale) -> String {
 pub fn review_text(locale: Locale) -> String {
     locale
         .pick(
-            "<b>Review your profile</b>\nCheck the details below. Edit any section, then confirm to finish.",
-            "<b>مرور پروفایل</b>\nاطلاعات زیر را بررسی کنید. هر بخش را ویرایش کنید، سپس برای پایان تأیید کنید.",
+            "<b>Review your profile</b>\nCheck the details below, then save your profile.",
+            "<b>مرور پروفایل</b>\nاطلاعات زیر را بررسی و سپس پروفایل را ذخیره کنید.",
         )
         .to_string()
 }
 
 pub fn review_confirm_button(locale: Locale) -> &'static str {
-    locale.pick("Confirm", "تأیید")
+    locale.pick("Save profile", "ذخیره پروفایل")
 }
 
 pub fn review_edit_button(locale: Locale) -> &'static str {
-    locale.pick("Edit this section", "ویرایش این بخش")
+    locale.pick("Edit a section", "ویرایش یک بخش")
 }
 
 pub fn back_button(locale: Locale) -> &'static str {
