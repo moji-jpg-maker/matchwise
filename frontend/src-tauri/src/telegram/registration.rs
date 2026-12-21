@@ -225,7 +225,7 @@ fn consent_prompt(chat_id: i64, locale: Locale) -> Reply {
     Reply::with_keyboard(
         chat_id,
         render::consent_text(locale),
-        vec![vec![button(locale.pick("I agree", "موافقم"), "reg:consent:y"), button(locale.pick("No thanks", "نه، ممنون"), "reg:consent:n")]],
+        vec![vec![button(locale.pick("Agree and continue", "پذیرش و ادامه"), "reg:consent:y"), button(locale.pick("Decline consent", "رد رضایت"), "reg:consent:n")]],
     )
 }
 
@@ -528,7 +528,7 @@ pub(super) async fn cancel_ownership(pool: &SqlitePool, chat_id: i64) -> Result<
 
 pub(super) fn identity_decision_text(decision: &str, locale: Locale) -> &'static str {
     if decision == "approved_new" {
-        locale.pick("Your matchmaker approved your registration. Send /start to continue.", "مشاور ثبت‌نام جدید شما را تأیید کرد. برای ادامه /start را بفرستید.")
+        locale.pick("Your matchmaker approved your registration. Send /start to continue.", "مشاور ثبت‌نام جدید شما را تأیید کرد. برای ادامه: /start")
     } else {
         locale.pick("Ask your matchmaker for an invitation code to register.", "مشاور از شما خواسته است با کد دعوت ثبت‌نام کنید. لطفاً کد را از مشاور خود بگیرید.")
     }
@@ -604,7 +604,7 @@ pub(crate) async fn resolve_identity_review(pool: &SqlitePool, chat_id: i64, act
             sqlx::query("INSERT INTO mm_activity (audience, profile_id, kind, dedupe_key, created_at, updated_at) VALUES ('candidate', ?, 'identity_linked', ?, ?, ?)")
                 .bind(profile_id).bind(&key).bind(&now).bind(&now).execute(&mut *tx).await.map_err(err)?;
             sqlx::query("INSERT INTO mm_outbox (bot, profile_id, kind, text, next_attempt_at, created_at, dedupe_key) VALUES ('candidate', ?, 'identity_linked', ?, ?, ?, ?)")
-                .bind(profile_id).bind(locale.pick("Your matchmaker linked your profile to this chat. Send /profile to view it.", "مشاور پروفایل شما را به این حساب متصل کرد. برای دیدن آن /profile را بفرستید."))
+                .bind(profile_id).bind(locale.pick("Your matchmaker linked your profile to this chat. Send /profile to view it.", "مشاور پروفایل شما را به این حساب متصل کرد. برای دیدن پروفایل: /profile"))
                 .bind(&now).bind(&now).bind(&key).execute(&mut *tx).await.map_err(err)?;
             sqlx::query("DELETE FROM mm_telegram_state WHERE chat_id = ?").bind(chat_id).execute(&mut *tx).await.map_err(err)?;
             ("linked", profile_id.to_owned())
@@ -721,18 +721,18 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
                             let mut keyboard = options.iter().enumerate().filter_map(|(index, option)|
                                 Some(vec![button(option["label"].as_str()?, format!("reg:date:{index}"))])).collect::<super::types::Keyboard>();
                             keyboard.push(vec![button(loc.pick("None of these", "هیچ‌کدام"), "reg:date:none")]);
-                            return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Which date did you mean?", "منظورت کدام تاریخ بود؟"), keyboard)]);
+                            return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Which date did you mean?", "کدام تاریخ را وارد کردید؟"), keyboard)]);
                         }
                         if let Some(options) = st["pending_province"]["options"].as_array() {
                             let mut keyboard = options.iter().enumerate().filter_map(|(index, option)|
                                 Some(vec![button(option.as_str()?, format!("reg:prov:{index}"))])).collect::<super::types::Keyboard>();
-                            keyboard.push(vec![button(loc.pick("Save it as typed", "همین را ثبت کن"), "reg:prov:raw")]);
+                            keyboard.push(vec![button(loc.pick("Save entered province", "ثبت استان واردشده"), "reg:prov:raw")]);
                             return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Did you mean one of these?", "منظورتان یکی از این‌ها بود؟"), keyboard)]);
                         }
                         if st["pending_city"].is_object() {
                             return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Change your saved province to the one you entered?", "استان ثبت‌شده به استان واردشده تغییر کند؟"),
-                                vec![vec![button(loc.pick("Yes, change it", "بله، تغییر بده"), "reg:city:y"),
-                                    button(loc.pick("No, keep mine", "نه، همین بماند"), "reg:city:n")]])]);
+                                vec![vec![button(loc.pick("Change province", "تغییر استان"), "reg:city:y"),
+                                    button(loc.pick("Keep saved province", "حفظ استان ثبت‌شده"), "reg:city:n")]])]);
                         }
                         if let Some(reply) = super::engine::resume_child_editor(link, &regs, &st) {
                             return Ok(vec![reply]);
@@ -743,7 +743,7 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
                         if let Some(def) = wizard.queue.first().and_then(|key| regs.get(key)) {
                             let mut reply = wizard_question(link, def, &wizard, &state_list(&st, "multi"), false);
                             if def.key == "birth_province" {
-                                reply = add_button(reply, loc.pick("Same as where I live", "مثل محل سکونت"), "reg:likehome");
+                                reply = add_button(reply, loc.pick("Use place of residence", "استفاده از محل سکونت"), "reg:likehome");
                             }
                             Ok(vec![reply])
                         } else {
@@ -1039,7 +1039,7 @@ pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let queue = sections.first().cloned().unwrap_or_default();
     let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
     let welcome = Reply::text(link.chat_id, render::registration_welcome_text(link.locale));
-    ask_wizard(pool, link, &reg, wizard, vec![welcome, Reply::text(link.chat_id, render::profile_template_text())], None).await
+    ask_wizard(pool, link, &reg, wizard, vec![welcome, Reply::text(link.chat_id, render::profile_template_text(link.locale))], None).await
 }
 
 /// Continue the registration wizard after a pasted template filled some answers. The sections skip every field
@@ -1129,7 +1129,7 @@ async fn ask_wizard(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wiz
     let skip_all = wizard.section == 5 && applicable.first().map(|k| k == &key).unwrap_or(false);
     let reply = wizard_question(link, &def, &wizard, &[], skip_all);
     let reply = if key == "birth_province" {
-        add_button(reply, link.locale.pick("Same as where I live", "مثل محل سکونت"), "reg:likehome")
+        add_button(reply, link.locale.pick("Use place of residence", "استفاده از محل سکونت"), "reg:likehome")
     } else {
         reply
     };
@@ -1324,7 +1324,7 @@ async fn handle_date(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &J
             kb.push(vec![button(loc.pick("None of these", "هیچ‌کدام"), "reg:date:none")]);
             Ok(vec![Reply::with_keyboard(
                 link.chat_id,
-                loc.pick("Which date did you mean?", "منظورت کدام تاریخ بود؟"),
+                loc.pick("Which date did you mean?", "کدام تاریخ را وارد کردید؟"),
                 kb,
             )])
         }
@@ -1382,7 +1382,7 @@ async fn handle_province(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st
     });
     repo::set_state(pool, link.chat_id, &st2).await.map_err(err)?;
     let mut kb: super::types::Keyboard = suggestions.iter().enumerate().map(|(i, p)| vec![button(*p, format!("reg:prov:{i}"))]).collect();
-    kb.push(vec![button(loc.pick("Save it as typed", "همین را ثبت کن"), "reg:prov:raw")]);
+    kb.push(vec![button(loc.pick("Save entered province", "ثبت استان واردشده"), "reg:prov:raw")]);
     Ok(vec![Reply::with_keyboard(
         link.chat_id,
         loc.pick("Did you mean one of these?", "منظورتان یکی از این‌ها بود؟"),
@@ -1451,8 +1451,8 @@ async fn handle_city(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, st: &J
                     link.chat_id,
                     message,
                     vec![vec![
-                        button(loc.pick("Yes, change it", "بله، تغییر بده"), "reg:city:y"),
-                        button(loc.pick("No, keep mine", "نه، همین بماند"), "reg:city:n"),
+                        button(loc.pick("Change province", "تغییر استان"), "reg:city:y"),
+                        button(loc.pick("Keep saved province", "حفظ استان ثبت‌شده"), "reg:city:n"),
                     ]],
                 )]);
             }
@@ -1521,7 +1521,7 @@ async fn copy_residence_to_birth(pool: &SqlitePool, link: &Link) -> R {
     let province = match p.profile.get("province") { Some(Value::Text(t)) => t.clone(), _ => String::new() };
     let city = match p.profile.get("city") { Some(Value::Text(t)) => t.clone(), _ => String::new() };
     if province.is_empty() || city.is_empty() {
-        return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your residence is not set yet.", "محل سکونت شما هنوز ثبت نشده است."))]);
+        return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your place of residence isn’t saved. Add it in your profile, then try again.", "محل سکونت شما ثبت نشده است. آن را در پروفایل وارد کنید و دوباره تلاش کنید."))]);
     }
     p.profile.set("birth_province", Value::Text(province), Provenance::User);
     p.profile.set("birth_city", Value::Text(city), Provenance::User);
@@ -1779,7 +1779,7 @@ pub(super) async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>
                 chat_id,
                 loc.pick(
                     "Your profile is almost complete. Please answer the questionnaire with /questionnaires so your matchmaker can finish it.",
-                    "پروفایل شما تقریباً کامل است. لطفاً با /questionnaires به پرسشنامه پاسخ دهید تا مشاورتان بتواند آن را کامل کند.",
+                    "پروفایل شما تقریباً کامل است. با پاسخ به پرسشنامه به مشاورتان کمک کنید آن را کامل کند. برای باز کردن پرسشنامه‌ها:\n/questionnaires",
                 ),
             ));
         } else {
@@ -1788,7 +1788,7 @@ pub(super) async fn complete(pool: &SqlitePool, link: &Link, mut out: Vec<Reply>
                 chat_id,
                 match loc {
                     Locale::En => format!("{issues}\nSend /edit to make changes."),
-                    Locale::Fa => format!("{issues}\nبرای ویرایش /edit را بفرستید."),
+                    Locale::Fa => format!("{issues}\nبرای ویرایش: /edit"),
                 },
             ));
         }

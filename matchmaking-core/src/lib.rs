@@ -66,7 +66,7 @@ pub use ai::{
 };
 pub use extract_rules::{
     candidate_template_match, extract_with_rules, labelled_field_count, labelled_raw, siblings_in, template_intake_note, RuleExtraction, TemplateMatch,
-    template_filled_lines, CANDIDATE_TEMPLATE, TEMPLATE_TOLERANCE,
+    template_filled_lines, CANDIDATE_TEMPLATE, CANDIDATE_TEMPLATE_EN, TEMPLATE_TOLERANCE,
 };
 pub use export::{header as export_header, to_csv as rows_to_csv, ExportRow, RANKING_MINIMUM};
 pub use ranking::{classify as classify_outcome, compare, ComparisonRow, OrderingResult, Progress, RankingComparison};

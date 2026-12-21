@@ -12,7 +12,7 @@ pub(super) fn template_progress(locale: Locale, percent: u8, count: usize, outco
         } else {
             locale.pick("⚠️ Some of your profile could not be read automatically. I'll ask for the remaining details.", "⚠️ بخشی از پروفایل خودکار خوانده نشد. موارد باقی‌مانده را می‌پرسم.").into()
         };
-        return format!("{result}\n{bar}\n{}", locale.pick("If no question arrives, send /start.", "اگر پرسشی نیامد، /start را بفرستید."));
+        return format!("{result}\n{bar}\n{}", locale.pick("If no question arrives, send /start.", "اگر پرسشی نیامد، این دستور را بفرستید:\n/start"));
     }
     let mark = |ready| if ready { "✅" } else { "⏳" };
     format!("✅ {}\n✅ {} ({})\n{} {}\n{} {}\n{bar}\n{}",
@@ -47,7 +47,7 @@ pub fn generic_error(locale: Locale) -> String {
     locale
         .pick(
             "Sorry, something went wrong on my side. Please try again in a moment.",
-            "متأسفانه مشکلی پیش آمد. لطفاً کمی بعد دوباره تلاش کنید.",
+            "درخواست انجام نشد. کمی بعد دوباره تلاش کنید.",
         )
         .to_string()
 }
@@ -110,7 +110,7 @@ pub fn registration_language_text(locale: Locale) -> String {
     locale
         .pick(
             "<b>Welcome</b>\nLet's set up your profile. First, choose a language. You can stop at any time with /stop.",
-            "<b>خوش آمدید</b>\nبیایید پروفایل شما را بسازیم. ابتدا یک زبان انتخاب کنید. هر زمان خواستید با /stop متوقف شوید.",
+            "<b>خوش آمدید</b>\nبیایید پروفایل شما را بسازیم. ابتدا یک زبان انتخاب کنید. برای توقف در هر زمان: /stop",
         )
         .to_string()
 }
@@ -131,13 +131,17 @@ pub fn registration_challenge_button(locale: Locale) -> &'static str {
 pub fn registration_welcome_text(locale: Locale) -> String {
     locale
         .pick(
-            "<b>Let's build your profile.</b>\nYou have two options:\n1. <b>Send your full profile:</b> Copy the template in the next message, fill it in, and send it as one message. The template is in Persian; keep the labels and write your answers after each colon. Send photos in any order, before or after your profile, one at a time or together.\n2. <b>Answer questions:</b> Answer the questions one at a time and send photos whenever you like.\nIf you send a full profile, I'll only ask for missing details.\nIf your profile is incomplete, we won't introduce anyone to you.",
+            "<b>Let's build your profile.</b>\nYou have two options:\n1. <b>Send your full profile:</b> Copy the template in the next message, fill it in, and send it as one message. Keep the labels and write your answers after each colon. Send photos in any order, before or after your profile, one at a time or together.\n2. <b>Answer questions:</b> Answer the questions one at a time and send photos whenever you like.\nIf you send a full profile, I'll only ask for missing details.\nIf your profile is incomplete, we won't introduce anyone to you.",
             "<b>بیایید پروفایل شما را بسازیم.</b>\nدو راه دارید:\n۱. <b>ارسال پروفایل کامل:</b> قالب پیام بعدی را کپی کنید، پر کنید و در یک پیام بفرستید. عکس‌هایتان را هم به هر ترتیبی بفرستید؛ قبل یا بعد از پروفایل، تکی یا چندتایی.\n۲. <b>پاسخ به پرسش‌ها:</b> به پرسش‌هایی که در ادامه می‌آید یکی‌یکی پاسخ دهید و هر وقت خواستید عکس بفرستید.\nاگر پروفایل کامل بفرستید، فقط مواردی را می‌پرسم که در آن نیامده است.\nاگر پروفایلتان کامل نباشد کسی را به شما معرفی نمی‌کنیم.",
         )
         .to_string()
 }
 
-pub fn profile_template_text() -> String {
+pub fn profile_template_text(locale: Locale) -> String {
+    let labels = match locale {
+        Locale::En => matchmaking_core::CANDIDATE_TEMPLATE_EN.as_slice(),
+        Locale::Fa => matchmaking_core::CANDIDATE_TEMPLATE,
+    };
     let mut lines: Vec<_> = matchmaking_core::CANDIDATE_TEMPLATE.iter().enumerate().map(|(index, label)| {
         match index {
             0 => format!("🌷{label} :"),
@@ -145,7 +149,7 @@ pub fn profile_template_text() -> String {
             _ => format!("🌷{label}:"),
         }
     }).collect();
-    lines.push("🌷عکس من 👇".into());
+    lines.push(locale.pick("🌷Photo of me 👇", "🌷عکس من 👇").into());
     lines.join("\n")
 }
 
@@ -166,8 +170,8 @@ pub fn exit_wizard_button(locale: Locale) -> &'static str {
 pub fn wizard_paused_text(locale: Locale) -> String {
     locale
         .pick(
-            "Okay. Send /start whenever you want to continue.",
-            "باشه. هر وقت خواستی برای ادامه /start را بفرست.",
+            "Your draft is saved. Send /start to continue.",
+            "پیش‌نویس شما ذخیره شد. برای ادامه: /start",
         )
         .to_string()
 }
@@ -190,7 +194,7 @@ pub fn registration_photo_continue_button(locale: Locale) -> &'static str {
 
 pub fn registration_photo_needed_text(locale: Locale) -> String {
     locale
-        .pick("A photo is needed before you can finish.", "برای پایان، دست‌کم یک عکس لازم است.")
+        .pick("Send at least 1 profile photo to finish.", "برای پایان، دست‌کم ۱ عکس پروفایل بفرستید.")
         .to_string()
 }
 
@@ -288,8 +292,8 @@ pub fn registration_reminder_text(locale: Locale, second: bool) -> String {
     match (locale, second) {
         (Locale::En, false) => "You started setting up your profile but it is not finished yet. Reply /start to carry on where you left off.".to_string(),
         (Locale::En, true) => "Your profile is still unfinished and will be removed in a few days. Reply /start to finish it.".to_string(),
-        (Locale::Fa, false) => "شروع به ساختن پروفایل خود کردید اما هنوز کامل نشده است. برای ادامه از همان‌جا که بودید /start را بفرستید.".to_string(),
-        (Locale::Fa, true) => "پروفایل شما هنوز ناتمام است و تا چند روز دیگر حذف می‌شود. برای تکمیل آن /start را بفرستید.".to_string(),
+        (Locale::Fa, false) => "شروع به ساختن پروفایل خود کردید اما هنوز کامل نشده است. برای ادامه از همان مرحله: /start".to_string(),
+        (Locale::Fa, true) => "پروفایل شما هنوز ناتمام است و تا چند روز دیگر حذف می‌شود. برای تکمیل پروفایل: /start".to_string(),
     }
 }
 
@@ -334,14 +338,14 @@ pub fn registration_stopped_text(locale: Locale) -> String {
     locale
         .pick(
             "Okay. I have stopped your registration and removed the draft. Send /start any time to begin again.",
-            "باشه. ثبت‌نام شما را متوقف کردم و پیش‌نویس را حذف کردم. هر زمان خواستید برای شروع دوباره /start را بفرستید.",
+            "باشه. ثبت‌نام شما را متوقف کردم و پیش‌نویس را حذف کردم. برای شروع دوباره: /start",
         )
         .to_string()
 }
 
 pub fn registration_button_stale_text(locale: Locale) -> String {
     locale
-        .pick("This button is out of date. Send /start to begin again.", "این دکمه قدیمی است. برای شروع دوباره /start را بفرستید.")
+        .pick("This button is out of date. Send /start to begin again.", "این دکمه قدیمی است. برای شروع دوباره: /start")
         .to_string()
 }
 
@@ -449,7 +453,7 @@ pub fn home_message_prompt_text(locale: Locale) -> String {
     locale
         .pick(
             "Write your message and I will pass it to your matchmaker. Send /cancel to stop.",
-            "پیام خود را بنویسید تا برای مشاورتان بفرستم. برای توقف /cancel را بفرستید.",
+            "پیام خود را بنویسید تا برای مشاورتان بفرستم. برای توقف: /cancel",
         )
         .to_string()
 }
@@ -499,19 +503,19 @@ pub fn help_text(locale: Locale) -> String {
      باز کردن منو: /menu یا /start\n\
      انتخاب گفتگو: /chats\n\
      دیدن فعالیت‌ها: /inbox\n\
-     /template - دریافت قالب پروفایل\n\
-     /profile - دیدن اطلاعات ذخیره‌شده درباره شما\n\
-     /edit - تکمیل یا ویرایش پروفایل\n\
-     /preferences - آنچه به دنبال آن هستید\n\
+     دریافت قالب پروفایل: /template\n\
+     دیدن اطلاعات ذخیره‌شده درباره شما: /profile\n\
+     تکمیل یا ویرایش پروفایل: /edit\n\
+     دیدن ترجیح‌ها: /preferences\n\
      معرفی‌های شما: /introductions یا /matches\n\
-     /questionnaires - پرسش‌هایی که مشاور شما می‌خواهد پاسخ دهید\n\
-     /status - وضعیت کارها\n\
-     /settings - اعلان‌ها و حریم خصوصی\n\
-     /language - تغییر زبان\n\n\
+     پاسخ به پرسشنامه‌ها: /questionnaires\n\
+     دیدن وضعیت: /status\n\
+     تنظیم اعلان‌ها و حریم خصوصی: /settings\n\
+     تغییر زبان: /language\n\n\
      عکس خود را همین‌جا بفرستید تا مشاورتان آن را به پروفایل شما اضافه کند.\n\
      می‌توانید همین‌جا پیام بنویسید و مشاورتان آن را می‌خواند.\n\
-     برای باز کردن یک معرفی، شماره آن را بعد از /match وارد کنید. برای توقف کار فعلی: /cancel\n\
-     تنظیم اعلان‌ها: /stop و /resume · قطع اتصال: /unlink · درخواست حذف داده‌ها: /forget"
+     برای باز کردن معرفی، دستور و شماره را بفرستید؛ مثلاً:\n     /match ۱\n     برای توقف کار فعلی: /cancel\n\
+     خاموش کردن اعلان‌ها: /stop\n     روشن کردن اعلان‌ها: /resume\n     قطع اتصال این گفتگو: /unlink\n     درخواست حذف داده‌ها: /forget"
             .to_string(),
     }
 }
@@ -593,14 +597,14 @@ pub fn photo_received_text(locale: Locale) -> String {
 /// name or any other detail.
 pub fn photo_ack_outcome(locale: Locale, saved: usize, failed: usize) -> String {
     match (locale, saved, failed) {
-        (Locale::En, 0, 1) => "⚠️ One photo couldn't be saved. Please send it again.".to_string(),
+        (Locale::En, 0, 1) => "⚠️ 1 photo wasn’t saved. Send it again.".to_string(),
         (Locale::En, 0, n) => format!("⚠️ {n} photos couldn't be saved. Please send them again."),
         (Locale::En, n, 0) if n == 1 => "✅ 1 photo saved. Your matchmaker can see it.".to_string(),
         (Locale::En, n, 0) => format!("✅ {n} photos saved. Your matchmaker can see them."),
         (Locale::En, n, f) => format!("⚠️ {n} saved, {f} couldn't be saved. Please send the failed ones again."),
-        (Locale::Fa, 0, 1) => "⚠️ یک عکس ذخیره نشد. لطفاً دوباره بفرستید.".to_string(),
+        (Locale::Fa, 0, 1) => "⚠️ ۱ عکس ذخیره نشد. دوباره بفرستید.".to_string(),
         (Locale::Fa, 0, n) => format!("⚠️ {} عکس ذخیره نشد. لطفاً دوباره بفرستید.", number(locale, n)),
-        (Locale::Fa, n, 0) if n == 1 => "✅ یک عکس ذخیره شد. مشاورتان آن را می‌بیند.".to_string(),
+        (Locale::Fa, n, 0) if n == 1 => "✅ ۱ عکس ذخیره شد. مشاورتان آن را می‌بیند.".to_string(),
         (Locale::Fa, n, 0) => format!("✅ {} عکس ذخیره شد. مشاورتان آن‌ها را می‌بیند.", number(locale, n)),
         (Locale::Fa, n, f) => format!(
             "⚠️ {} ذخیره شد، {} ذخیره نشد. لطفاً عکس‌های ناموفق را دوباره بفرستید.",
@@ -614,14 +618,14 @@ pub fn only_photos_text(locale: Locale) -> String {
     locale
         .pick(
             "I can only take photos (JPEG, PNG or WebP). Please send the file as a photo.",
-            "فقط عکس می‌پذیرم (JPEG، PNG یا WebP). لطفاً فایل را به‌صورت عکس بفرستید.",
+            "این فایل به‌عنوان عکس پذیرفته نشد. آن را به‌صورت عکس بفرستید.",
         )
         .to_string()
 }
 
 pub fn photo_too_large_text(locale: Locale) -> String {
     locale
-        .pick("That photo is too large. Please send one under 10 MB.", "این عکس خیلی بزرگ است. لطفاً عکسی زیر ۱۰ مگابایت بفرستید.")
+        .pick("That photo is too large. Send a photo under 10 MB.", "این عکس خیلی بزرگ است. لطفاً عکسی زیر ۱۰ مگابایت بفرستید.")
         .to_string()
 }
 
@@ -643,7 +647,7 @@ pub fn photo_inbox_marker() -> &'static str {
 pub fn welcome_text(locale: Locale, name: &str) -> String {
     match locale {
         Locale::En => format!("Welcome, {}! You are linked. Send /edit to complete your profile, or /help to see what I can do.", esc(name)),
-        Locale::Fa => format!("خوش آمدید، {}! اتصال برقرار شد. برای تکمیل پروفایل /edit را بفرستید یا با /help ببینید چه کارهایی از من برمی‌آید.", user_text(locale, name)),
+        Locale::Fa => format!("خوش آمدید، {}. پروفایل شما به این گفتگو متصل شد.\nبرای تکمیل پروفایل: /edit\nبرای دیدن دستورها: /help", user_text(locale, name)),
     }
 }
 
@@ -679,7 +683,7 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
     if !report.issues.is_empty() {
         out.push_str(locale.pick("\nStill needed:\n", "\nهنوز لازم است:\n"));
         out.push_str(&completion_issue_list(&report, registry, locale));
-        out.push_str(locale.pick("\nSend /edit to make changes.", "\nبرای ویرایش /edit را بفرستید."));
+        out.push_str(locale.pick("\nSend /edit to make changes.", "\nبرای ویرایش: /edit"));
     } else if let Some(c) = report.completeness {
         let percent = (c * 100.0).round();
         out.push_str(&match locale {
@@ -798,8 +802,8 @@ pub fn withdrawn_text(locale: Locale) -> String {
 
 pub fn reminder_intro_text(locale: Locale, card_title: &str) -> String {
     match locale {
-        Locale::En => format!("A gentle reminder: your matchmaker is still waiting for your answer about <b>{}</b>. You can answer with the buttons on the introduction above, or send /matches.", esc(card_title)),
-        Locale::Fa => format!("یادآوری مهربانانه: مشاور شما هنوز منتظر پاسخ شما درباره <b>{}</b> است. می‌توانید با دکمه‌های معرفی بالا پاسخ دهید یا /matches را بفرستید.", user_text(locale, card_title)),
+        Locale::En => format!("Your matchmaker is waiting for your answer about <b>{}</b>. Use the buttons on the introduction or send /introductions.", esc(card_title)),
+        Locale::Fa => format!("مشاورتان منتظر پاسخ شما درباره <b>{}</b> است. با دکمه‌های معرفی پاسخ دهید یا فهرست معرفی‌ها را باز کنید:\n/introductions", user_text(locale, card_title)),
     }
 }
 
@@ -807,7 +811,7 @@ pub fn reminder_profile_text(locale: Locale, report: &matchmaking_core::Completi
     format!("{}\n\n{}\n\n{}",
         locale.pick("Your profile still needs these updates:", "پروفایل شما هنوز به این اصلاحات نیاز دارد:"),
         completion_issue_list(report, registry, locale),
-        locale.pick("Send /menu to continue.", "برای ادامه /menu را بفرستید."),
+        locale.pick("Send /menu to continue.", "برای ادامه: /menu"),
     )
 }
 
@@ -821,7 +825,7 @@ pub fn info_request_text(locale: Locale, text: &str) -> String {
 pub fn questionnaire_assigned_text(locale: Locale, name: &str) -> String {
     match locale {
         Locale::En => format!("Your matchmaker would like you to answer a short questionnaire: <b>{}</b>. Send /questionnaires to start; you can stop and continue later.", esc(name)),
-        Locale::Fa => format!("مشاور شما از شما می‌خواهد به یک پرسشنامهٔ کوتاه پاسخ دهید: <b>{}</b>. برای شروع /questionnaires را بفرستید؛ می‌توانید هر زمان متوقف شوید و بعداً ادامه دهید.", user_text(locale, name)),
+        Locale::Fa => format!("مشاور شما از شما می‌خواهد به یک پرسشنامهٔ کوتاه پاسخ دهید: <b>{}</b>. می‌توانید هر زمان متوقف شوید و بعداً ادامه دهید. برای شروع:\n/questionnaires", user_text(locale, name)),
     }
 }
 

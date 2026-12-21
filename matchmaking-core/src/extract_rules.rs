@@ -722,6 +722,11 @@ fn label_index(registry: &FieldRegistry) -> BTreeMap<String, Vec<String>> {
             }
         }
     }
+    for (persian, english) in CANDIDATE_TEMPLATE.iter().zip(CANDIDATE_TEMPLATE_EN) {
+        if let Some(fields) = index.get(&clean_label(persian)).cloned() {
+            index.insert(clean_label(english), fields);
+        }
+    }
     index
 }
 
@@ -826,6 +831,34 @@ pub const CANDIDATE_TEMPLATE: &[&str] = &[
     "شماره تلگرام من",
     "آی دی من در تلگرام",
     "تاریخ تکمیل این پروفایل",
+];
+
+pub const CANDIDATE_TEMPLATE_EN: &[&str; 25] = &[
+    "Full name",
+    "Age",
+    "Date of birth",
+    "Education",
+    "Employment and occupation",
+    "Height",
+    "Weight",
+    "Religious beliefs",
+    "Marriage history",
+    "Number of children",
+    "Number of siblings",
+    "Father’s occupation",
+    "Mother’s occupation",
+    "Place of birth",
+    "Family origins",
+    "Health",
+    "Smoking habits",
+    "Financial situation",
+    "Province and city of residence",
+    "About me",
+    "What I’m looking for in a partner",
+    "Main phone number",
+    "Telegram phone number",
+    "Telegram username",
+    "Date this profile was completed",
 ];
 
 /// How far a pasted profile may differ from [`CANDIDATE_TEMPLATE`] and still be treated as that template.

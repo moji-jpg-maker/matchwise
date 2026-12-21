@@ -704,7 +704,7 @@ async fn clear_legacy_phone_keyboard(pool: &SqlitePool, api: &dyn TelegramApi, c
         .bind(chat_id).fetch_one(pool).await.map_err(err)?;
     if pending {
         let locale = super::registration::onboarding_locale(pool, chat_id, None).await?;
-        let text = locale.pick("Type your phone number, or send /menu to continue.", "لطفاً شماره تلفن خود را تایپ کنید یا /menu را برای ادامه بفرستید.");
+        let text = locale.pick("Type your phone number, or send /menu to continue.", "شماره تلفن خود را وارد کنید، یا برای ادامه این دستور را بفرستید:\n/menu");
         if api.send_remove_keyboard(chat_id, text).await.is_ok() {
             mark_phone_keyboard_cleared(pool, chat_id).await.map_err(err)?;
         }

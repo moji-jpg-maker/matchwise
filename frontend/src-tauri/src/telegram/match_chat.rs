@@ -7,7 +7,7 @@ use std::sync::{atomic::{AtomicU32, Ordering}, LazyLock};
 
 static HOURS: AtomicU32 = AtomicU32::new(72);
 const WAITING: &str = "زمان گفتگوی آزمایشی تمام شد. برای دریافت اطلاعات تماس، مشاورتان مراحل پرداخت را با شما هماهنگ می‌کند.";
-const BLOCKED: &str = "برای امنیت هر دو نفر، اطلاعات تماس بعد از تکمیل مراحل به اشتراک گذاشته می‌شود؛ لطفاً فعلاً بدون شماره یا آیدی گفتگو کنید 🌷";
+const BLOCKED: &str = "اطلاعات تماس پس از تکمیل مراحل به اشتراک گذاشته می‌شود. تا آن زمان بدون شماره تلفن یا نام کاربری گفتگو کنید.";
 
 pub(crate) fn configure(hours: u32) {
     HOURS.store(hours.max(1), Ordering::Relaxed);
@@ -85,7 +85,7 @@ pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, i
     } else if msg.text.as_deref().is_some_and(|text| !text.trim().starts_with('/')) {
         ("text", None)
     } else {
-        return Ok(vec![Reply::text(chat, link.locale.pick("Send text, a voice message, or a photo. To leave, send /cancel.", "لطفاً فقط متن، پیام صوتی یا عکس بفرستید. برای خروج /cancel را بزنید."))]);
+        return Ok(vec![Reply::text(chat, link.locale.pick("Send text, a voice message, or a photo. To leave, send /cancel.", "متن، پیام صوتی یا عکس بفرستید. برای خروج: /cancel"))]);
     };
     let content = if file.is_some() { msg.caption.as_deref() } else { msg.text.as_deref() };
     let blocked = content.is_some_and(has_contact) || msg.entities.iter().chain(&msg.caption_entities)
@@ -115,7 +115,7 @@ pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, i
     let loc = Locale::parse_or_default(&language);
     let label = chat_targets::label(pool, &link.profile_id, loc).await?;
     let text = format!("<b>{} {}</b>\n{}", loc.pick("Message from", "پیام از"), render::esc(&label), render::esc(content.unwrap_or("")));
-    let keyboard = vec![vec![button(loc.pick("Chats", "گفتگوها"), "talk:list")]];
+    let keyboard = vec![vec![button(loc.pick("Open chats", "باز کردن گفتگوها"), "talk:list")]];
     Ok(vec![match file {
         Some(file) => Reply::RelayMedia { chat_id: recipient, sender: link.clone(), match_id: id.into(), voice: kind == "voice", file_id: file.into(), caption: text, keyboard },
         None => Reply::RelayText { chat_id: recipient, sender: link.clone(), match_id: id.into(), text, keyboard },

@@ -60,9 +60,9 @@ impl UserError {
                         Locale::Fa => format!("«{label}» ذخیره نشد. دوباره تلاش کنید."),
                     }
                 }
-                None => locale.pick("Not saved; please try again.", "ذخیره نشد؛ لطفاً دوباره تلاش کنید.").to_owned(),
+                None => locale.pick("Your change wasn’t saved. Try again.", "تغییر شما ذخیره نشد. دوباره تلاش کنید.").to_owned(),
             },
-            Self::Busy { .. } => locale.pick("The bot is busy. Please try again in a moment.", "بات مشغول است. کمی بعد دوباره تلاش کنید.").to_owned(),
+            Self::Busy { .. } => locale.pick("The bot is busy. Wait a moment and try again.", "بات مشغول است. کمی بعد دوباره تلاش کنید.").to_owned(),
             Self::OutcomeUnknown { check: Target::Introduction(id), .. } => {
                 let data = format!("match:open:{id}");
                 if matches!(Callback::parse(&data), Some(Callback::MatchOpen(_))) {

@@ -594,8 +594,8 @@ async fn free_text_reaches_the_matchmaker_and_settings_work() {
     assert!(texts(&r).contains("Notifications: off"));
     assert!(!repo::link_by_chat(&pool, 100).await.unwrap().unwrap().notifications_enabled);
     // /cancel and unknown commands
-    assert!(texts(&say(&pool, 100, "/cancel").await).contains("cancelled"));
-    assert!(texts(&say(&pool, 100, "/dance").await).contains("did not understand"));
+    assert!(texts(&say(&pool, 100, "/cancel").await).contains("Canceled."));
+    assert!(texts(&say(&pool, 100, "/dance").await).contains("command isn’t recognized"));
     // a reply to an information request keeps its match
     repo::set_state(&pool, 100, &json!({"flow": "reply", "match_id": "m-1"})).await.unwrap();
     say(&pool, 100, "I studied at Shiraz University").await;
@@ -1549,7 +1549,7 @@ async fn a_photo_that_never_downloads_edits_its_acknowledgment_to_resend() {
     }
     let edits = api.edits.lock().unwrap();
     assert!(
-        edits.last().is_some_and(|(_, id, text)| *id == 901 && text.contains("couldn't be saved")),
+        edits.last().is_some_and(|(_, id, text)| *id == 901 && text.contains("wasn’t saved") && text.contains("Send it again")),
         "the acknowledgment asks for a resend after the last attempt: {edits:?}"
     );
 }
@@ -2775,7 +2775,7 @@ async fn registration_through_consent_in(pool: &SqlitePool, chat: i64, lang: &st
     let registration = say(pool, chat, "ادامه بدون شماره").await;
     let rendered = texts(&registration);
     let welcome = rendered.find("پاسخ به پرسش‌ها").expect("welcome offers the wizard");
-    let template = rendered.find(&super::render::profile_template_text()).expect("welcome supplies the template");
+    let template = rendered.find(&super::render::profile_template_text(Locale::Fa)).expect("welcome supplies the template");
     assert!(welcome < template);
     assert!(rendered[..template].contains("ارسال پروفایل کامل"));
     let link = repo::link_by_chat(pool, chat).await.unwrap().unwrap();
@@ -2980,7 +2980,7 @@ async fn legacy_phone_keyboard_is_cleared_once() {
     let cleared: i64 = sqlx::query_scalar("SELECT keyboard_cleared FROM mm_onboarding_sessions WHERE chat_id = 100")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(cleared, 1);
-    assert_eq!(api.sent.lock().unwrap().iter().filter(|(_, text)| text.contains("یا /menu را")).count(), 1);
+    assert_eq!(api.sent.lock().unwrap().iter().filter(|(_, text)| text.ends_with("\n/menu")).count(), 1);
 }
 
 #[tokio::test]
@@ -3523,7 +3523,7 @@ async fn consent_sends_the_welcome_separately_then_the_first_question() {
         .collect();
     assert_eq!(sends.len(), 3, "welcome, template, and question are separate: {sends:?}");
     assert!(sends[0].contains("ارسال پروفایل کامل") && sends[0].contains("پاسخ به پرسش‌ها"));
-    assert_eq!(sends[1], super::render::profile_template_text());
+    assert_eq!(sends[1], super::render::profile_template_text(Locale::Fa));
     assert!(sends[2].contains("نام و نام خانوادگی"), "{}", sends[2]);
     assert!(!sends[2].contains("گام"), "there is no step header: {}", sends[2]);
     assert!(!sends[2].contains("فقط مشاورتان"), "there is no sensitive note: {}", sends[2]);
@@ -3684,7 +3684,7 @@ async fn exit_on_a_free_text_question_pauses_and_start_resumes_there() {
         .callback_data
         .clone();
     let r = press(&pool, 100, &exit).await;
-    assert!(texts(&r).contains("Send /start whenever you want to continue."), "{}", texts(&r));
+    assert!(texts(&r).contains("Your draft is saved. Send /start to continue."), "{}", texts(&r));
     assert!(texts(&r).contains("What would you like to do?"), "the home menu follows: {}", texts(&r));
     assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["paused"], true);
     assert_eq!(registration_state(&pool, 100).await, "collecting", "the registration stays open");
@@ -3711,7 +3711,7 @@ async fn exit_in_the_edit_flow_preserves_the_question_without_saving() {
         .callback_data
         .clone();
     let r = press(&pool, 100, &exit).await;
-    assert!(texts(&r).contains("Send /start whenever you want to continue."), "{}", texts(&r));
+    assert!(texts(&r).contains("Your draft is saved. Send /start to continue."), "{}", texts(&r));
     assert!(texts(&r).contains("What would you like to do?"), "the home menu follows: {}", texts(&r));
     assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["paused"], true);
     assert!(texts(&say(&pool, 100, "/edit").await).contains("Question 1 of"));
@@ -3752,7 +3752,7 @@ async fn the_date_choice_prompt_uses_the_new_wording() {
     assert!(texts(&r).contains("تاریخ تولد"), "{}", texts(&r));
     let r = say(&pool, 100, "۷۰/۵/۵").await;
     let text = texts(&r);
-    assert!(text.contains("منظورت کدام تاریخ بود؟"), "{text}");
+    assert!(text.contains("کدام تاریخ را وارد کردید؟"), "{text}");
     assert!(!text.contains("کدام تاریخ را منظور داشتید؟"), "{text}");
 }
 
@@ -3846,7 +3846,7 @@ async fn a_template_with_five_differences_prompts_for_the_template() {
     let r = say(&pool, 100, &damaged).await;
     let text = texts(&r);
     assert!(text.contains("doesn't fit the template"), "{text}");
-    assert!(text.contains(&super::render::profile_template_text()), "{text}");
+    assert!(text.contains(&super::render::profile_template_text(Locale::En)), "{text}");
     assert!(inbox(&pool, "p1").await.is_empty());
     let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(stored.profile.get("full_name"), Some(&txt("Sara")));
@@ -3857,7 +3857,7 @@ async fn a_template_with_five_differences_prompts_for_the_template() {
 async fn blank_template_round_trips_without_saving() {
     let pool = test_pool().await;
     let profile_id = registration_through_consent(&pool, 100).await;
-    let template = super::render::profile_template_text();
+    let template = super::render::profile_template_text(Locale::En);
     let registry = MmRepository::registry(&pool).await.unwrap();
     assert_eq!(matchmaking_core::candidate_template_match(&registry, &template).differences(), 0);
     assert_eq!(matchmaking_core::template_filled_lines(&registry, &template), 0);
@@ -3866,6 +3866,51 @@ async fn blank_template_round_trips_without_saving() {
     assert!(texts(&say(&pool, 100, &template).await).contains("The template was empty"));
     assert!(!super::candidate_jobs::used_template(&pool, &profile_id).await.unwrap());
     assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["current"], "full_name");
+}
+
+#[test]
+fn candidate_copy_language_parity() {
+    let registry = matchmaking_core::default_registry();
+    for locale in [Locale::En, Locale::Fa] {
+        let template = super::render::profile_template_text(locale);
+        assert_eq!(matchmaking_core::candidate_template_match(&registry, &template).differences(), 0);
+        assert_eq!(matchmaking_core::template_filled_lines(&registry, &template), 0);
+        let name = template.lines().next().unwrap();
+        let filled = format!("{name} Sara");
+        assert_eq!(matchmaking_core::labelled_raw(&registry, &filled, "full_name").as_deref(), Some("Sara"));
+        let help = super::render::help_text(locale);
+        for command in ["/template", "/profile", "/introductions", "/questionnaires", "/forget"] {
+            assert!(help.contains(command));
+            if locale == Locale::Fa {
+                assert!(help.lines().any(|line| line.ends_with(command) || line.contains(&format!("{command} یا /"))));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_copy_glossary() {
+    let pool = test_pool().await;
+    for (chat, locale) in [(100, Locale::En), (101, Locale::Fa)] {
+        let profile = chat.to_string();
+        make_profile(&pool, &profile, &[("full_name", txt("Sara"))]).await;
+        link(&pool, &profile, chat).await;
+        repo::set_language(&pool, &profile, locale).await.unwrap();
+        let menu = say(&pool, chat, "/menu").await;
+        let settings = say(&pool, chat, "/settings").await;
+        let keyboards = [first_keyboard(&menu).unwrap(), first_keyboard(&settings).unwrap()];
+        let labels = keyboards.iter().flatten().flatten().map(|button| button.text.as_str()).collect::<Vec<_>>();
+        assert!(labels.contains(&locale.pick("Message my matchmaker", "پیام به مشاور")));
+        assert!(labels.contains(&locale.pick("Request data deletion", "درخواست حذف داده‌ها")));
+        assert!(labels.contains(&locale.pick("Disconnect this chat", "قطع اتصال این گفتگو")));
+        let receipt = texts(&press(&pool, chat, "forget:y").await);
+        assert!(receipt.contains(locale.pick("Data deletion requested", "درخواست حذف داده‌ها")));
+        let receipt = format!("{receipt}\n{}", texts(&press(&pool, chat, "unlink:y").await));
+        for banned in ["مچ‌میکر", "مچ میکر", "My matches", "Delete my data"] {
+            assert!(!receipt.contains(banned));
+            assert!(labels.iter().all(|label| !label.contains(banned)));
+        }
+    }
 }
 
 #[tokio::test]

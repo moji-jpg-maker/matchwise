@@ -144,7 +144,7 @@ pub(crate) fn ask_field_opts(
     text.push_str(&format!("<b>{}</b>\n", render::esc(&label)));
     // A short hint only where it helps.
     let hint = match def.key.as_str() {
-        "date_of_birth" => Some(loc.pick("For example 1370/5/5 or 1991-07-27.", "مثلاً ۱۳۷۰/۵/۵ یا 1991-07-27.")),
+        "date_of_birth" => Some(loc.pick("For example 1370/5/5 or 1991-07-27.", "مثلاً ۱۳۷۰/۵/۵ یا ۱۹۹۱-۰۷-۲۷.")),
         "height_cm" => Some(loc.pick("In centimetres.", "به سانتی‌متر.")),
         "siblings_count" => Some(loc.pick("For example 2 sisters and 1 brother.", "مثلاً ۲ خواهر و ۱ برادر")),
         "partner_age_min" | "partner_height_min" => Some(loc.pick("For example 25 to 32.", "مثلاً ۲۵ تا ۳۲.")),
@@ -188,12 +188,12 @@ pub(crate) fn ask_field_opts(
                 2,
             );
             if wizard {
-                kb.push(vec![button(loc.pick("Done", "انجام شد"), cb("done"))]);
+                kb.push(vec![button(loc.pick("Save choices", "ذخیره گزینه‌ها"), cb("done"))]);
                 partner_skip(&mut kb);
                 partner_skip_all(&mut kb);
                 wizard_nav(&mut kb);
             } else {
-                kb.push(vec![button(loc.pick("Done", "انجام شد"), cb("done"))]);
+                kb.push(vec![button(loc.pick("Save choices", "ذخیره گزینه‌ها"), cb("done"))]);
                 partner_skip_all(&mut kb);
             }
             Reply::with_keyboard(chat_id, text, kb)

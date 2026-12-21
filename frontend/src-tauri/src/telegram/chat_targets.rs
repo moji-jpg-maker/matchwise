@@ -93,7 +93,7 @@ pub(super) async fn picker_page(pool: &SqlitePool, link: &repo::Link, prompt: &s
     }
     keyboard.extend(page.controls("chats", link.locale));
     let check = if matches!(current, Some((None, None))) { "✅ " } else { "" };
-    keyboard.push(vec![button(format!("{check}{}", link.locale.pick("Your matchmaker", "مشاور شما")), "talk:mm")]);
+    keyboard.push(vec![button(format!("{check}{}", link.locale.pick("Message my matchmaker", "پیام به مشاور")), "talk:mm")]);
     keyboard.push(super::home::back_row(link.locale));
     Ok(vec![Reply::with_keyboard(link.chat_id, prompt, keyboard)])
 }

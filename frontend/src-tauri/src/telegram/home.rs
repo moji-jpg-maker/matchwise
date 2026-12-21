@@ -70,13 +70,13 @@ fn home_keyboard(loc: Locale, introductions: usize, questionnaires: usize) -> Ke
         if count == 0 { label.to_owned() } else { format!("{label} ({})", matchmaking_core::localize_digits(loc, &count.to_string())) }
     };
     vec![
-        vec![button(loc.pick("My profile", "پروفایل من"), "home:profile")],
-        vec![button(badge(loc.pick("Introductions", "معرفی‌ها"), introductions), "home:matches"),
-             button(loc.pick("Chats", "گفتگوها"), "home:chats")],
-        vec![button(badge(loc.pick("Questionnaires", "پرسشنامه‌ها"), questionnaires), "home:q"),
-             button(loc.pick("Activity", "فعالیت‌ها"), "home:inbox")],
+        vec![button(loc.pick("View profile", "دیدن پروفایل"), "home:profile")],
+        vec![button(badge(loc.pick("View introductions", "دیدن معرفی‌ها"), introductions), "home:matches"),
+             button(loc.pick("Open chats", "باز کردن گفتگوها"), "home:chats")],
+        vec![button(badge(loc.pick("Open questionnaires", "باز کردن پرسشنامه‌ها"), questionnaires), "home:q"),
+             button(loc.pick("View activity", "دیدن فعالیت‌ها"), "home:inbox")],
         vec![button(loc.pick("Message my matchmaker", "پیام به مشاور"), "home:msg")],
-        vec![button(loc.pick("Settings", "تنظیمات"), "home:settings")],
+        vec![button(loc.pick("Open settings", "باز کردن تنظیمات"), "home:settings")],
     ]
 }
 
@@ -120,7 +120,7 @@ pub(super) fn settings(link: &Link, message_id: Option<i64>) -> Reply {
         Locale::Fa => format!("<b>تنظیمات</b>\nاعلان‌ها: {state}"),
     };
     Reply::menu(link.chat_id, message_id, text, vec![
-        vec![button(loc.pick("Language", "زبان"), "set:lang")],
+        vec![button(loc.pick("Change language", "تغییر زبان"), "set:lang")],
         vec![button(label, action)],
         vec![button(loc.pick("Disconnect this chat", "قطع اتصال این گفتگو"), "set:unlink")],
         vec![button(loc.pick("Request data deletion", "درخواست حذف داده‌ها"), "set:forget")],
@@ -156,8 +156,8 @@ pub(super) async fn profile_screen(pool: &SqlitePool, link: &Link, message_id: O
     let context = super::engine::completion_ctx(pool, &link.profile_id).await?;
     let text = render::profile_summary(loc, &p.profile, &reg, &context);
     let keyboard = vec![
-        vec![button(loc.pick("Edit", "ویرایش"), "home:edit")],
-        vec![button(loc.pick("Photos", "عکس‌ها"), "home:photos"), button(loc.pick("Preferences", "ترجیح‌ها"), "home:prefs")],
+        vec![button(loc.pick("Edit profile", "ویرایش پروفایل"), "home:edit")],
+        vec![button(loc.pick("Manage photos", "مدیریت عکس‌ها"), "home:photos"), button(loc.pick("Manage preferences", "مدیریت ترجیح‌ها"), "home:prefs")],
         back_row(loc),
     ];
     Ok(vec![Reply::menu(link.chat_id, message_id, text, keyboard)])
