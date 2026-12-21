@@ -1,0 +1,22 @@
+{
+  "terms": {
+    "matchmaker": [],
+    "مشاور": ["مچ‌میکر", "مچ میکر"],
+    "introduction": [],
+    "معرفی": [],
+    "chat": [],
+    "گفتگو": [],
+    "Activity": [],
+    "فعالیت‌ها": [],
+    "Request data deletion": ["Delete my data"],
+    "درخواست حذف داده‌ها": [],
+    "Disconnect this chat": [],
+    "قطع اتصال این گفتگو": [],
+    "Matches": [],
+    "تطبیق‌ها": ["افراد متناسب"],
+    "Agent": [],
+    "دستیار هوشمند": ["عامل"]
+  },
+  "names": ["Matchwise", "Telegram"],
+  "ignore": ["docs/**", "**/*.generated.*"]
+}

@@ -27,4 +27,4 @@ pub mod types;
 pub mod worker;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

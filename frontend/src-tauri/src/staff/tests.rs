@@ -264,6 +264,34 @@ async fn a_reload_adds_and_removes_members_without_a_restart() {
 }
 
 #[tokio::test]
+async fn phase_zero_staff_reply_invariants() {
+    use crate::telegram::tests::assert_reply_payloads;
+
+    let pool = test_pool().await;
+    let (runtime, _) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(runtime);
+    let profile = uuid::Uuid::new_v4().to_string();
+    seed_profile(&pool, &profile, &[]).await;
+    let open = format!("pr:open:{profile}");
+    let edit = format!("pr:edit:{profile}");
+    for (index, (chat, data)) in [
+        (1, open.as_str()),
+        (1, edit.as_str()),
+        (1, "unknown"),
+        (2, open.as_str()),
+    ].into_iter().enumerate() {
+        let update = tap(index as i64, chat, data);
+        let replies = handle_update(&pool, &update, &ctx).await.unwrap();
+        assert_reply_payloads(&replies);
+        let answers: Vec<_> = replies.iter().filter_map(|reply| match reply {
+            Reply::AnswerCallback { id, .. } => Some(id.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(answers, ["cb1"], "{chat}: {data}");
+    }
+}
+
+#[tokio::test]
 async fn the_home_menu_edits_in_place_and_callback_data_fits() {
     let pool = test_pool().await;
     let (rt, _api) = runtime(vec![owner(3)]);

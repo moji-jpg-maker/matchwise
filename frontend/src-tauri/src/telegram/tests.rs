@@ -64,11 +64,48 @@ fn document(chat: i64, name: &str, mime: &str, size: i64) -> Update {
 }
 
 async fn say(pool: &SqlitePool, chat: i64, text: &str) -> Vec<Reply> {
-    handle_update(pool, msg(chat, text)).await.unwrap()
+    let replies = handle_update(pool, msg(chat, text)).await.unwrap();
+    assert_reply_payloads(&replies);
+    replies
 }
 
 async fn press(pool: &SqlitePool, chat: i64, data: &str) -> Vec<Reply> {
     handle_update(pool, tap(chat, data)).await.unwrap()
+}
+
+pub(crate) fn assert_keyboard_budget(keyboard: &Keyboard) {
+    for button in keyboard.iter().flatten() {
+        assert!((1..=64).contains(&button.callback_data.len()), "callback exceeds byte budget: {button:?}");
+    }
+}
+
+pub(crate) fn assert_reply_payloads(replies: &[Reply]) {
+    for reply in replies {
+        let (text, keyboard) = match reply {
+            Reply::Send { text, keyboard, .. }
+            | Reply::Edit { text, keyboard, .. }
+            | Reply::Receipt { text, keyboard, .. }
+            | Reply::BatchReceipt { text, keyboard, .. }
+            | Reply::JobStatus { text, keyboard, .. } => (Some(text), keyboard.as_ref()),
+            Reply::Menu { text, keyboard, .. }
+            | Reply::RelayText { text, keyboard, .. }
+            | Reply::RelayMedia { caption: text, keyboard, .. } => (Some(text), Some(keyboard)),
+            Reply::RemoveKeyboard { text, .. }
+            | Reply::Document { caption: text, .. }
+            | Reply::PhotoAck { text, .. }
+            | Reply::CandidateJobStatus { text, .. }
+            | Reply::Ephemeral { text, .. } => (Some(text), None),
+            Reply::AnswerCallback { text, .. } => (text.as_ref(), None),
+            Reply::EditMarkup { keyboard, .. } => (None, keyboard.as_ref()),
+            Reply::Delete { .. } | Reply::SendPhotos { .. } => (None, None),
+        };
+        if let Some(text) = text {
+            assert!(!text.trim().is_empty(), "empty text in {reply:?}");
+        }
+        if let Some(keyboard) = keyboard {
+            assert_keyboard_budget(keyboard);
+        }
+    }
 }
 
 /// All visible text of a set of replies (messages and toasts).
@@ -4643,6 +4680,7 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
     let (mine, mine_path) = add_photo("p1").await;
     let (theirs, _) = add_photo("p2").await;
 
+    assert_reply_payloads(&press(&pool, 100, "home:photos").await);
     let r = handle_update_with_store(&pool, tap(100, &format!("ph:del:{}", theirs.id)), Some(&store)).await.unwrap();
     assert!(texts(&r).contains("not yours"), "{}", texts(&r));
     assert!(PhotoRepo::get(&pool, "p2", &theirs.id).await.unwrap().is_some());
@@ -4663,10 +4701,12 @@ async fn an_assigned_questionnaire_push_carries_a_start_button_that_asks_the_fir
     let rows = repo::outbox_for_profile(&pool, "p1", 10).await.unwrap();
     let push = rows.iter().find(|r| r.kind == "questionnaire_assigned").expect("the push is queued");
     let kb = push.keyboard.as_ref().expect("the push has a Start button");
+    assert_keyboard_budget(kb);
     let token = format!("q:start:{}", assigned.response.id);
     assert!(kb.iter().flatten().any(|b| b.callback_data == token), "{kb:?}");
 
     let r = press(&pool, 100, &token).await;
+    assert_reply_payloads(&r);
     assert!(texts(&r).contains("Question 1"), "{}", texts(&r));
 }
 
@@ -4697,6 +4737,51 @@ async fn erasing_a_profile_queues_a_farewell_that_is_sent_once_and_removed() {
 struct CaretApi {
     answers: Mutex<Vec<Option<String>>>,
     actions: Mutex<Vec<String>>,
+}
+
+#[tokio::test]
+async fn phase_zero_candidate_button_presses_are_answered_once() {
+    let pool = test_pool().await;
+    let profile = uuid::Uuid::new_v4().to_string();
+    make_profile(&pool, &profile, &[("full_name", txt("Sara"))]).await;
+    link(&pool, &profile, 100).await;
+    let ctx = ctx(0);
+    let api = CaretApi::default();
+    for (index, (chat, data)) in [
+        (100, "home:profile"),
+        (100, "home:profile"),
+        (100, "match:open:missing"),
+        (100, "unknown"),
+        (200, "home:profile"),
+    ].into_iter().enumerate() {
+        let mut update = tap(chat, data);
+        update.update_id = 100 + index as i64;
+        let callback = update.callback_query.as_mut().unwrap();
+        callback.id = format!("phase-zero-{index}");
+        api.answers.lock().unwrap().clear();
+        super::worker::process_update(&pool, &api, update, &ctx).await.unwrap();
+        assert_eq!(api.answers.lock().unwrap().len(), 1, "{chat}: {data}");
+    }
+}
+
+#[test]
+fn phase_zero_introduction_keyboards_fit_real_match_ids() {
+    let match_id = uuid::Uuid::new_v4().to_string();
+    for locale in [Locale::En, Locale::Fa] {
+        assert_keyboard_budget(&notify::intro_keyboard(locale, &match_id));
+        assert_keyboard_budget(&super::engine::outcome_keyboard(locale, &match_id));
+    }
+}
+
+#[tokio::test]
+async fn phase_zero_operator_replies_have_text() {
+    let pool = test_pool().await;
+    let ctx = ctx(100);
+    for command in ["/help", "/ops status", "/ops veto bad-id", "/ops unknown"] {
+        let replies = super::admin::intercept(&pool, &msg(100, command), &ctx).await.unwrap();
+        assert!(!replies.is_empty(), "{command}");
+        assert_reply_payloads(&replies);
+    }
 }
 
 #[async_trait]

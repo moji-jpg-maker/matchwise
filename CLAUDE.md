@@ -29,6 +29,12 @@ Planning docs: `docs/matchmaking/PLAN.md` (roadmap) and `docs/matchmaking/M0_AUD
   The agentic assistant is M12 (`docs/matchmaking/M12_STATUS.md`); build it only phase by phase, and every agent action
   goes through `autonomy::decide` and records its actor.
 
+### Telegram UI writing
+
+Use the [Telegram glossary](docs/telegram/GLOSSARY.md) and `ux-writing.json`.
+Use sentence case, name the action on buttons, and give errors a next step.
+Verify Rust-rendered copy in conversation tests.
+
 ### Download progress events
 - Built-in model downloads emit `builtin-ai-download-progress` with `{model, progress 0-100, downloaded_mb, total_mb, speed_mbps, status, error?}`; `status` is `downloading`, `completed`, `error` or `cancelled`.
 - `completed` is emitted only after validation finishes, so the UI must not treat `progress >= 100` as done. Filter events by `model`.
