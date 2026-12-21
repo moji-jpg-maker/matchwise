@@ -350,17 +350,11 @@ pub(crate) async fn remind_profile(pool: &SqlitePool, profile_id: String) -> Res
         photo_count: photos.get(&profile_id).copied().unwrap_or(0),
     };
     let report = p.profile.completion_report(&reg, &ctx);
-    let mut missing: Vec<String> = vec![];
-    for issue in &report.issues {
-        if !missing.contains(&issue.field) {
-            missing.push(issue.field.clone());
-        }
-    }
-    let labels: Vec<String> = missing.iter().filter_map(|k| reg.get(k).map(|d| d.label_for(link.locale).to_string())).collect();
-    if labels.is_empty() {
+
+    if report.is_complete() {
         return Err("Nothing is missing from this profile".into());
     }
-    repo::enqueue(pool, &profile_id, "profile_reminder", &render::reminder_profile_text(link.locale, &labels), None, None).await.map_err(err)?;
+    repo::enqueue(pool, &profile_id, "profile_reminder", &render::reminder_profile_text(link.locale, &report, &reg), None, None).await.map_err(err)?;
     Ok(())
 }
 
@@ -422,7 +416,7 @@ pub async fn tg_outbox(state: State<'_, AppState>, profile_id: String) -> Result
     let rows = repo::outbox_for_profile(state.db_manager.pool(), &profile_id, 50).await.map_err(err)?;
     Ok(rows
         .into_iter()
-        .map(|r| OutboxView { kind: r.kind, text: render::plain(&r.text), status: r.status, attempts: r.attempts, created_at: r.created_at, sent_at: r.sent_at, last_error: r.last_error })
+        .map(|r| OutboxView { kind: r.kind, text: if r.status == "failed" { String::new() } else { render::plain(&r.text) }, status: r.status, attempts: r.attempts, created_at: r.created_at, sent_at: r.sent_at, last_error: r.last_error.as_deref().map(|error| repo::delivery_error_category(Some(error)).into()) })
         .collect())
 }
 
@@ -430,21 +424,32 @@ pub async fn tg_outbox(state: State<'_, AppState>, profile_id: String) -> Result
 pub struct ActivityView {
     pub id: i64,
     pub kind: String,
+    pub message_kind: Option<String>,
+    pub error_category: Option<&'static str>,
     pub profile_id: Option<String>,
     pub created_at: String,
 }
 
 #[tauri::command]
 pub async fn tg_activity(state: State<'_, AppState>) -> Result<Vec<ActivityView>, String> {
-    let rows: Vec<(i64, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, kind, profile_id, created_at FROM mm_activity WHERE audience = 'staff' ORDER BY id DESC LIMIT 30",
+    let rows: Vec<(i64, String, Option<String>, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT a.id, a.kind, a.profile_id, a.created_at, o.kind, o.last_error FROM mm_activity a
+         LEFT JOIN mm_outbox o ON a.dedupe_key = 'outbox:' || o.id || ':staff:failed'
+         WHERE a.audience = 'staff' ORDER BY a.id DESC LIMIT 30",
     ).fetch_all(state.db_manager.pool()).await.map_err(err)?;
-    Ok(rows.into_iter().map(|(id, kind, profile_id, created_at)| ActivityView { id, kind, profile_id, created_at }).collect())
+    Ok(rows.into_iter().map(|(id, kind, profile_id, created_at, message_kind, error)| {
+        let failed = kind == "delivery_failed";
+        ActivityView { id, kind, profile_id: profile_id.map(|id| id.chars().take(8).collect()), created_at,
+            message_kind: message_kind.or_else(|| failed.then(|| "identity_notice".into())),
+            error_category: failed.then(|| repo::delivery_error_category(error.as_deref())) }
+    }).collect())
 }
 
 #[tauri::command]
-pub async fn tg_identity_reviews(state: State<'_, AppState>) -> Result<Vec<super::registration::IdentityReview>, String> {
-    super::registration::identity_reviews(state.db_manager.pool()).await
+pub async fn tg_identity_reviews(state: State<'_, AppState>, locale: Option<String>) -> Result<Vec<super::registration::IdentityReview>, String> {
+    let locale = matchmaking_core::Locale::parse_or_default(locale.as_deref().unwrap_or_default());
+    Ok(super::registration::identity_reviews(state.db_manager.pool()).await?
+        .into_iter().map(|review| review.localized(locale)).collect())
 }
 
 #[tauri::command]

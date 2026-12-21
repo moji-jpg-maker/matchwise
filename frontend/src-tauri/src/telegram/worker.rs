@@ -559,6 +559,14 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     let callback_id = update.callback_query.as_ref().map(|c| c.id.clone());
     let callback_chat = update.callback_query.as_ref().map(|c| c.from.id);
     let photo = update.message.as_ref().is_some_and(|message| message.photo.is_some() || message.document.as_ref().and_then(|document| document.mime_type.as_deref()).is_some_and(|mime| mime.starts_with("image/")));
+    let contact = update.message.as_ref().is_some_and(|message| message.contact.is_some());
+    if ctx.bot == repo::Bot::Candidate && from_person && !contact {
+        if let Some(chat_id) = chat {
+            if let Err(error) = clear_legacy_phone_keyboard(pool, api, chat_id).await {
+                log::debug!("Could not clear a legacy phone keyboard: {error}");
+            }
+        }
+    }
     let handler = || async {
         if let Some(post) = &update.channel_post {
             // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
@@ -600,7 +608,16 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         Err(e) => {
             log::error!("Telegram update failed: {e}");
             match chat {
-                Some(c) => vec![Reply::text(c, if photo { render::photo_save_error().to_string() } else { render::generic_error(error_locale(pool, ctx, c).await) })],
+                Some(c) => vec![Reply::text(c, if photo {
+                    render::photo_save_error().to_string()
+                } else {
+                    let locale = error_locale(pool, ctx, c).await;
+                    if ctx.bot == repo::Bot::Candidate && e.starts_with(super::engine::SAVE_ERROR_PREFIX) {
+                        locale.pick("Not saved; please try again.", "ذخیره نشد؛ لطفاً دوباره تلاش کنید.").to_string()
+                    } else {
+                        render::generic_error(locale)
+                    }
+                })],
                 None => vec![],
             }
         }
@@ -614,6 +631,13 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
             continue;
         }
         let delivered = deliver_reply_with_retry(pool, api, r, ctx, Some((id, index))).await;
+        if delivered && ctx.bot == repo::Bot::Candidate {
+            if let Reply::RemoveKeyboard { chat_id, .. } = r {
+                if let Err(error) = mark_phone_keyboard_cleared(pool, *chat_id).await {
+                    log::debug!("Could not record phone keyboard cleanup: {error}");
+                }
+            }
+        }
         if delivered && !first_response {
             first_response = true;
             metrics::observe_telegram_first_response(ctx.bot.as_str(), started.elapsed().as_secs_f64());
@@ -629,6 +653,30 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     if let Some((chat_id, data)) = &callback {
         press_finished(ctx.bot, *chat_id, data);
     }
+    Ok(())
+}
+
+pub(super) async fn clear_legacy_phone_keyboards(pool: &SqlitePool, api: &dyn TelegramApi) -> Result<(), String> {
+    let chats: Vec<i64> = sqlx::query_scalar("SELECT chat_id FROM mm_onboarding_sessions WHERE state = 'contact' AND keyboard_cleared = 0")
+        .fetch_all(pool).await.map_err(err)?;
+    for chat_id in chats {
+        clear_legacy_phone_keyboard(pool, api, chat_id).await?;
+    }
+    Ok(())
+}
+
+async fn clear_legacy_phone_keyboard(pool: &SqlitePool, api: &dyn TelegramApi, chat_id: i64) -> Result<(), String> {
+    let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'contact' AND keyboard_cleared = 0)")
+        .bind(chat_id).fetch_one(pool).await.map_err(err)?;
+    if pending && api.send_remove_keyboard(chat_id, "لطفاً شماره تلفن خود را تایپ کنید یا /menu را برای ادامه بفرستید.").await.is_ok() {
+        mark_phone_keyboard_cleared(pool, chat_id).await.map_err(err)?;
+    }
+    Ok(())
+}
+
+async fn mark_phone_keyboard_cleared(pool: &SqlitePool, chat_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE mm_onboarding_sessions SET keyboard_cleared = 1 WHERE chat_id = ? AND keyboard_cleared = 0")
+        .bind(chat_id).execute(pool).await?;
     Ok(())
 }
 
@@ -933,7 +981,7 @@ async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, repl
     match result {
         Ok(()) => true,
         Err(e) => {
-            if matches!(e, TgError::Network(_) | TgError::Other(_)) {
+            if !cosmetic {
                 if let (Some((update_id, index)), Reply::Send { chat_id, text, keyboard }) = (key, reply) {
                     if let Err(error) = repo::enqueue_reply_retry(pool, ctx.bot, update_id, index, *chat_id, text, keyboard.as_ref()).await {
                         log::warn!("could not queue a failed reply: {error}");
@@ -941,12 +989,12 @@ async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, repl
                 }
             }
             match (&e, reply) {
-                (TgError::Forbidden, Reply::Send { chat_id, .. } | Reply::RequestContact { chat_id, .. } | Reply::RemoveKeyboard { chat_id, .. }) => {
+                (TgError::Forbidden, Reply::Send { chat_id, .. } | Reply::RemoveKeyboard { chat_id, .. }) => {
                     // The person blocked the bot: no more messages to them, and one count for the operator alert.
                     let _ = repo::set_notifications_by_chat(pool, *chat_id, false).await;
                     touch(&ctx.status, |s| s.blocked_users += 1);
                 }
-                (_, Reply::Send { .. } | Reply::RequestContact { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
+                (_, Reply::Send { .. } | Reply::RemoveKeyboard { .. }) => log::warn!("could not send a reply: {e}"),
                 (_, Reply::RelayText { .. } | Reply::RelayMedia { .. }) => log::warn!("could not relay a chat message: {e}"),
                 _ => {}
             }
@@ -1145,6 +1193,9 @@ impl TelegramRuntime {
         let me = api.get_me().await?;
         if bot == repo::Bot::Candidate {
             let _ = api.set_commands().await; // cosmetic; the staff bot pushes scoped menus instead
+            if let Err(error) = clear_legacy_phone_keyboards(&pool, api.as_ref()).await {
+                log::warn!("Could not clear legacy phone keyboards: {error}");
+            }
         }
         repo::set_meta(&pool, username_meta_key(bot), &me.username).await.map_err(|e| TgError::Other(e.to_string()))?;
         let run = self.status.lock().map(|s| s.run).unwrap_or(0) + 1;

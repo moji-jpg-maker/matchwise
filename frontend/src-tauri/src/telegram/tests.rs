@@ -77,7 +77,7 @@ fn texts(replies: &[Reply]) -> String {
         .iter()
         .filter_map(|r| match r {
             Reply::Send { text, .. } => Some(text.clone()),
-            Reply::Menu { text, .. } => Some(text.clone()),
+            Reply::Menu { text, .. } | Reply::RemoveKeyboard { text, .. } => Some(text.clone()),
             Reply::AnswerCallback { text: Some(t), .. } => Some(t.clone()),
             Reply::PhotoAck { text, .. } => Some(text.clone()),
             Reply::BatchReceipt { text, .. } => Some(text.clone()),
@@ -1926,15 +1926,11 @@ async fn agent_follow_up_templates_deliver_and_buttons_preserve_candidate_author
                 .await
                 .unwrap()
                 .unwrap();
-            let labels = profile
-                .profile
-                .missing_required(&registry)
-                .iter()
-                .filter_map(|k| registry.get(k).map(|d| d.label_for(locale).to_owned()))
-                .collect::<Vec<_>>();
+            let context = super::engine::completion_ctx(&pool, "pa").await.unwrap();
+            let report = profile.profile.completion_report(&registry, &context);
             assert_eq!(
                 profile_message.text,
-                super::render::reminder_profile_text(locale, &labels)
+                super::render::reminder_profile_text(locale, &report, &registry)
             );
             let api = MockApi::default();
             assert_eq!(flush_outbox(&pool, &api, &outbox_store()).await.unwrap().sent, 5);
@@ -2706,7 +2702,7 @@ async fn registration_through_consent_in(pool: &SqlitePool, chat: i64, lang: &st
     let nonce = challenge_nonce(&start);
     press(pool, chat, &format!("reg:human:{nonce}")).await;
     let consent = press(pool, chat, "reg:consent:y").await;
-    assert!(consent.iter().any(|reply| matches!(reply, Reply::RequestContact { .. })));
+    assert!(first_keyboard(&consent).unwrap().iter().flatten().any(|button| button.callback_data == "reg:phone:skip"));
     assert!(repo::link_by_chat(pool, chat).await.unwrap().is_none());
     let registration = say(pool, chat, "ادامه بدون شماره").await;
     let rendered = texts(&registration);
@@ -2797,6 +2793,22 @@ async fn reconnect_replays_delivery_without_resaving_a_template() {
 }
 
 #[tokio::test]
+async fn failed_template_continuation_is_queued_once_per_job_reply() {
+    let pool = test_pool().await;
+    make_profile(&pool, "existing", &[]).await;
+    link(&pool, "existing", 100).await;
+    let api = MockApi::default();
+    api.script(vec![Err(TgError::Network("offline".into())); 2]);
+    let replies = [Reply::text(100, "Continue your profile")];
+    for _ in 0..2 {
+        super::candidate_jobs::deliver_continuation(&pool, &api, 42, &replies).await.unwrap();
+    }
+    let rows = repo::outbox_for_profile(&pool, "existing", 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "Continue your profile");
+}
+
+#[tokio::test]
 async fn direct_reply_retry_is_deduplicated_for_the_original_chat() {
     let pool = test_pool().await;
     make_profile(&pool, "existing", &[]).await;
@@ -2808,6 +2820,98 @@ async fn direct_reply_retry_is_deduplicated_for_the_original_chat() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].chat_id, Some(100));
     assert_eq!(rows[0].text, "Saved");
+}
+
+#[tokio::test]
+async fn weak_or_ambiguous_identity_matches_go_to_review() {
+    for (input, profile_count, already_linked, match_type) in [
+        ("09121234567", 2, false, "Multiple matches"),
+        ("ادامه بدون شماره", 1, false, "Telegram username"),
+        ("Full name: Private Name\nDate of birth: 1992-07-19", 1, false, "Name and birth date"),
+        ("09121234567", 1, true, "Phone and Telegram username"),
+    ] {
+        let pool = test_pool().await;
+        for id in ["existing", "duplicate"].into_iter().take(profile_count) {
+            let mut fields = vec![("full_name", txt("Private Name")), ("date_of_birth", txt("1992-07-19"))];
+            if !input.contains('\n') {
+                fields.push(("telegram_username", txt("test_user")));
+            }
+            if input == "09121234567" {
+                fields.push(("phone", txt("+989121234567")));
+            }
+            make_profile(&pool, id, &fields).await;
+        }
+        if already_linked {
+            link(&pool, "existing", 200).await;
+        }
+        let start = say(&pool, 100, "/start").await;
+        press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
+        press(&pool, 100, "reg:consent:y").await;
+        let replies = texts(&say(&pool, 100, input).await);
+        assert!(replies.contains("انتظار بررسی"), "{input}: {replies}");
+        assert!(!replies.contains("Private Name"));
+        assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
+        let review = super::registration::identity_reviews(&pool).await.unwrap().pop().unwrap();
+        assert_eq!(review.match_type, match_type);
+        assert_eq!(review.profile_ids.len(), profile_count);
+    }
+}
+
+#[tokio::test]
+async fn failed_candidate_write_is_reported_without_saving() {
+    let pool = test_pool().await;
+    let profile = registration_through_consent(&pool, 100).await;
+    let api = MockApi::default();
+    let context = ctx(0);
+    sqlx::query("CREATE TRIGGER reject_profile_write BEFORE UPDATE OF data ON mm_profiles BEGIN SELECT RAISE(ABORT, 'write refused'); END")
+        .execute(&pool).await.unwrap();
+    let update = numbered(800, 100, "Test Candidate");
+    super::worker::process_update(&pool, &api, update.clone(), &context).await.unwrap();
+    super::worker::process_update(&pool, &api, update, &context).await.unwrap();
+    let sent = api.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].1.contains("Not saved; please try again."));
+    assert!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().profile.get("full_name").is_none());
+
+    sqlx::query("DROP TABLE mm_profile_photos").execute(&pool).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(801, 100, "/profile"), &context).await.unwrap();
+    let sent = api.sent.lock().unwrap();
+    assert!(sent.last().unwrap().1.contains("Sorry"));
+    assert!(!sent.last().unwrap().1.contains("Not saved"));
+}
+
+#[tokio::test]
+async fn menu_resumes_phone_onboarding_and_registration() {
+    let pool = test_pool().await;
+    repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
+    let start = say(&pool, 100, "/menu").await;
+    press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
+    press(&pool, 100, "reg:consent:y").await;
+    assert!(first_keyboard(&say(&pool, 100, "/menu").await).unwrap().iter().flatten().any(|button| button.callback_data == "reg:phone:skip"));
+    press(&pool, 100, "reg:phone:skip").await;
+    let before = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    say(&pool, 100, "/menu").await;
+    let after = repo::get_state(&pool, 100).await.unwrap().unwrap();
+    assert_eq!(before["current"], after["current"]);
+    assert_eq!(before["queue"], after["queue"]);
+}
+
+#[tokio::test]
+async fn legacy_phone_keyboard_is_cleared_once() {
+    let pool = test_pool().await;
+    let api = MockApi::default();
+    sqlx::query("INSERT INTO mm_onboarding_sessions (chat_id, telegram_user_id, state, challenge, created_at, updated_at)
+        VALUES (100, 100, 'contact', 'test', datetime('now'), datetime('now'))")
+        .execute(&pool).await.unwrap();
+    api.script(vec![Err(TgError::Network("offline".into()))]);
+    super::worker::clear_legacy_phone_keyboards(&pool, &api).await.unwrap();
+    let context = ctx(0);
+    super::worker::process_update(&pool, &api, numbered(801, 100, "/menu"), &context).await.unwrap();
+    super::worker::process_update(&pool, &api, numbered(802, 100, "/menu"), &context).await.unwrap();
+    let cleared: i64 = sqlx::query_scalar("SELECT keyboard_cleared FROM mm_onboarding_sessions WHERE chat_id = 100")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(cleared, 1);
+    assert_eq!(api.sent.lock().unwrap().iter().filter(|(_, text)| text.contains("یا /menu را")).count(), 1);
 }
 
 #[tokio::test]
@@ -2824,7 +2928,7 @@ async fn onboarding_checks_phone_and_private_answers_before_linking() {
         let start = say(&pool, chat, "/start").await;
         press(&pool, chat, &format!("reg:human:{}", challenge_nonce(&start))).await;
         press(&pool, chat, "reg:consent:y").await;
-        let challenge = texts(&share_contact(&pool, chat, "۰۹۱۲۱۲۳۴۵۶۷").await);
+        let challenge = texts(&say(&pool, chat, "۰۹۱۲۱۲۳۴۵۶۷").await);
         assert!(challenge.contains("محل سکونت"), "{challenge}");
         assert!(!challenge.contains("کرج") && !challenge.contains("Hidden"));
         assert!(repo::link_by_chat(&pool, chat).await.unwrap().is_none());
@@ -2854,7 +2958,7 @@ async fn onboarding_relinks_a_verified_account_without_creating_a_profile() {
     assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
     press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
     let consent = press(&pool, 100, "reg:consent:y").await;
-    assert!(consent.iter().any(|reply| matches!(reply, Reply::RequestContact { .. })));
+    assert!(first_keyboard(&consent).unwrap().iter().flatten().any(|button| button.callback_data == "reg:phone:skip"));
     say(&pool, 100, "ادامه بدون شماره").await;
     let attached = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
     assert_eq!(attached.profile_id, "existing");
@@ -3468,7 +3572,7 @@ async fn sensitive_fields_show_no_note_and_the_phone_step_is_typed() {
     let text = texts(&r);
     assert!(text.contains("شماره خط اصلی خود را تایپ کنید"), "{text}");
     assert!(!text.contains("فقط مشاورتان"), "the phone prompt has no sensitive note: {text}");
-    assert!(r.iter().all(|x| !matches!(x, Reply::RequestContact { .. })), "the phone step has no contact button: {r:?}");
+
     let keyboard = first_keyboard(&r).unwrap();
     let labels: Vec<&str> = keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"قبلی"), "{labels:?}");
@@ -3558,7 +3662,7 @@ async fn the_phone_question_is_a_plain_typed_question() {
     }
     let text = texts(&last);
     assert!(text.contains("Type your main phone number"), "{text}");
-    assert!(last.iter().all(|x| !matches!(x, Reply::RequestContact { .. })), "no contact button: {last:?}");
+
     let keyboard = first_keyboard(&last).unwrap();
     let labels: Vec<&str> = keyboard.iter().flatten().map(|b| b.text.as_str()).collect();
     assert!(labels.contains(&"Back to the main menu"), "{labels:?}");
@@ -4017,7 +4121,7 @@ async fn jalali_and_iso_dates_store_iso_and_invalid_input_reprompts() {
 }
 
 #[tokio::test]
-async fn contact_share_stores_e164_and_username_is_prefilled_or_asked() {
+async fn typed_phone_stores_e164_and_username_is_prefilled_or_asked() {
     let pool = test_pool().await;
     let profile = registration_through_consent(&pool, 100).await;
     // The Telegram username is prefilled from the link, so it is not part of the wizard.
@@ -4034,7 +4138,10 @@ async fn contact_share_stores_e164_and_username_is_prefilled_or_asked() {
         answer(&pool, 100, key, value).await;
     }
     // The phone question asks for contact sharing; a shared number is stored as E.164.
-    let r = share_contact(&pool, 100, "09121234567").await;
+    let refused = share_contact(&pool, 100, "09121234567").await;
+    assert!(refused.iter().any(|reply| matches!(reply, Reply::RemoveKeyboard { .. })));
+    assert!(MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap().profile.get("phone").is_none());
+    let r = say(&pool, 100, "09121234567").await;
     assert!(texts(&r).contains("Height"), "the wizard advances after the contact: {}", texts(&r));
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(stored.profile.get("phone"), Some(&txt("+989121234567")));
@@ -4162,7 +4269,7 @@ async fn a_forwarded_contact_is_rejected() {
         answer(&pool, 100, key, value).await;
     }
     let r = handle_update(&pool, contact_from(100, "09121234567", 999)).await.unwrap();
-    assert!(texts(&r).contains("phone number does not look right"), "{}", texts(&r));
+    assert!(texts(&r).contains("type your phone number"), "{}", texts(&r));
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
     assert_eq!(stored.profile.get("phone"), None, "a forwarded contact is not the candidate's number");
 }
@@ -4231,12 +4338,7 @@ fn collect_visible(replies: &[Reply], out: &mut String) {
                 out.push_str(text);
                 out.push('\n');
             }
-            Reply::RequestContact { text, button_text, .. } => {
-                out.push_str(text);
-                out.push('\n');
-                out.push_str(button_text);
-                out.push('\n');
-            }
+
             Reply::AnswerCallback { text: Some(text), .. } => {
                 out.push_str(text);
                 out.push('\n');

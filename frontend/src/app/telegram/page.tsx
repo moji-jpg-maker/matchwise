@@ -28,12 +28,12 @@ export default function TelegramSettingsPage() {
 
   const loadActivity = useCallback(async () => {
     const [nextReviews, nextActivity] = await Promise.all([
-      invoke<TelegramIdentityReview[]>('tg_identity_reviews'),
+      invoke<TelegramIdentityReview[]>('tg_identity_reviews', { locale }),
       invoke<TelegramActivityItem[]>('tg_activity'),
     ]);
     setReviews(nextReviews);
     setActivity(nextActivity);
-  }, []);
+  }, [locale]);
 
   const resolveReview = async (chatId: number, action: string, profileId?: string) => {
     setBusy(true);
@@ -136,6 +136,8 @@ export default function TelegramSettingsPage() {
           {reviews.map((review) => (
             <div key={review.chat_id} className="border-t pt-2 space-y-2">
               <p className="text-sm">{locale === 'fa' ? 'حساب تلگرام' : 'Telegram account'} <bdi>{review.chat_id}</bdi></p>
+              <p className="text-sm">{locale === 'fa' ? 'دلیل' : 'Reason'}: {review.reason}</p>
+              <p className="text-sm">{locale === 'fa' ? 'نوع تطابق' : 'Match type'}: {review.match_type}</p>
               <div className="flex flex-wrap gap-2">
                 {review.profile_ids.map((profileId) => (
                   <Button key={profileId} size="sm" variant="outline" disabled={busy} onClick={() => void resolveReview(review.chat_id, 'link', profileId)}>
@@ -155,7 +157,9 @@ export default function TelegramSettingsPage() {
           {activity.map((item) => (
             <p className="text-sm" key={item.id}>
               {item.kind === 'delivery_failed' ? (locale === 'fa' ? 'ارسال ناموفق' : 'Delivery failed') : item.kind}
+              {item.message_kind && <> · {item.message_kind}</>}
               {' · '}{new Date(item.created_at).toLocaleString(locale)}
+              {item.error_category && <> · {item.error_category}</>}
               {item.profile_id && <> · <bdi>{item.profile_id.slice(0, 8)}</bdi></>}
             </p>
           ))}

@@ -324,7 +324,17 @@ async fn attach_existing(pool: &SqlitePool, chat_id: i64, username: Option<&str>
 
 pub(super) async fn onboarding_answer(pool: &SqlitePool, chat_id: i64, username: Option<&str>, text: &str) -> Result<Option<Vec<Reply>>, String> {
     let Some((ids, index, failures)) = sqlx::query_as::<_, (String, i64, i64)>("SELECT candidate_profile_ids, question_index, attempts FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'questions'")
-        .bind(chat_id).fetch_optional(pool).await.map_err(err)? else { return Ok(None) };
+        .bind(chat_id).fetch_optional(pool).await.map_err(err)? else {
+        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'contact')")
+            .bind(chat_id).fetch_one(pool).await.map_err(err)?;
+        if !waiting {
+            return Ok(None);
+        }
+        if text.contains('\n') && review_name_and_birth_date(pool, chat_id, text).await? {
+            return onboarding_prompt(pool, chat_id).await.map(Some);
+        }
+        return onboarding_phone(pool, chat_id, username, Some(text)).await.map(Some);
+    };
     let index = index as usize;
     let ids: Vec<String> = serde_json::from_str(&ids).map_err(err)?;
     let [profile_id] = ids.as_slice() else { return Err("Invalid ownership challenge".into()) };
@@ -338,7 +348,7 @@ pub(super) async fn onboarding_answer(pool: &SqlitePool, chat_id: i64, username:
             .bind(i64::from(!correct)).bind(repo::now_str()).bind(chat_id).bind(index as i64).execute(pool).await.map_err(err)?;
     } else {
         let verified = correct && failures == 0;
-        let changed = sqlx::query("UPDATE mm_onboarding_sessions SET state = 'review', attempts = attempts + ?, locked_until = ?, updated_at = ? WHERE chat_id = ? AND state = 'questions' AND question_index = ?")
+        let changed = sqlx::query("UPDATE mm_onboarding_sessions SET state = 'review', review_reason = 'Ownership challenge did not establish a link', attempts = attempts + ?, locked_until = ?, updated_at = ? WHERE chat_id = ? AND state = 'questions' AND question_index = ?")
             .bind(i64::from(!correct)).bind((!verified).then(|| (Utc::now() + Duration::hours(24)).to_rfc3339()))
             .bind(repo::now_str()).bind(chat_id).bind(index as i64).execute(pool).await.map_err(err)?;
         if changed.rows_affected() == 1 && verified {
@@ -350,12 +360,40 @@ pub(super) async fn onboarding_answer(pool: &SqlitePool, chat_id: i64, username:
     Ok(Some(onboarding_prompt(pool, chat_id).await?))
 }
 
-pub(super) async fn onboarding_contact(pool: &SqlitePool, chat_id: i64, username: Option<&str>, phone: Option<&str>) -> R {
+async fn review_name_and_birth_date(pool: &SqlitePool, chat_id: i64, text: &str) -> Result<bool, String> {
+    let registry = MmRepository::registry(pool).await.map_err(err)?;
+    let Some(name) = matchmaking_core::labelled_raw(&registry, text, "full_name").map(|raw| ownership_text(&raw)).filter(|name| !name.is_empty()) else { return Ok(false) };
+    let Some(date) = matchmaking_core::labelled_raw(&registry, text, "date_of_birth")
+        .and_then(|raw| matchmaking_core::jalaali::parse_date_input(&raw)) else { return Ok(false) };
+    let mut ids = Vec::new();
+    for stored in MmRepository::list_profiles(pool, false).await.map_err(err)? {
+        if stored.status == "active"
+            && matches!(stored.profile.get("full_name"), Some(Value::Text(value)) if ownership_text(value) == name)
+            && matches!(stored.profile.get("date_of_birth"), Some(Value::Text(value)) if ownership_text(value) == date)
+        {
+            ids.push(stored.profile.id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let result = sqlx::query("UPDATE mm_onboarding_sessions SET state = 'review', candidate_profile_ids = ?,
+        match_type = 'Name and birth date', review_reason = 'Insufficient ownership evidence', updated_at = ?
+        WHERE chat_id = ? AND state = 'contact'")
+        .bind(serde_json::to_string(&ids).map_err(err)?).bind(repo::now_str()).bind(chat_id).execute(pool).await.map_err(err)?;
+    Ok(result.rows_affected() != 0)
+}
+
+pub(super) async fn onboarding_phone(pool: &SqlitePool, chat_id: i64, username: Option<&str>, phone: Option<&str>) -> R {
     let locale = Locale::Fa;
     let phone = match phone {
-        Some(raw) => match phone_key(raw) {
+        Some(raw) => match super::engine::typed_phone(raw).and_then(|value| phone_key(&value)) {
             Some(key) => Some(key),
-            None => return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(locale))]),
+            None => {
+                let mut replies = vec![Reply::text(chat_id, render::phone_invalid_text(locale))];
+                replies.extend(onboarding_prompt(pool, chat_id).await?);
+                return Ok(replies);
+            }
         },
         None => None,
     };
@@ -373,7 +411,7 @@ pub(super) async fn onboarding_contact(pool: &SqlitePool, chat_id: i64, username
         let id = verified.contains(&profile.id);
         let number = phone.as_ref().is_some_and(|expected|
             matches!(profile.get("phone"), Some(Value::Text(value)) if phone_key(value).as_ref() == Some(expected)));
-        let handle = phone.is_some() && username.is_some_and(|actual|
+        let handle = username.is_some_and(|actual|
             matches!(profile.get("telegram_username"), Some(Value::Text(value)) if value.trim().trim_start_matches('@').eq_ignore_ascii_case(actual)));
         if id || number || handle {
             let linked = repo::link_by_profile(pool, &profile.id).await.map_err(err)?.is_some();
@@ -382,19 +420,25 @@ pub(super) async fn onboarding_contact(pool: &SqlitePool, chat_id: i64, username
             let has_username = matches!(profile.get("telegram_username"), Some(Value::Text(value)) if !value.trim().is_empty());
             let can_challenge = !linked && number && !has_username && !has_identity
                 && OWNERSHIP_QUESTIONS.iter().all(|(field, _)| profile.get(field).and_then(ownership_answer).is_some());
-            matches.push((profile.id, !linked && (id || (number && handle)), can_challenge));
+            let evidence = if id { "Verified Telegram ID" } else if number && handle { "Phone and Telegram username" } else if number { "Phone" } else { "Telegram username" };
+            let reason = if linked { "Profile already linked" } else if !number && handle { "Username alone" } else { "Insufficient ownership evidence" };
+            matches.push((profile.id, !linked && (id || (number && handle)), can_challenge, evidence, reason));
         }
     }
-    if let [(id, true, _)] = matches.as_slice() {
+    if let [(id, true, ..)] = matches.as_slice() {
         if let Some(replies) = attach_existing(pool, chat_id, username, id).await? {
             return Ok(replies);
         }
     }
     if !matches.is_empty() {
-        let state = if matches!(matches.as_slice(), [(_, false, true)]) { "questions" } else { "review" };
-        let ids: Vec<_> = matches.into_iter().map(|(id, _, _)| id).collect();
-        sqlx::query("UPDATE mm_onboarding_sessions SET state = ?, candidate_profile_ids = ?, updated_at = ? WHERE chat_id = ?")
-            .bind(state).bind(serde_json::to_string(&ids).map_err(err)?).bind(repo::now_str()).bind(chat_id).execute(pool).await.map_err(err)?;
+        let state = if matches!(matches.as_slice(), [(_, false, true, ..)]) { "questions" } else { "review" };
+        let (evidence, reason) = match matches.as_slice() {
+            [(_, _, _, evidence, reason)] => (*evidence, *reason),
+            _ => ("Multiple matches", "More than one active profile matched"),
+        };
+        let ids: Vec<_> = matches.into_iter().map(|(id, ..)| id).collect();
+        sqlx::query("UPDATE mm_onboarding_sessions SET state = ?, candidate_profile_ids = ?, match_type = ?, review_reason = ?, updated_at = ? WHERE chat_id = ?")
+            .bind(state).bind(serde_json::to_string(&ids).map_err(err)?).bind(evidence).bind(reason).bind(repo::now_str()).bind(chat_id).execute(pool).await.map_err(err)?;
         return onboarding_prompt(pool, chat_id).await;
     }
     let replies = if enabled(pool).await? {
@@ -413,12 +457,11 @@ pub(super) async fn onboarding_prompt(pool: &SqlitePool, chat_id: i64) -> R {
     Ok(vec![match state.as_ref().map(|entry| entry.0.as_str()) {
         Some("human") => challenge_prompt(chat_id, locale, &state.unwrap().1),
         Some("consent") => consent_prompt(chat_id, locale),
-        Some("contact") => Reply::RequestContact {
+        Some("contact") => Reply::with_keyboard(
             chat_id,
-            text: "برای بررسی پروفایل قبلی، شماره حساب خود را بفرستید.".into(),
-            button_text: "ارسال شماره من".into(),
-            extra_button: Some("ادامه بدون شماره".into()),
-        },
+            "برای پیدا کردن پروفایل قبلی، شماره تلفن خود را تایپ کنید (مثلاً ۰۹۱۲۱۲۳۴۵۶۷).",
+            vec![vec![button("ادامه بدون شماره تلفن", "reg:phone:skip")]],
+        ),
         Some("review") => Reply::text(chat_id, "درخواست شما در انتظار بررسی مشاور است."),
         Some("code_required") => Reply::text(chat_id, identity_decision_text("code_required")),
         Some("questions") => Reply::text(chat_id, OWNERSHIP_QUESTIONS.get(state.unwrap().2 as usize).ok_or("Invalid ownership question")?.1),
@@ -439,14 +482,39 @@ pub struct IdentityReview {
     pub chat_id: i64,
     pub profile_ids: Vec<String>,
     pub locked_until: Option<String>,
+    pub reason: String,
+    pub match_type: String,
+}
+
+impl IdentityReview {
+    pub(crate) fn localized(mut self, locale: Locale) -> Self {
+        self.reason = match self.reason.as_str() {
+            "Ownership challenge did not establish a link" => locale.pick("Ownership challenge did not establish a link", "پرسش‌های مالکیت، تعلق پروفایل را تأیید نکرد"),
+            "Insufficient ownership evidence" => locale.pick("Insufficient ownership evidence", "شواهد مالکیت کافی نیست"),
+            "Profile already linked" => locale.pick("Profile already linked", "پروفایل قبلاً متصل شده است"),
+            "Username alone" => locale.pick("Username alone", "فقط نام کاربری مطابقت دارد"),
+            "More than one active profile matched" => locale.pick("More than one active profile matched", "بیش از یک پروفایل فعال مطابقت دارد"),
+            _ => locale.pick("Legacy review", "بررسی قدیمی"),
+        }.into();
+        self.match_type = match self.match_type.as_str() {
+            "Verified Telegram ID" => locale.pick("Verified Telegram ID", "شناسهٔ تأییدشدهٔ تلگرام"),
+            "Phone and Telegram username" => locale.pick("Phone and Telegram username", "شماره تلفن و نام کاربری تلگرام"),
+            "Phone" => locale.pick("Phone", "شماره تلفن"),
+            "Telegram username" => locale.pick("Telegram username", "نام کاربری تلگرام"),
+            "Multiple matches" => locale.pick("Multiple matches", "چند تطابق"),
+            "Name and birth date" => locale.pick("Name and birth date", "نام و تاریخ تولد"),
+            _ => locale.pick("Unknown", "نامشخص"),
+        }.into();
+        self
+    }
 }
 
 pub(crate) async fn identity_reviews(pool: &SqlitePool) -> Result<Vec<IdentityReview>, String> {
-    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT chat_id, candidate_profile_ids, locked_until FROM mm_onboarding_sessions WHERE state = 'review' ORDER BY updated_at LIMIT 20",
+    let rows: Vec<(i64, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT chat_id, candidate_profile_ids, locked_until, review_reason, match_type FROM mm_onboarding_sessions WHERE state = 'review' ORDER BY updated_at LIMIT 20",
     ).fetch_all(pool).await.map_err(err)?;
-    rows.into_iter().map(|(chat_id, ids, locked_until)| Ok(IdentityReview {
-        chat_id, profile_ids: serde_json::from_str(&ids).map_err(err)?, locked_until,
+    rows.into_iter().map(|(chat_id, ids, locked_until, reason, match_type)| Ok(IdentityReview {
+        chat_id, profile_ids: serde_json::from_str(&ids).map_err(err)?, locked_until, reason, match_type,
     })).collect()
 }
 
@@ -502,13 +570,17 @@ pub(crate) async fn resolve_identity_review(pool: &SqlitePool, chat_id: i64, act
     Ok(())
 }
 
-pub(super) async fn onboarding_callback(pool: &SqlitePool, chat_id: i64, callback_id: &str, action: &str) -> R {
+pub(super) async fn onboarding_callback(pool: &SqlitePool, chat_id: i64, username: Option<&str>, callback_id: &str, action: &str) -> R {
     let mut replies = vec![Reply::AnswerCallback { id: callback_id.into(), text: None }];
+    if action == "phone:skip" {
+        replies.extend(onboarding_phone(pool, chat_id, username, None).await?);
+        return Ok(replies);
+    }
     if let Some(challenge) = action.strip_prefix("human:") {
         sqlx::query("UPDATE mm_onboarding_sessions SET state = 'consent', updated_at = ? WHERE chat_id = ? AND state = 'human' AND challenge = ?")
             .bind(repo::now_str()).bind(chat_id).bind(challenge).execute(pool).await.map_err(err)?;
     } else if action == "consent:y" {
-        sqlx::query("UPDATE mm_onboarding_sessions SET state = 'contact', updated_at = ? WHERE chat_id = ? AND state = 'consent'")
+        sqlx::query("UPDATE mm_onboarding_sessions SET state = 'contact', keyboard_cleared = 1, updated_at = ? WHERE chat_id = ? AND state = 'consent'")
             .bind(repo::now_str()).bind(chat_id).execute(pool).await.map_err(err)?;
     } else if action == "consent:n" {
         sqlx::query("DELETE FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'consent'")
@@ -561,13 +633,45 @@ pub async fn resume(pool: &SqlitePool, link: &Link) -> R {
         }
         "awaiting_consent" => Ok(vec![consent_prompt(chat_id, loc)]),
         "collecting" => match repo::get_state(pool, chat_id).await.map_err(err)? {
-            Some(st) if state_str(&st, "flow").as_deref() == Some("register") => {
+            Some(st) if matches!(state_str(&st, "flow").as_deref(), Some("register" | "edit")) => {
                 let regs = MmRepository::registry(pool).await.map_err(err)?;
                 let wizard = Wizard::from_state(&st);
                 match state_str(&st, "step").as_deref() {
                     Some("review") => review(pool, link, &regs, wizard, vec![]).await,
                     Some("photo") => photo_step(pool, link, &regs, wizard, vec![]).await,
-                    _ => ask_wizard(pool, link, &regs, wizard, vec![], None).await,
+                    Some("menu") => section_menu(pool, link, &regs, vec![]).await,
+                    _ => {
+                        if let Some(options) = st["pending_date"]["candidates"].as_array() {
+                            let mut keyboard = options.iter().enumerate().filter_map(|(index, option)|
+                                Some(vec![button(option["label"].as_str()?, format!("reg:date:{index}"))])).collect::<super::types::Keyboard>();
+                            keyboard.push(vec![button(loc.pick("None of these", "هیچ‌کدام"), "reg:date:none")]);
+                            return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Which date did you mean?", "منظورت کدام تاریخ بود؟"), keyboard)]);
+                        }
+                        if let Some(options) = st["pending_province"]["options"].as_array() {
+                            let mut keyboard = options.iter().enumerate().filter_map(|(index, option)|
+                                Some(vec![button(option.as_str()?, format!("reg:prov:{index}"))])).collect::<super::types::Keyboard>();
+                            keyboard.push(vec![button(loc.pick("Save it as typed", "همین را ثبت کن"), "reg:prov:raw")]);
+                            return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Did you mean one of these?", "منظورتان یکی از این‌ها بود؟"), keyboard)]);
+                        }
+                        if st["pending_city"].is_object() {
+                            return Ok(vec![Reply::with_keyboard(chat_id, loc.pick("Change your saved province to the one you entered?", "استان ثبت‌شده به استان واردشده تغییر کند؟"),
+                                vec![vec![button(loc.pick("Yes, change it", "بله، تغییر بده"), "reg:city:y"),
+                                    button(loc.pick("No, keep mine", "نه، همین بماند"), "reg:city:n")]])]);
+                        }
+                        if let Some(reply) = super::engine::resume_child_editor(link, &regs, &st) {
+                            return Ok(vec![reply]);
+                        }
+                        if let Some(def) = wizard.queue.first().and_then(|key| regs.get(key)) {
+                            let mut reply = ask_field_opts(chat_id, loc, def, &state_list(&st, "multi"),
+                                true, None, false, Some(&wizard.rev));
+                            if def.key == "birth_province" {
+                                reply = add_button(reply, loc.pick("Same as where I live", "مثل محل سکونت"), "reg:likehome");
+                            }
+                            Ok(vec![reply])
+                        } else {
+                            ask_wizard(pool, link, &regs, wizard, vec![], None).await
+                        }
+                    }
                 }
             }
             _ if super::candidate_jobs::used_template(pool, &link.profile_id).await? => continue_after_template(pool, link).await,
@@ -841,9 +945,6 @@ fn with_note(reply: Reply, note: Option<String>) -> Reply {
     let Some(note) = note else { return reply };
     match reply {
         Reply::Send { chat_id, text, keyboard } => Reply::Send { chat_id, text: format!("{note}\n{text}"), keyboard },
-        Reply::RequestContact { chat_id, text, button_text, extra_button } => {
-            Reply::RequestContact { chat_id, text: format!("{note}\n{text}"), button_text, extra_button }
-        }
         other => other,
     }
 }
@@ -863,7 +964,7 @@ pub(super) async fn begin_wizard(pool: &SqlitePool, link: &Link) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
     prefill_username(&mut p.profile, link);
-    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
     let sections = build_sections(&p.profile, &reg, false);
     let queue = sections.first().cloned().unwrap_or_default();
     let wizard = Wizard { flow: "register".into(), sections, section: 0, queue, rev: nonce() };
@@ -1309,7 +1410,7 @@ async fn copy_residence_to_birth(pool: &SqlitePool, link: &Link) -> R {
     }
     p.profile.set("birth_province", Value::Text(province), Provenance::User);
     p.profile.set("birth_city", Value::Text(city), Provenance::User);
-    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
     let st = repo::get_state(pool, link.chat_id).await.map_err(err)?.unwrap_or_else(|| json!({}));
     // Both birth questions are answered now, so drop them from the queue rather than asking them again.
     let mut wizard = Wizard::from_state(&st);
@@ -1458,9 +1559,9 @@ async fn jump_to(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, mut wizard
 pub async fn confirm(pool: &SqlitePool, link: &Link, st: &Json, mut out: Vec<Reply>) -> R {
     let reg = MmRepository::registry(pool).await.map_err(err)?;
     let mut p = MmRepository::get_profile(pool, &link.profile_id).await.map_err(err)?.ok_or("Profile not found")?;
-    if matches!(p.profile.get("has_children"), Some(Value::Bool(false))) && p.profile.get("children_count").is_none() {
+    if matches!(p.profile.get("has_children"), Some(Value::Bool(false))) && p.profile.get("children_count") != Some(&Value::Num(0.0)) {
         super::engine::derive_after_save(&mut p.profile, "has_children");
-        MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+        MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
         out.push(Reply::text(link.chat_id, link.locale.pick(
             "⚠️ Number of children: missing — set to zero because you answered that you have no children.",
             "⚠️ تعداد فرزند: ثبت نشده — چون «فرزند دارد: خیر» ذخیره شده، صفر ثبت شد.",
@@ -1474,13 +1575,7 @@ pub async fn confirm(pool: &SqlitePool, link: &Link, st: &Json, mut out: Vec<Rep
             return photo_step(pool, link, &reg, wizard, out).await;
         }
         let first = report.issues.iter().find_map(|issue| {
-            let key = match issue.field.as_str() {
-                "partner_age_max" => "partner_age_min",
-                "partner_height_max" => "partner_height_min",
-                "children_count" if matches!(p.profile.get("has_children"), Some(Value::Bool(true))) => "children",
-                "children_count" => "has_children",
-                key => key,
-            };
+            let (_, _, _, key) = render::completion_guidance(issue, &reg, link.locale);
             let def = reg.get(key)?;
             (editable(def) && !def.derived && !system_field(key) && should_ask(&p.profile, key)).then(|| (key.to_owned(), issue))
         });

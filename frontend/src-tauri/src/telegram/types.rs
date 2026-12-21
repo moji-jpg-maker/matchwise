@@ -82,13 +82,7 @@ pub struct MessageEntity {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Contact {
-    pub phone_number: String,
-    #[serde(default)]
-    pub user_id: Option<i64>,
-    #[serde(default)]
-    pub first_name: Option<String>,
-}
+pub struct Contact {}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PhotoSize {
@@ -155,19 +149,6 @@ pub struct InlineButton {
 
 pub type Keyboard = Vec<Vec<InlineButton>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplyKeyboardButton {
-    pub text: String,
-    #[serde(default)]
-    pub request_contact: bool,
-}
-
-pub type ReplyKeyboard = Vec<Vec<ReplyKeyboardButton>>;
-
-pub fn contact_button(text: impl Into<String>) -> ReplyKeyboard {
-    vec![vec![ReplyKeyboardButton { text: text.into(), request_contact: true }]]
-}
-
 pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton {
     InlineButton { text: text.into(), callback_data: data.into() }
 }
@@ -178,9 +159,6 @@ pub enum Reply {
     RelayMedia { chat_id: i64, match_id: String, voice: bool, file_id: String, caption: String, keyboard: Keyboard },
     RelayText { chat_id: i64, match_id: String, text: String, keyboard: Keyboard },
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
-    /// A message with a reply keyboard whose first button shares the person's phone number. `extra_button`, when
-    /// set, is a second plain reply button (the wizard's exit).
-    RequestContact { chat_id: i64, text: String, button_text: String, extra_button: Option<String> },
     /// A message that also removes an earlier reply keyboard (for example the phone-sharing button).
     RemoveKeyboard { chat_id: i64, text: String },
     /// Stop the spinner on a tapped button, optionally with a short toast.
@@ -222,9 +200,6 @@ impl Reply {
     }
     pub fn with_keyboard(chat_id: i64, text: impl Into<String>, keyboard: Keyboard) -> Reply {
         Reply::Send { chat_id, text: text.into(), keyboard: Some(keyboard) }
-    }
-    pub fn request_contact(chat_id: i64, text: impl Into<String>, button_text: impl Into<String>) -> Reply {
-        Reply::RequestContact { chat_id, text: text.into(), button_text: button_text.into(), extra_button: None }
     }
     pub fn remove_keyboard(chat_id: i64, text: impl Into<String>) -> Reply {
         Reply::RemoveKeyboard { chat_id, text: text.into() }

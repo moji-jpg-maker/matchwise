@@ -1047,12 +1047,16 @@ export interface PolicyView {
 export interface TelegramActivityItem {
   id: number;
   kind: string;
+  message_kind: string | null;
+  error_category: string | null;
   profile_id: string | null;
   created_at: string;
 }
 
 export interface TelegramIdentityReview {
   chat_id: number;
+  reason: string;
+  match_type: string;
   profile_ids: string[];
   locked_until: string | null;
 }

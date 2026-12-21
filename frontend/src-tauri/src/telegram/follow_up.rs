@@ -87,22 +87,13 @@ async fn prepare(
             photo_count: photos.get(&profiles[0].profile.id).copied().unwrap_or(0),
         };
         let report = profiles[0].profile.completion_report(&registry, &ctx);
-        let mut missing: Vec<String> = vec![];
-        for issue in &report.issues {
-            if !missing.contains(&issue.field) {
-                missing.push(issue.field.clone());
-            }
-        }
-        if missing.is_empty() {
+
+        if report.is_complete() {
             return Ok(None);
         }
-        let labels = missing
-            .iter()
-            .filter_map(|k| registry.get(k).map(|d| d.label_for(link.locale).to_owned()))
-            .collect::<Vec<_>>();
         (
             "profile_reminder",
-            render::reminder_profile_text(link.locale, &labels),
+            render::reminder_profile_text(link.locale, &report, &registry),
             None,
         )
     };

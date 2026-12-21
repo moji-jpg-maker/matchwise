@@ -923,18 +923,17 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
             }
             let account = account.parse::<i64>().map_err(|error| error.to_string())?;
             let review = crate::telegram::registration::identity_reviews(pool).await?.into_iter()
-                .find(|review| review.chat_id == account).ok_or("Identity review unavailable")?;
+                .find(|review| review.chat_id == account).ok_or("Identity review unavailable")?.localized(loc);
             let mut keyboard = Vec::new();
             for profile in review.profile_ids {
-                let label = crate::mm::repository::MmRepository::get_profile(pool, &profile).await.map_err(|error| error.to_string())?
-                    .map(|stored| matchmaking_core::first_name_for(&stored.profile, true, loc)).unwrap_or_default();
-                keyboard.push(vec![button(format!("{} {label} ({})", loc.pick("Link to", "اتصال به"), profile.chars().take(8).collect::<String>()),
+                keyboard.push(vec![button(format!("{} {}", loc.pick("Link to", "اتصال به"), profile.chars().take(8).collect::<String>()),
                     format!("ib:ir:{account}:l:{profile}"))]);
             }
             keyboard.push(vec![button(loc.pick("Different person — register", "فرد دیگری است — ثبت‌نام"), format!("ib:ir:{account}:n"))]);
             keyboard.push(vec![button(loc.pick("Ask for a matchmaker code", "درخواست کد مشاور"), format!("ib:ir:{account}:c"))]);
             keyboard.push(vec![button(loc.pick("Back", "بازگشت"), "ib:id")]);
-            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, format!("{} {account}", loc.pick("Telegram account", "حساب تلگرام")), keyboard)])
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, format!("{}: {}\n{}: {}",
+loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match type", "نوع تطابق"), render::esc(&review.match_type)), keyboard)])
         }
         ["ib", "ir", account, action, profile @ ..] => {
             if !can(role, Area::Inbox) || !can(role, Area::Profiles) {
@@ -949,8 +948,10 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
             if !can(role, Area::Inbox) {
                 return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
             }
-            let times: Vec<String> = sqlx::query_scalar("SELECT created_at FROM mm_activity WHERE audience = 'staff' AND kind = 'delivery_failed' ORDER BY id DESC LIMIT 20")
-                .fetch_all(pool).await.map_err(|error| error.to_string())?;
+            let times: Vec<String> = crate::telegram::repo::delivery_failures(pool).await.map_err(err)?
+                .into_iter().map(|(kind, profile, at, error)| format!("{} · {} · {} · {}",
+                    render::esc(&kind), render::esc(&profile.as_deref().unwrap_or("—").chars().take(8).collect::<String>()),
+                    render::esc(&at), crate::telegram::repo::delivery_error_category(error.as_deref()))).collect();
             let title = loc.pick("Delivery failures", "خطاهای ارسال");
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, format!("{title}\n{}", times.join("\n")),
                 vec![vec![button(loc.pick("Back", "بازگشت"), "ib:home")]])])

@@ -336,6 +336,12 @@ pub async fn card(pool: &SqlitePool, profile_id: &str, chat_id: i64, locale: Loc
     };
     let reg = MmRepository::registry(pool).await.map_err(|e| e.to_string())?;
     let mut text = format!("<b>{}</b>\n", esc(&full_name(&stored)));
+    let context = crate::telegram::engine::completion_ctx(pool, profile_id).await?;
+    let report = stored.profile.completion_report(&reg, &context);
+    if !report.is_complete() {
+        text.push_str(&crate::telegram::render::completion_issue_list(&report, &reg, locale));
+        text.push('\n');
+    }
     if let Some(kind) = intake_repo::source_kind_for_profile(pool, profile_id).await? {
         text.push_str(&format!("{}: {}\n", locale.pick("Source", "منبع"), esc(&kind)));
     }

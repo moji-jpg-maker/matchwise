@@ -580,6 +580,10 @@ pub async fn due_bot(pool: &SqlitePool, bot: Bot, limit: i64) -> Result<Vec<Outb
 }
 
 pub(super) async fn enqueue_reply_retry(pool: &SqlitePool, bot: Bot, update_id: i64, reply_index: usize, chat_id: i64, text: &str, keyboard: Option<&Keyboard>) -> Result<(), sqlx::Error> {
+    enqueue_notice_retry(pool, bot, format!("reply:{}:{update_id}:{reply_index}", bot.as_str()), chat_id, text, keyboard).await
+}
+
+pub(super) async fn enqueue_notice_retry(pool: &SqlitePool, bot: Bot, dedupe_key: String, chat_id: i64, text: &str, keyboard: Option<&Keyboard>) -> Result<(), sqlx::Error> {
     let profile_id = match bot {
         Bot::Candidate => match link_by_chat(pool, chat_id).await?.filter(|link| link.consented) {
             Some(link) => Some(link.profile_id),
@@ -593,8 +597,25 @@ pub(super) async fn enqueue_reply_retry(pool: &SqlitePool, bot: Bot, update_id: 
     sqlx::query("INSERT INTO mm_outbox (bot, profile_id, chat_id, kind, text, keyboard, next_attempt_at, created_at, dedupe_key)
         VALUES (?, ?, ?, 'direct_reply', ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING")
         .bind(bot.as_str()).bind(profile_id).bind(chat_id).bind(text).bind(keyboard).bind(due).bind(now)
-        .bind(format!("reply:{}:{update_id}:{reply_index}", bot.as_str())).execute(pool).await?;
+        .bind(dedupe_key).execute(pool).await?;
     Ok(())
+}
+
+pub(crate) fn delivery_error_category(error: Option<&str>) -> &'static str {
+    match error.unwrap_or_default() {
+        error if error.contains("blocked the bot") => "recipient unavailable",
+        error if error.starts_with("network problem") => "network",
+        error if error.starts_with("rate limited") => "rate limit",
+        error if error.starts_with("Telegram rejected the request") => "request rejected",
+        _ => "delivery error",
+    }
+}
+
+pub(crate) async fn delivery_failures(pool: &SqlitePool) -> Result<Vec<(String, Option<String>, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT COALESCE(o.kind, 'identity_notice'), a.profile_id, a.created_at, o.last_error
+        FROM mm_activity a LEFT JOIN mm_outbox o ON a.dedupe_key = 'outbox:' || o.id || ':staff:failed'
+        WHERE a.audience = 'staff' AND a.kind = 'delivery_failed' ORDER BY a.id DESC LIMIT 20")
+        .fetch_all(pool).await
 }
 
 pub async fn mark_sent(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {

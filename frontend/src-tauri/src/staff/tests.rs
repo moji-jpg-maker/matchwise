@@ -153,6 +153,26 @@ fn matchmaker(chat: i64) -> Member {
 }
 
 #[tokio::test]
+async fn identity_review_detail_shows_safe_context_and_opaque_ids() {
+    let pool = test_pool().await;
+    let (runtime, _) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(runtime);
+    let mut profile = Profile::new("opaque-id");
+    profile.set("full_name", Value::Text("Private Name".into()), Provenance::User);
+    profile.set("phone", Value::Text("+989121234567".into()), Provenance::User);
+    crate::mm::repository::MmRepository::insert_profile(&pool, &profile).await.unwrap();
+    sqlx::query("INSERT INTO mm_onboarding_sessions (chat_id, telegram_user_id, state, challenge,
+        candidate_profile_ids, review_reason, match_type, created_at, updated_at)
+        VALUES (100, 100, 'review', 'test', ?, 'Username alone', 'Telegram username', datetime('now'), datetime('now'))")
+        .bind(r#"["opaque-id"]"#).execute(&pool).await.unwrap();
+    let replies = handle_update(&pool, &tap(1, 1, "ib:id:100"), &ctx).await.unwrap();
+    let rendered = format!("{replies:?}");
+    assert!(rendered.contains("opaque-i"));
+    assert!(rendered.contains("فقط نام کاربری مطابقت دارد") && rendered.contains("نام کاربری تلگرام"));
+    assert!(!rendered.contains("Private Name") && !rendered.contains("+989121234567"));
+}
+
+#[tokio::test]
 async fn an_unknown_private_chat_is_refused_once_an_hour_and_groups_get_nothing() {
     let pool = test_pool().await;
     let (rt, _api) = runtime(vec![owner(1)]);

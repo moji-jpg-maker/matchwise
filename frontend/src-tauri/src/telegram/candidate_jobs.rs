@@ -322,10 +322,20 @@ async fn run_job(
         .bind(outcome).bind(job.id).execute(pool).await.map_err(err)?;
     if finished.rows_affected() != 0 && current(pool, link, job.id).await? {
         show(100, count.saturating_sub(before), Some(outcome));
-        for reply in registration::continue_after_template(pool, link).await? {
-            if let Err(error) = perform(api, &reply).await {
-                log::warn!("could not deliver candidate template continuation: {error}");
+        let replies = registration::continue_after_template(pool, link).await?;
+        deliver_continuation(pool, api, job.id, &replies).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn deliver_continuation(pool: &SqlitePool, api: &dyn TelegramApi, job_id: i64, replies: &[super::types::Reply]) -> Result<(), String> {
+    for (index, reply) in replies.iter().enumerate() {
+        if let Err(error) = perform(api, reply).await {
+            if let super::types::Reply::Send { chat_id, text, keyboard } = reply {
+                super::repo::enqueue_notice_retry(pool, super::repo::Bot::Candidate,
+                    format!("template:{job_id}:{index}"), *chat_id, text, keyboard.as_ref()).await.map_err(err)?;
             }
+            log::warn!("could not deliver candidate template continuation: {error}");
         }
     }
     Ok(())

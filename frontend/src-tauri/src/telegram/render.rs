@@ -372,7 +372,7 @@ pub fn claim_confirmed_text(locale: Locale) -> String {
 /// The review shown after a person consents to a profile their matchmaker filled in from an intake. It lists only
 /// fields the AI or the local rules supplied; a field the person or matchmaker typed is not shown here. `None`
 /// means there is nothing an AI or rule filled in, so the plain welcome is used instead.
-pub fn claim_review_text(locale: Locale, profile: &Profile, registry: &FieldRegistry, missing: &[String]) -> Option<String> {
+pub fn claim_review_text(locale: Locale, profile: &Profile, registry: &FieldRegistry, report: &matchmaking_core::CompletionReport) -> Option<String> {
     let mut lines = vec![];
     for def in registry.defs() {
         let Some(entry) = profile.fields.get(&def.key) else { continue };
@@ -408,13 +408,9 @@ pub fn claim_review_text(locale: Locale, profile: &Profile, registry: &FieldRegi
     for line in lines {
         out.push_str(&format!("• {line}\n"));
     }
-    if !missing.is_empty() {
-        let labels: Vec<String> = missing.iter().filter_map(|k| registry.get(k).map(|d| esc(d.label_for(locale)))).collect();
-        let separator = locale.pick(", ", "، ");
-        out.push_str(&match locale {
-            Locale::En => format!("\n{}: {}\n", "Still needed", labels.join(separator)),
-            Locale::Fa => format!("\n{}: {}\n", "هنوز لازم است", labels.join(separator)),
-        });
+    if !report.is_complete() {
+        out.push('\n');
+        out.push_str(&completion_issue_list(report, registry, locale));
     }
     Some(out)
 }
@@ -686,11 +682,16 @@ pub fn profile_summary(locale: Locale, profile: &Profile, registry: &FieldRegist
     out
 }
 
-pub(super) fn completion_issue_list(report: &matchmaking_core::CompletionReport, registry: &FieldRegistry, locale: Locale) -> String {
+pub(crate) fn completion_issue_list(report: &matchmaking_core::CompletionReport, registry: &FieldRegistry, locale: Locale) -> String {
     report.issues.iter().map(|issue| completion_issue_text(issue, registry, locale)).collect::<Vec<_>>().join("\n")
 }
 
 pub(super) fn completion_issue_text(issue: &matchmaking_core::CompletionIssue, registry: &FieldRegistry, locale: Locale) -> String {
+    let (label, reason, hint, _) = completion_guidance(issue, registry, locale);
+    format!("⚠️ {}: {reason} — {hint}", esc(label))
+}
+
+pub(super) fn completion_guidance<'a>(issue: &'a matchmaking_core::CompletionIssue, registry: &'a FieldRegistry, locale: Locale) -> (&'a str, &'static str, &'static str, &'a str) {
     use matchmaking_core::CompletionIssueKind::*;
     let label = if issue.field == "photos" {
         locale.pick("Photos", "عکس‌ها")
@@ -705,7 +706,16 @@ pub(super) fn completion_issue_text(issue: &matchmaking_core::CompletionIssue, r
         CountMismatch => locale.pick("count does not match", "تعداد مطابقت ندارد"),
         Contradiction => locale.pick("conflicts with another answer", "با پاسخ دیگری تناقض دارد"),
     };
-    format!("⚠️ {}: {reason}", esc(label))
+    let (question, hint) = match issue.field.as_str() {
+        "photos" => ("photos", locale.pick("Upload a clear profile photo.", "یک عکس واضح برای پروفایل بفرستید.")),
+        "phone" => ("phone", locale.pick("Type your mobile number, for example 09121234567.", "شماره موبایل را تایپ کنید، مثلاً ۰۹۱۲۱۲۳۴۵۶۷.")),
+        "age" | "date_of_birth" => ("date_of_birth", locale.pick("Enter a valid date of birth.", "تاریخ تولد معتبر وارد کنید.")),
+        "children_count" | "children" => ("children", locale.pick("Update the number and details of your children.", "تعداد و اطلاعات فرزندان را اصلاح کنید.")),
+        "partner_age_max" | "partner_age_min" => ("partner_age_min", locale.pick("Enter the desired age range.", "بازه سنی موردنظر را وارد کنید.")),
+        "partner_height_max" | "partner_height_min" => ("partner_height_min", locale.pick("Enter the desired height range.", "بازه قد موردنظر را وارد کنید.")),
+        key => (key, locale.pick("Provide a valid answer for this field.", "برای همین مورد پاسخ معتبر وارد کنید.")),
+    };
+    (label, reason, hint, question)
 }
 
 pub fn introduction_text(locale: Locale, card: &IntroCard, awaiting_answer: bool) -> String {
@@ -785,12 +795,12 @@ pub fn reminder_intro_text(locale: Locale, card_title: &str) -> String {
     }
 }
 
-pub fn reminder_profile_text(locale: Locale, missing: &[String]) -> String {
-    let joined = missing.iter().map(|m| esc(m)).collect::<Vec<_>>().join(locale.pick(", ", "، "));
-    match locale {
-        Locale::En => format!("Your profile is almost ready. To suggest the best matches your matchmaker still needs: {joined}. Send /edit to add them."),
-        Locale::Fa => format!("پروفایل شما تقریباً آماده است. برای پیشنهاد بهترین گزینه‌ها مشاورتان هنوز به این موارد نیاز دارد: {joined}. برای افزودن آن‌ها /edit را بفرستید."),
-    }
+pub fn reminder_profile_text(locale: Locale, report: &matchmaking_core::CompletionReport, registry: &FieldRegistry) -> String {
+    format!("{}\n\n{}\n\n{}",
+        locale.pick("Your profile still needs these updates:", "پروفایل شما هنوز به این اصلاحات نیاز دارد:"),
+        completion_issue_list(report, registry, locale),
+        locale.pick("Send /menu to continue.", "برای ادامه /menu را بفرستید."),
+    )
 }
 
 pub fn info_request_text(locale: Locale, text: &str) -> String {

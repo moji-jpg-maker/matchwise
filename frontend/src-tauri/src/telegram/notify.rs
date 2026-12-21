@@ -303,12 +303,7 @@ pub async fn queue_reminders(pool: &SqlitePool) -> Result<usize, String> {
         if report.is_complete() {
             continue;
         }
-        let mut missing: Vec<String> = vec![];
-        for issue in &report.issues {
-            if !missing.contains(&issue.field) {
-                missing.push(issue.field.clone());
-            }
-        }
+
         let Some(link) = reachable_link(pool, &sp.profile.id).await? else { continue };
         // The first reminder is due a few days after linking, not straight away.
         let last = repo::last_created(pool, &sp.profile.id, &["profile_reminder"], None).await.map_err(err)?.or(Some(link.linked_at.clone()));
@@ -316,8 +311,7 @@ pub async fn queue_reminders(pool: &SqlitePool) -> Result<usize, String> {
         if sent >= MAX_PROFILE_REMINDERS || !older_than(&last, REMIND_AFTER_DAYS) {
             continue;
         }
-        let labels: Vec<String> = missing.iter().filter_map(|k| reg.get(k).map(|d| d.label_for(link.locale).to_string())).collect();
-        repo::enqueue(pool, &sp.profile.id, "profile_reminder", &render::reminder_profile_text(link.locale, &labels), None, None).await.map_err(err)?;
+        repo::enqueue(pool, &sp.profile.id, "profile_reminder", &render::reminder_profile_text(link.locale, &report, &reg), None, None).await.map_err(err)?;
         queued += 1;
     }
     Ok(queued)

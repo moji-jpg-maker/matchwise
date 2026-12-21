@@ -27,6 +27,12 @@ use sqlx::SqlitePool;
 
 type R = Result<Vec<Reply>, String>;
 
+pub(super) const SAVE_ERROR_PREFIX: &str = "candidate save failed: ";
+
+pub(super) fn save_error(error: impl std::fmt::Display) -> String {
+    format!("{SAVE_ERROR_PREFIX}{error}")
+}
+
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
@@ -116,6 +122,16 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     let existing = repo::link_by_chat(pool, chat_id).await.map_err(err)?;
     let loc = existing.as_ref().map_or_else(|| Locale::parse_or_default(from.language_code.as_deref().unwrap_or("")), |link| link.locale);
     let link = existing.as_ref().filter(|link| link.consented);
+    if msg.contact.is_some() {
+        let mut replies = vec![Reply::remove_keyboard(chat_id, loc.pick(
+            "Please type your phone number instead of sharing a contact.",
+            "لطفاً به‌جای اشتراک مخاطب، شماره تلفن خود را تایپ کنید.",
+        ))];
+        if existing.is_none() {
+            replies.extend(super::registration::onboarding_prompt(pool, chat_id).await?);
+        }
+        return Ok(replies);
+    }
     let mut state = None;
     if let Some(link) = link {
         state = repo::get_state(pool, chat_id).await.map_err(err)?;
@@ -148,14 +164,8 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
         return Ok(vec![]);
     }
     if existing.is_none() {
-        if let Some(contact) = &msg.contact {
-            if msg.forward_origin.is_some() || contact.user_id != Some(chat_id) {
-                return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
-            }
-            return super::registration::onboarding_contact(pool, chat_id, from.username.as_deref(), Some(&contact.phone_number)).await;
-        }
         if msg.text.as_deref() == Some("ادامه بدون شماره") {
-            return super::registration::onboarding_contact(pool, chat_id, from.username.as_deref(), None).await;
+            return super::registration::onboarding_phone(pool, chat_id, from.username.as_deref(), None).await;
         }
         if let Some(text) = msg.text.as_deref().filter(|text| parse_command(text).is_none()) {
             if let Some(replies) = super::registration::onboarding_answer(pool, chat_id, from.username.as_deref(), text).await? {
@@ -198,13 +208,6 @@ async fn ordinary_message(pool: &SqlitePool, msg: Message, existing: Option<Link
         };
         return Ok(if speak { replies } else { vec![] });
     }
-    if let Some(contact) = msg.contact.as_ref() {
-        return match existing {
-            None => Ok(vec![Reply::text(chat_id, render::unlinked_text(loc))]),
-            Some(link) if !link.consented => unconsented(pool, &link, loc).await,
-            Some(link) => contact_message(pool, &link, contact).await,
-        };
-    }
     let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(vec![Reply::text(chat_id, loc.pick("I can only read text messages for now.", "فعلاً فقط پیام‌های متنی را می‌توانم بخوانم."))]);
     };
@@ -218,24 +221,6 @@ async fn ordinary_message(pool: &SqlitePool, msg: Message, existing: Option<Link
         None => unlinked(pool, chat_id, from.id, from.username.as_deref(), loc, text).await,
         Some(link) if !link.consented => awaiting_consent(pool, &link, text).await,
         Some(link) => linked(pool, &link, text).await,
-    }
-}
-
-/// Turn a shared or typed number into E.164. A leading 0 is read as an Iranian mobile number.
-pub(super) fn to_e164(raw: &str) -> Option<String> {
-    let text = normalize_digits(raw.trim());
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !(7..=15).contains(&digits.len()) {
-        return None;
-    }
-    if text.starts_with('+') {
-        Some(format!("+{digits}"))
-    } else if let Some(rest) = digits.strip_prefix("00") {
-        Some(format!("+{rest}"))
-    } else if let Some(rest) = digits.strip_prefix('0') {
-        Some(format!("+98{rest}"))
-    } else {
-        Some(format!("+{digits}"))
     }
 }
 
@@ -256,40 +241,6 @@ pub(super) fn typed_phone(raw: &str) -> Option<String> {
         return None;
     }
     Some(format!("+98{national}"))
-}
-
-/// Store a phone number the person shared through Telegram's contact button, and continue the wizard when it was
-/// waiting for exactly this field.
-async fn contact_message(pool: &SqlitePool, link: &Link, contact: &super::types::Contact) -> R {
-    let chat_id = link.chat_id;
-    let loc = link.locale;
-    // Only a number the person shared for themselves is accepted; a forwarded contact is not.
-    if contact.user_id != Some(chat_id) {
-        return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
-    }
-    let Some(phone) = to_e164(&contact.phone_number) else {
-        return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
-    };
-    let reg = MmRepository::registry(pool).await.map_err(err)?;
-    if reg.validate_value_for("phone", &Value::Text(phone.clone()), loc).is_err() {
-        return Ok(vec![Reply::text(chat_id, render::phone_invalid_text(loc))]);
-    }
-    let actor = edit_actor(pool, chat_id).await?;
-    match save_answer_as(pool, link, &reg, "phone", Value::Text(phone), actor, Some(contact.phone_number.clone())).await? {
-        SaveOutcome::Saved => {}
-        SaveOutcome::Refused(msg) => return Ok(vec![Reply::text(chat_id, msg)]),
-        SaveOutcome::Invalid(e) => return Ok(vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), render::esc(&e)))]),
-    }
-    if let Some(st) = repo::get_state(pool, chat_id).await.map_err(err)? {
-        if state_str(&st, "current").as_deref() == Some("phone") {
-            return match state_str(&st, "flow").as_deref() {
-                Some("register") => super::registration::advance(pool, link, &reg, &st, vec![]).await,
-                Some("edit") => advance_edit(pool, link, &reg, &st, vec![]).await,
-                _ => Ok(vec![]),
-            };
-        }
-    }
-    Ok(vec![])
 }
 
 /// Store a photo sent by someone who is linked and has agreed to the notice, and reply as their matchmaker will.
@@ -410,7 +361,7 @@ async fn unlinked(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Optio
                 },
             }
         }
-        Some((cmd, arg)) if cmd == "start" && arg.is_empty() => {
+        Some((cmd, arg)) if matches!(cmd.as_str(), "start" | "menu") && arg.is_empty() => {
             super::registration::start(pool, chat_id, user_id, username, loc).await
         }
         Some((cmd, _)) if cmd == "help" => Ok(vec![Reply::text(chat_id, render::help_text(loc))]),
@@ -474,7 +425,7 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
                             "خواندن متوقف شد؛ برای ادامه پرسش‌ها /start را بفرستید.",
                         ))]);
                     }
-                } else if name.is_none() || name == Some("start") {
+                } else if name.is_none() || matches!(name, Some("start" | "menu")) {
                     if super::candidate_jobs::interrupt(pool, id, "stale").await? {
                         repo::clear_state(pool, chat_id).await.map_err(err)?;
                         let mut replies = vec![Reply::text(chat_id, render::template_progress(link.locale, 100, 0, Some("stale")))];
@@ -495,7 +446,7 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     }
     if let Some((cmd, arg)) = parse_command(text) {
         // `/start` mid-registration must not wipe the wizard: it resumes it instead.
-        let resuming = cmd == "start" && super::registration::active(pool, chat_id).await.map_err(err)?;
+        let resuming = matches!(cmd.as_str(), "start" | "menu") && super::registration::active(pool, chat_id).await.map_err(err)?;
         if !matches!(cmd.as_str(), "cancel" | "template") && !resuming {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
         }
@@ -546,6 +497,7 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
             }
             Ok(replies)
         }
+        "menu" if super::registration::active(pool, chat_id).await.map_err(err)? => super::registration::resume(pool, link).await,
         "menu" => super::home::open(pool, link, None).await,
         "inbox" => super::home::inbox(pool, link, None).await,
         "template" => Ok(vec![Reply::text(chat_id, render::profile_template_text())]),
@@ -892,7 +844,7 @@ pub(super) fn editable(def: &FieldDef) -> bool {
 }
 
 /// Big Five applicability for one profile, from any questionnaire response targeting a Big Five field.
-pub(super) async fn completion_ctx(pool: &SqlitePool, profile_id: &str) -> Result<matchmaking_core::CompletionContext, String> {
+pub(crate) async fn completion_ctx(pool: &SqlitePool, profile_id: &str) -> Result<matchmaking_core::CompletionContext, String> {
     let ids = MmRepository::big5_applicable_profile_ids(pool).await.map_err(err)?;
     let photos = MmRepository::photo_counts(pool).await.map_err(err)?;
     Ok(matchmaking_core::CompletionContext {
@@ -954,6 +906,21 @@ fn ask_child_field(chat_id: i64, loc: Locale, parent: &FieldDef, sub: &FieldDef,
 
 /// Begin the staged child-record editor. The count is derived from the rows, so rows are collected one at a time
 /// and the person is asked whether to add another after each one.
+pub(super) fn resume_child_editor(link: &Link, registry: &FieldRegistry, state: &Json) -> Option<Reply> {
+    let child = state.get("child")?;
+    let row = child["row"].as_u64()? as usize;
+    let sub = child["sub"].as_u64()? as usize;
+    let count = child["count"].as_u64()? as usize;
+    if row >= child["rows"].as_array()?.len() {
+        return Some(Reply::with_keyboard(link.chat_id, link.locale.pick("Add another child?", "فرزند دیگری هم هست؟"),
+            vec![vec![button(link.locale.pick("Yes, add another", "بله، یکی دیگر"), "edit:childmore:1"),
+                button(link.locale.pick("No, that is all", "نه، همین‌هاست"), "edit:childmore:0")]]));
+    }
+    let parent = registry.get("children")?;
+    let FieldKind::Records(fields) = &parent.kind else { return None };
+    Some(ask_child_field(link.chat_id, link.locale, parent, fields.get(sub)?, row, count))
+}
+
 async fn start_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry, flow: &str, queue: Vec<String>) -> R {
     let def = reg.get("children").ok_or("children field missing")?.clone();
     let FieldKind::Records(subs) = &def.kind else { return Ok(vec![]) };
@@ -1043,7 +1010,7 @@ async fn finish_child_editor(pool: &SqlitePool, link: &Link, reg: &FieldRegistry
         return Ok(vec![Reply::text(link.chat_id, link.locale.pick("Your matchmaker has already filled this in, so only they can change it.", "مشاورتان قبلاً این را پر کرده است، پس فقط او می‌تواند آن را تغییر دهد."))]);
     }
     derive_after_save(&mut p.profile, "children");
-    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
     MmRepository::audit_as(pool, actor, "update", "profile", &link.profile_id, Some("children")).await;
     let flow = state_str(&st, "flow").unwrap_or_else(|| "edit".to_string());
     let queue = state_list(&st, "queue");
@@ -1254,7 +1221,7 @@ pub(super) async fn save_answer_as(
             .to_string()));
     }
     derive_after_save(&mut p.profile, key);
-    MmRepository::update_profile_data(pool, &p.profile).await.map_err(err)?;
+    MmRepository::update_profile_data(pool, &p.profile).await.map_err(super::engine::save_error)?;
     MmRepository::audit_as(pool, actor, "update", "profile", &link.profile_id, Some(key)).await;
     Ok(SaveOutcome::Saved)
 }
@@ -1490,7 +1457,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
     let Some(link) = repo::link_by_chat(pool, chat_id).await.map_err(err)? else {
         if let Some(action) = cb.data.as_deref().and_then(|data| data.strip_prefix("reg:")) {
             if !super::registration::is_blocked(pool, chat_id).await? {
-                return super::registration::onboarding_callback(pool, chat_id, &cb.id, action).await;
+                return super::registration::onboarding_callback(pool, chat_id, cb.from.username.as_deref(), &cb.id, action).await;
             }
         }
         let guessed = Locale::parse_or_default(cb.from.language_code.as_deref().unwrap_or(""));
@@ -1553,13 +1520,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             let reg = MmRepository::registry(pool).await.map_err(err)?;
             let ctx = completion_ctx(pool, &link.profile_id).await?;
             let report = p.profile.completion_report(&reg, &ctx);
-            let mut missing: Vec<String> = vec![];
-            for issue in &report.issues {
-                if !missing.contains(&issue.field) {
-                    missing.push(issue.field.clone());
-                }
-            }
-            match render::claim_review_text(loc, &p.profile, &reg, &missing) {
+            match render::claim_review_text(loc, &p.profile, &reg, &report) {
                 Some(text) => out.push(Reply::with_keyboard(
                     chat_id,
                     text,
