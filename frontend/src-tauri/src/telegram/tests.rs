@@ -2414,6 +2414,7 @@ async fn bare_status_serves_the_candidate_and_never_ops_data() {
     assert!(candidate.contains("Status") && candidate.contains("Profile"), "{candidate}");
 
     // /ops status is honoured only in the admin chat.
+    crate::staff::state::set_locale(&pool, 900, Locale::En).await.unwrap();
     super::worker::process_update(&pool, &api, numbered(2, 900, "/ops status"), &c).await.unwrap();
     let sent = api.sent.lock().unwrap().clone();
     assert!(sent.last().unwrap().1.contains("Paused:"), "{}", sent.last().unwrap().1);
@@ -5115,6 +5116,56 @@ async fn phase_zero_operator_replies_have_text() {
         assert!(!replies.is_empty(), "{command}");
         assert_reply_payloads(&replies);
     }
+}
+
+#[tokio::test]
+async fn operator_intercept_uses_saved_language_and_structured_results() {
+    let pool = test_pool().await;
+    let ctx = ctx(100);
+    let reply = |command: &'static str| {
+        let pool = &pool;
+        let ctx = &ctx;
+        async move {
+            let replies = super::admin::intercept(pool, &numbered(42, 100, command), ctx).await.unwrap();
+            match replies.as_slice() {
+                [Reply::Send { text, .. }] => text.clone(),
+                other => panic!("expected one operator message, got {other:?}"),
+            }
+        }
+    };
+    let status = reply("/ops status").await;
+    assert!(status.starts_with("اجراهای در جریان: 0"));
+    assert!(status.lines().last().unwrap().starts_with("زمان ثبت: <code>"));
+    assert!(status.ends_with(" UTC</code>"));
+    assert!(reply("/ops digest").await.contains("پیام‌های ارسال‌شده: 0"));
+    assert!(reply("/ops pause").await.starts_with("فراخوان مدل متوقف شد."));
+
+    crate::staff::state::set_locale(&pool, 100, Locale::En).await.unwrap();
+    let help = reply("/ops <unknown>").await;
+    assert!(help.contains("Command not recognized"));
+    assert!(help.contains("use its /ops buttons"));
+    for command in ["status", "pause", "resume", "spend", "digest", "veto &lt;run_id&gt;"] {
+        assert!(help.contains(&format!("<code>/ops {command}</code>")));
+    }
+    assert!(!help.contains("<unknown>"));
+    assert!(reply("/ops spend").await.starts_with("Model calls in the last hour"));
+    assert!(reply("/ops resume").await.starts_with("New model calls can start again."));
+    let reference = super::user_error::reference_id(42);
+    assert_eq!(
+        reply("/ops veto <invalid>").await,
+        format!("Couldn’t run /ops veto. Ref {reference}\n<code>Enter a numeric run ID: /ops veto &lt;run_id&gt;</code>"),
+    );
+
+    sqlx::query("DROP TABLE mm_outbox").execute(&pool).await.unwrap();
+    assert_eq!(
+        reply("/ops status").await,
+        format!("Couldn’t run /ops status. Ref {reference}\n<code>Check the server logs for this reference.</code>"),
+    );
+    crate::staff::state::set_locale(&pool, 100, Locale::Fa).await.unwrap();
+    assert_eq!(
+        reply("/ops status").await,
+        format!("فرمان /ops status اجرا نشد. کد پیگیری: {reference}\n<code>این کد پیگیری را در گزارش‌های سرور جست‌وجو کنید.</code>"),
+    );
 }
 
 #[async_trait]

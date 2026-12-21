@@ -278,8 +278,24 @@ pub async fn veto_from(pool: &SqlitePool, run_id: i64, source: Source, staff_cha
     Ok(changed)
 }
 
-/// The daily digest at 09:00 UTC. Counts and enum values only.
-pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
+pub(crate) struct Digest {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub runs: Vec<(String, Option<String>, i64)>,
+    pub sent: i64,
+    pub failed: i64,
+    pub introductions: i64,
+    pub outcomes: i64,
+    pub calls: i64,
+    pub spend_usd: f64,
+    pub pauses: Vec<(String, i64)>,
+    pub failed_runs: i64,
+    pub set_aside: i64,
+    pub circuit: &'static str,
+    pub intake: crate::intake::repo::IntakeCounts,
+    pub intake_calls: i64,
+}
+
+pub(crate) async fn digest(pool: &SqlitePool) -> Result<Digest, String> {
     let now = chrono::Utc::now();
     let since = (now - chrono::Duration::hours(24)).to_rfc3339();
     let since_ts = now.timestamp() - 86_400;
@@ -292,14 +308,6 @@ pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let runs_text = if runs.is_empty() {
-        "none".to_string()
-    } else {
-        runs.iter()
-            .map(|(status, reason, n)| format!("{status}/{} {n}", reason.as_deref().unwrap_or("-")))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_outbox WHERE status='sent' AND sent_at>?")
         .bind(&since)
         .fetch_one(pool)
@@ -334,11 +342,6 @@ pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
     .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let pauses_text = if pauses.is_empty() {
-        "none".to_string()
-    } else {
-        pauses.iter().map(|(action, n)| format!("{action} {n}")).collect::<Vec<_>>().join(", ")
-    };
     let failed_runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_agent_runs WHERE org_id=? AND status='failed' AND created_at>?")
         .bind(ORG)
         .bind(&since)
@@ -353,6 +356,31 @@ pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
     let intake = crate::intake::repo::counts(pool).await.unwrap_or_default();
     let intake_calls = crate::intake::repo::calls_today(pool).await.unwrap_or(0);
 
+    Ok(Digest {
+        at: now, runs, sent, failed, introductions, outcomes, calls, spend_usd, pauses,
+        failed_runs, set_aside, circuit, intake, intake_calls,
+    })
+}
+
+/// The daily digest at 09:00 UTC. Counts and enum values only.
+pub async fn digest_text(pool: &SqlitePool) -> Result<String, String> {
+    let Digest {
+        runs, sent, failed, introductions, outcomes, calls, spend_usd, pauses,
+        failed_runs, set_aside, circuit, intake, intake_calls, ..
+    } = digest(pool).await?;
+    let runs_text = if runs.is_empty() {
+        "none".to_string()
+    } else {
+        runs.iter()
+            .map(|(status, reason, n)| format!("{status}/{} {n}", reason.as_deref().unwrap_or("-")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let pauses_text = if pauses.is_empty() {
+        "none".to_string()
+    } else {
+        pauses.iter().map(|(action, n)| format!("{action} {n}")).collect::<Vec<_>>().join(", ")
+    };
     Ok(format!(
         "Last 24 hours\n\
          Runs: {runs_text}\n\
