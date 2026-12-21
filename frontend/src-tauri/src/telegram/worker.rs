@@ -537,7 +537,7 @@ pub(crate) struct Ctx {
 /// the handler has returned and before any reply goes out: a crash while handling replays the handler (nothing was
 /// sent yet), a crash while replying never replays, so nobody receives a reply twice. Err means the ledger itself
 /// failed and the update must not be skipped.
-pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, update: Update, ctx: &Ctx) -> Result<(), String> {
+pub(crate) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, update: Update, ctx: &Ctx) -> Result<(), String> {
     let id = update.update_id;
     match repo::claim_update_bot(pool, ctx.bot, id).await.map_err(err)? {
         repo::Claim::Done => {
@@ -632,7 +632,7 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
             if let Some(chat_id) = chat {
                 let locale = error_locale(pool, ctx, chat_id).await;
                 let reply = if ctx.bot == repo::Bot::Staff {
-                    Reply::text(chat_id, render::generic_error(locale))
+                    crate::staff::render::error_reply(chat_id, locale, &reference)
                 } else if photo {
                     Reply::with_keyboard(chat_id, format!("{}\n{} {reference}", render::photo_save_error(locale), locale.pick("Ref", "کد پیگیری")),
                         vec![vec![super::types::button(locale.pick("Open menu", "باز کردن منو"), "home:menu")]])

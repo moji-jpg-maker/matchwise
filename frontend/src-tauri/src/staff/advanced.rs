@@ -185,7 +185,7 @@ pub async fn download_instrument(pool: &SqlitePool, chat_id: i64, key: &str, loc
             let bytes = serde_json::to_vec_pretty(&doc).unwrap_or_default();
             vec![Reply::document(chat_id, bytes, format!("instrument-{}.json", short(key)), loc.pick("Questionnaire", "پرسشنامه").to_string())]
         }
-        _ => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        _ => vec![super::render::stale_reply(chat_id, loc)],
     }
 }
 
@@ -386,7 +386,7 @@ pub async fn handle_bytes(pool: &SqlitePool, chat_id: i64, loc: Locale, kind: &s
             let payload = json!({"kind": "f", "definitions": defs});
             ("fields".to_string(), format!("{} fields", defs.len()), payload)
         }
-        _ => return vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        _ => return vec![super::render::stale_reply(chat_id, loc)],
     };
     let token = match make_token(pool, "upload", &payload.to_string(), chat_id).await {
         Ok(token) => token,
@@ -434,7 +434,7 @@ pub async fn confirm_upload(pool: &SqlitePool, chat_id: i64, token: &str, loc: L
         .ok()
         .flatten();
     let Some((payload, created_at)) = row else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let fresh = chrono::DateTime::parse_from_rfc3339(&created_at)
         .map(|at| Utc::now().signed_duration_since(at).num_seconds() <= UPLOAD_TTL_SECS)
@@ -445,7 +445,7 @@ pub async fn confirm_upload(pool: &SqlitePool, chat_id: i64, token: &str, loc: L
     }
     let value: Value = match serde_json::from_str(&payload) {
         Ok(value) => value,
-        Err(_) => return vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        Err(_) => return vec![super::render::stale_reply(chat_id, loc)],
     };
     let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let result = apply_upload(pool, &value, &kind, loc).await;

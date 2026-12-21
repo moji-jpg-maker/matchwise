@@ -90,7 +90,7 @@ pub(crate) async fn field_callback(pool: &SqlitePool, chat_id: i64, loc: Locale,
     let Ok(reg) = MmRepository::registry(pool).await else { return vec![Reply::text(chat_id, super::render::failed(loc, "registry"))] };
     let Some(def) = reg.get(&field).cloned() else {
         let _ = super::state::clear_state(pool, chat_id).await;
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     if action == "skip" {
         let _ = super::state::clear_state(pool, chat_id).await;
@@ -132,7 +132,7 @@ pub(crate) async fn field_text(pool: &SqlitePool, chat_id: i64, loc: Locale, st:
     let Ok(reg) = MmRepository::registry(pool).await else { return vec![Reply::text(chat_id, super::render::failed(loc, "registry"))] };
     let Some(def) = reg.get(&field).cloned() else {
         let _ = super::state::clear_state(pool, chat_id).await;
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let Some(value) = fields::parse_typed(&def, text) else {
         return vec![super::render::with_edit_cancel(
@@ -152,7 +152,7 @@ async fn save_value(pool: &SqlitePool, profile_id: &str, field: &str, value: Val
         return vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), esc(&e)))];
     }
     let Some(mut stored) = MmRepository::get_profile(pool, profile_id).await.ok().flatten() else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     if !stored.profile.set(field, value, Provenance::Matchmaker) {
         return vec![Reply::text(chat_id, loc.pick("That value could not be stored.", "آن مقدار ذخیره نشد.").to_string())];
@@ -190,7 +190,7 @@ pub(crate) fn delete_confirm(profile_id: &str, loc: Locale) -> (String, Keyboard
         Locale::Fa => "این پروفایل و همهٔ داده‌های وابسته حذف شود؟ این کار برگشت‌پذیر نیست.".to_string(),
     };
     let keyboard = vec![
-        vec![button(loc.pick("Delete", "حذف"), format!("pr:delok:{profile_id}"))],
+        vec![crate::telegram::types::danger(loc.pick("Delete profile", "حذف پروفایل"), format!("pr:delok:{profile_id}"))],
         vec![button(loc.pick("Cancel", "لغو"), format!("pr:open:{profile_id}"))],
     ];
     (text, keyboard)
@@ -203,7 +203,7 @@ pub(crate) async fn delete_profile(pool: &SqlitePool, ctx: &Ctx, profile_id: &st
             let (text, keyboard) = super::oversight::find_screen(pool, "", 0, chat_id, loc, None).await;
             vec![Reply::with_keyboard(chat_id, text, keyboard)]
         }
-        Ok(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        Ok(_) => vec![super::render::stale_reply(chat_id, loc)],
         Err(e) => vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
     }
 }
@@ -211,20 +211,26 @@ pub(crate) async fn delete_profile(pool: &SqlitePool, ctx: &Ctx, profile_id: &st
 // ------------------------------------------------------------------ photos
 
 pub(crate) async fn photos(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
+    photos_page(pool, profile_id, chat_id, loc, 0).await
+}
+
+async fn photos_page(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale, requested: usize) -> Vec<Reply> {
     let rows = PhotoRepo::list(pool, profile_id).await.unwrap_or_default();
+    let page = crate::telegram::home::Page::new(requested, rows.len());
     let mut text = match loc {
         Locale::En => format!("<b>Photos</b> ({})\n", rows.len()),
         Locale::Fa => format!("<b>عکس‌ها</b> ({})\n", rows.len()),
     };
     let mut keyboard: Keyboard = Vec::new();
-    for row in &rows {
+    for row in rows.iter().skip(page.range().start).take(page.range().len()) {
         let token = match make_token(pool, "photo", &format!("{profile_id}|{}", row.id), chat_id).await {
             Ok(token) => token,
             Err(_) => continue,
         };
         text.push_str(&format!("• {} ({})\n", esc(row.original_name.as_deref().unwrap_or("photo")), esc(photo_status(loc, &row.status))));
-        keyboard.push(vec![button(loc.pick("Delete", "حذف"), format!("pr:phd:{token}"))]);
+        keyboard.push(vec![button(loc.pick("Delete photo", "حذف عکس"), format!("pr:phd:{token}"))]);
     }
+    keyboard.extend(page.controls_with(loc, |page| format!("pr:ph:{profile_id}:{page}")));
     keyboard.push(vec![button(loc.pick("Add a photo", "افزودن عکس"), format!("pr:pha:{profile_id}"))]);
     keyboard.push(vec![button(loc.pick("Back to card", "بازگشت به کارت"), format!("pr:open:{profile_id}"))]);
     vec![Reply::with_keyboard(chat_id, text, keyboard)]
@@ -271,8 +277,8 @@ pub(crate) async fn start_photo_add(pool: &SqlitePool, profile_id: &str, chat_id
 }
 
 pub(crate) async fn delete_photo(pool: &SqlitePool, ctx: &Ctx, token: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
-    let Some(target) = resolve_token(pool, "photo", token).await else { return vec![Reply::text(chat_id, super::render::stale_button(loc))] };
-    let Some((profile_id, photo_id)) = target.split_once('|') else { return vec![Reply::text(chat_id, super::render::stale_button(loc))] };
+    let Some(target) = resolve_token(pool, "photo", token).await else { return vec![super::render::stale_reply(chat_id, loc)] };
+    let Some((profile_id, photo_id)) = target.split_once('|') else { return vec![super::render::stale_reply(chat_id, loc)] };
     match PhotoRepo::delete(pool, profile_id, photo_id).await {
         Ok(Some(row)) => {
             if let Some(name) = &row.stored_name {
@@ -281,7 +287,7 @@ pub(crate) async fn delete_photo(pool: &SqlitePool, ctx: &Ctx, token: &str, chat
             MmRepository::audit_as_staff(pool, Actor::Operator, "staff_delete_photo", "profile", profile_id, None, chat_id).await;
             photos(pool, profile_id, chat_id, loc).await
         }
-        Ok(None) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        Ok(None) => vec![super::render::stale_reply(chat_id, loc)],
         Err(e) => vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
     }
 }
@@ -352,7 +358,12 @@ fn largest_photo(msg: &Message) -> Option<String> {
 // ------------------------------------------------------------------ preferences
 
 pub(crate) async fn preferences(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
+    preferences_page(pool, profile_id, chat_id, loc, 0).await
+}
+
+async fn preferences_page(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale, requested: usize) -> Vec<Reply> {
     let prefs = MmRepository::get_preferences(pool, profile_id).await.unwrap_or_default();
+    let page = crate::telegram::home::Page::new(requested, prefs.len());
     let reg = match MmRepository::registry(pool).await {
         Ok(reg) => reg,
         Err(e) => return vec![Reply::text(chat_id, super::render::failed(loc, &e.to_string()))],
@@ -362,21 +373,22 @@ pub(crate) async fn preferences(pool: &SqlitePool, profile_id: &str, chat_id: i6
         Locale::Fa => format!("<b>ترجیحات</b> ({})\n", prefs.len()),
     };
     let mut keyboard: Keyboard = Vec::new();
-    for pref in &prefs {
+    for pref in prefs.iter().skip(page.range().start).take(page.range().len()) {
         text.push_str(&format!("• {}\n", esc(&describe_preference_for(pref, &reg, loc))));
         let token = match make_token(pool, "pref", &format!("{profile_id}|{}", pref.id), chat_id).await {
             Ok(token) => token,
             Err(_) => continue,
         };
-        keyboard.push(vec![button(loc.pick("Delete", "حذف"), format!("pr:prefd:{token}"))]);
+        keyboard.push(vec![button(loc.pick("Remove preference", "حذف ترجیح"), format!("pr:prefd:{token}"))]);
     }
+    keyboard.extend(page.controls_with(loc, |page| format!("pr:pref:{profile_id}:{page}")));
     keyboard.push(vec![button(loc.pick("Back to card", "بازگشت به کارت"), format!("pr:open:{profile_id}"))]);
     vec![Reply::with_keyboard(chat_id, text, keyboard)]
 }
 
 pub(crate) async fn delete_preference(pool: &SqlitePool, token: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
-    let Some(target) = resolve_token(pool, "pref", token).await else { return vec![Reply::text(chat_id, super::render::stale_button(loc))] };
-    let Some((profile_id, pref_id)) = target.split_once('|') else { return vec![Reply::text(chat_id, super::render::stale_button(loc))] };
+    let Some(target) = resolve_token(pool, "pref", token).await else { return vec![super::render::stale_reply(chat_id, loc)] };
+    let Some((profile_id, pref_id)) = target.split_once('|') else { return vec![super::render::stale_reply(chat_id, loc)] };
     let mut prefs = MmRepository::get_preferences(pool, profile_id).await.unwrap_or_default();
     prefs.retain(|p| p.id != pref_id);
     if let Err(e) = MmRepository::save_preferences(pool, profile_id, &prefs).await {
@@ -439,7 +451,7 @@ pub(crate) async fn undo_list(pool: &SqlitePool, profile_id: &str, chat_id: i64,
 pub(crate) async fn undo_action(pool: &SqlitePool, action_id: i64, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let profile_id = match AutonomyRepo::get_action(pool, action_id).await {
         Ok(Some(action)) => action.profile_id,
-        _ => return vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        _ => return vec![super::render::stale_reply(chat_id, loc)],
     };
     match crate::mm::autonomy::undo_action(pool, action_id, Actor::Operator, loc).await {
         Ok(_) => {
@@ -478,10 +490,10 @@ pub(crate) async fn verify_leftover(pool: &SqlitePool, id: i64, chat_id: i64, lo
 
 pub(crate) async fn start_leftover_edit(pool: &SqlitePool, id: i64, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let Ok(Some(sug)) = crate::ai::repo::get_suggestion(pool, id).await else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     if sug.status != "pending" {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     }
     let _ = super::state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "leftover_edit", "suggestion_id": id, "profile_id": sug.profile_id, "field": sug.field}))).await;
     let text = match loc {
@@ -496,7 +508,7 @@ pub(crate) async fn leftover_edit_text(pool: &SqlitePool, chat_id: i64, loc: Loc
     let profile_id = st.get("profile_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let field = st.get("field").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let Ok(reg) = MmRepository::registry(pool).await else { return vec![Reply::text(chat_id, super::render::failed(loc, "registry"))] };
-    let Some(def) = reg.get(&field).cloned() else { return vec![Reply::text(chat_id, super::render::stale_button(loc))] };
+    let Some(def) = reg.get(&field).cloned() else { return vec![super::render::stale_reply(chat_id, loc)] };
     let Some(value) = fields::parse_typed(&def, text) else {
         return vec![Reply::text(chat_id, loc.pick("I could not read that.", "نتوانستم این را بخوانم.").to_string())];
     };
@@ -504,7 +516,7 @@ pub(crate) async fn leftover_edit_text(pool: &SqlitePool, chat_id: i64, loc: Loc
         return vec![Reply::text(chat_id, format!("{} {}", loc.pick("That does not look right:", "این درست به نظر نمی‌رسد:"), esc(&e)))];
     }
     let Some(mut stored) = MmRepository::get_profile(pool, &profile_id).await.ok().flatten() else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     if !stored.profile.set(&field, value, Provenance::Matchmaker) {
         return vec![Reply::text(chat_id, loc.pick("That value could not be stored.", "آن مقدار ذخیره نشد.").to_string())];
@@ -562,7 +574,7 @@ pub(crate) async fn handle_input(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc
                         vec![Reply::text(chat_id, super::render::cancelled(loc))]
                     }
                 },
-                None => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+                None => vec![super::render::stale_reply(chat_id, loc)],
             },
             None => vec![super::render::flow_prompt(chat_id, loc, loc.pick("Send the value as text.", "مقدار را به‌صورت متن بفرستید."))],
         },
@@ -596,6 +608,7 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
         }
         ["pr", "delok", profile_id] => delete_profile(pool, ctx, profile_id, chat_id, loc).await,
         ["pr", "ph", profile_id] => photos(pool, profile_id, chat_id, loc).await,
+        ["pr", "ph", profile_id, page] => photos_page(pool, profile_id, chat_id, loc, page.parse().ok()?).await,
         ["pr", "pha", profile_id] => start_photo_add(pool, profile_id, chat_id, loc).await,
         ["pr", "phx", profile_id] => {
             let _ = super::state::clear_state(pool, chat_id).await;
@@ -603,6 +616,7 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
         }
         ["pr", "phd", token] => delete_photo(pool, ctx, token, chat_id, loc).await,
         ["pr", "pref", profile_id] => preferences(pool, profile_id, chat_id, loc).await,
+        ["pr", "pref", profile_id, page] => preferences_page(pool, profile_id, chat_id, loc, page.parse().ok()?).await,
         ["pr", "prefd", token] => delete_preference(pool, token, chat_id, loc).await,
         ["pr", "link", profile_id] => link_view(pool, profile_id, chat_id, loc).await,
         ["pr", "unlink", profile_id] => unlink(pool, profile_id, chat_id, loc).await,
@@ -610,7 +624,7 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
         ["pr", "undo", profile_id] => undo_list(pool, profile_id, chat_id, loc).await,
         ["pr", "undoa", id] => match id.parse::<i64>() {
             Ok(id) => undo_action(pool, id, chat_id, loc).await,
-            Err(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+            Err(_) => vec![super::render::stale_reply(chat_id, loc)],
         },
         ["pr", "note", profile_id] => reveal_note(pool, profile_id, chat_id, loc).await,
         ["pr", "pv", profile_id] => {
@@ -624,11 +638,11 @@ pub(crate) async fn callback(pool: &SqlitePool, ctx: &Ctx, chat_id: i64, loc: Lo
         }
         ["pr", "sugv", id] => match id.parse::<i64>() {
             Ok(id) => verify_leftover(pool, id, chat_id, loc).await,
-            Err(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+            Err(_) => vec![super::render::stale_reply(chat_id, loc)],
         },
         ["pr", "suge", id] => match id.parse::<i64>() {
             Ok(id) => start_leftover_edit(pool, id, chat_id, loc).await,
-            Err(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+            Err(_) => vec![super::render::stale_reply(chat_id, loc)],
         },
         _ => return None,
     };

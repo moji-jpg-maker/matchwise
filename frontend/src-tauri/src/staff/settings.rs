@@ -362,7 +362,7 @@ pub async fn toggle_preset_field(pool: &SqlitePool, chat_id: i64, loc: Locale, i
         Err(error) => return vec![Reply::text(chat_id, super::render::failed(loc, &error))],
     };
     let Some(field) = view.fields.get(index) else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let mut st = super::state::get(pool, chat_id).await.ok().flatten().and_then(|s| s.state).unwrap_or(Value::Null);
     let mut selected: Vec<String> = st.get("selected").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -439,7 +439,7 @@ pub async fn sharing_screen(pool: &SqlitePool, loc: Locale) -> (String, Keyboard
 pub async fn toggle_sharing(pool: &SqlitePool, chat_id: i64, index: usize, loc: Locale) -> Vec<Reply> {
     let fields = shareable_fields(pool).await;
     let Some((key, _)) = fields.get(index) else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let mut current = crate::telegram::repo::introduction_fields(pool).await.unwrap_or_default();
     if let Some(pos) = current.iter().position(|f| f == key) {
@@ -629,7 +629,7 @@ pub async fn intake_edit(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, 
             Ok(n) => serde_json::json!(n),
             Err(_) => return vec![Reply::text(chat_id, loc.pick("Enter a number.", "یک عدد وارد کنید.").to_string())],
         },
-        _ => return vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        _ => return vec![super::render::stale_reply(chat_id, loc)],
     };
     match save_override(pool, staff, chat_id, &full, value).await {
         Ok(config) => {
@@ -782,7 +782,7 @@ pub async fn handle_callback(
             let index = index.parse::<usize>().ok();
             match index.and_then(|i| crate::ai::models::models().get(i)) {
                 Some(model) => set_model(pool, staff, chat_id, model.id, loc).await,
-                None => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+                None => vec![super::render::stale_reply(chat_id, loc)],
             }
         }
         ["st", "ai", "typem"] => {
@@ -800,7 +800,7 @@ pub async fn handle_callback(
         ["st", "ai", "keyclear"] => {
             let text = loc.pick("Clear the stored API key?", "کلید API ذخیره‌شده پاک شود؟").to_string();
             vec![Reply::with_keyboard(chat_id, text, vec![
-                vec![button(loc.pick("Confirm", "تأیید"), "st:ai:keyclearok"), button(loc.pick("Cancel", "لغو"), "st:ai")],
+                vec![crate::telegram::types::danger(loc.pick("Clear API key", "پاک کردن کلید API"), "st:ai:keyclearok"), button(loc.pick("Cancel", "لغو"), "st:ai")],
             ])]
         }
         ["st", "ai", "keyclearok"] => {
@@ -831,7 +831,7 @@ pub async fn handle_callback(
             let index = index.parse::<usize>().ok();
             match index {
                 Some(index) => toggle_preset_field(pool, chat_id, loc, index).await,
-                None => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+                None => vec![super::render::stale_reply(chat_id, loc)],
             }
         }
         ["st", "sharing"] => {
@@ -843,7 +843,7 @@ pub async fn handle_callback(
             let index = index.parse::<usize>().ok();
             match index {
                 Some(index) => toggle_sharing(pool, chat_id, index, loc).await,
-                None => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+                None => vec![super::render::stale_reply(chat_id, loc)],
             }
         }
         ["st", "reg"] => {
@@ -866,7 +866,7 @@ pub async fn handle_callback(
         }
         ["st", "block", "un", id] => match id.parse::<i64>() {
             Ok(id) => unblock(pool, chat_id, id, loc).await,
-            Err(_) => vec![Reply::text(chat_id, super::render::stale_button(loc))],
+            Err(_) => vec![super::render::stale_reply(chat_id, loc)],
         },
         ["st", "intake"] => {
             let (text, keyboard) = intake_screen(pool, &config, loc).await;

@@ -6,21 +6,34 @@ use matchmaking_core::Locale;
 use sqlx::SqlitePool;
 
 use crate::mm::repository::MmRepository;
-use crate::telegram::types::{button, Keyboard, Reply};
+use crate::telegram::types::{button, primary, Keyboard, Reply};
 
 use super::render::{failure, Failure};
 
 pub fn warning(loc: Locale) -> (String, Keyboard) {
     let text = match loc {
-        Locale::En => "<b>Export</b>\nThe file passes through Telegram's servers. Continue?".to_string(),
-        Locale::Fa => "<b>خروجی</b>\nفایل از سرورهای تلگرام عبور می‌کند. ادامه می‌دهید؟".to_string(),
+        Locale::En => "<b>Export data</b>\nChoose what to export.".to_string(),
+        Locale::Fa => "<b>خروجی داده‌ها</b>\nنوع خروجی را انتخاب کنید.".to_string(),
     };
     let keyboard = vec![
-        vec![button(loc.pick("Outcomes", "نتایج"), "ex:ok:outcomes"), button(loc.pick("Exposure", "نمایش"), "ex:ok:exposure")],
-        vec![button(loc.pick("Readiness", "آمادگی"), "ex:ok:readiness")],
+        vec![button(loc.pick("Outcomes", "نتایج"), "ex:pick:outcomes"), button(loc.pick("Exposure", "نمایش"), "ex:pick:exposure")],
+        vec![button(loc.pick("Readiness", "آمادگی"), "ex:pick:readiness")],
         vec![button(super::render::back_label(loc), "home:back")],
     ];
     (text, keyboard)
+}
+
+pub(super) fn confirm(loc: Locale, which: &str) -> (String, Keyboard) {
+    let dataset = match which {
+        "outcomes" => loc.pick("Outcomes", "نتایج"),
+        "exposure" => loc.pick("Exposure", "نمایش"),
+        _ => loc.pick("Ranking readiness", "آمادگی رتبه‌بندی"),
+    };
+    let warning = loc.pick("The export files pass through Telegram’s servers.", "فایل‌های خروجی از سرورهای تلگرام عبور می‌کنند.");
+    (format!("<b>{dataset}</b>\n{warning}"), vec![vec![
+        primary(loc.pick("Export data", "دریافت خروجی داده‌ها"), format!("ex:send:{which}")),
+        button(loc.pick("Cancel", "لغو"), "ex:cancel"),
+    ]])
 }
 
 pub async fn send(pool: &SqlitePool, chat_id: i64, which: &str, loc: Locale) -> Vec<Reply> {
@@ -57,7 +70,7 @@ pub async fn send(pool: &SqlitePool, chat_id: i64, which: &str, loc: Locale) -> 
                 return vec![Reply::text(chat_id, failure(loc, Failure::classify(&error)))];
             }
         },
-        _ => return vec![Reply::text(chat_id, super::render::stale_button(loc))],
+        _ => return vec![super::render::stale_reply(chat_id, loc)],
     }
     MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_export", "dataset", "export", Some(which), chat_id).await;
     out

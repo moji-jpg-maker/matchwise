@@ -35,24 +35,27 @@ pub(super) fn navigation(loc: Locale, parent: &str) -> Vec<InlineButton> {
     row
 }
 
-pub(super) struct Page {
+pub(crate) struct Page {
     index: usize,
     total: usize,
 }
 
 impl Page {
-    pub(super) fn new(requested: usize, items: usize) -> Self {
+    pub(crate) fn new(requested: usize, items: usize) -> Self {
         let total = items.div_ceil(8).max(1);
         Self { index: requested.min(total - 1), total }
     }
 
-    pub(super) fn range(&self) -> std::ops::Range<usize> {
+    pub(crate) fn range(&self) -> std::ops::Range<usize> {
         self.index * 8..(self.index + 1) * 8
     }
 
     pub(super) fn controls(&self, list: &str, loc: Locale) -> Option<Vec<InlineButton>> {
+        self.controls_with(loc, |page| format!("pg:{list}:{page}"))
+    }
+
+    pub(crate) fn controls_with(&self, loc: Locale, token: impl Fn(usize) -> String) -> Option<Vec<InlineButton>> {
         if self.total == 1 { return None; }
-        let token = |page| format!("pg:{list}:{page}");
         let mut row = Vec::new();
         if self.index > 0 {
             row.push(button(loc.pick("‹ Previous", "‹ قبلی"), token(self.index - 1)));

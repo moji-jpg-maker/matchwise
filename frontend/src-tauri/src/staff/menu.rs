@@ -8,14 +8,8 @@ use crate::telegram::types::{button, Keyboard};
 
 /// The areas a role sees in the home menu.
 pub fn areas_for(role: Role) -> Vec<Area> {
-    let mut areas = vec![Area::Profiles, Area::Intake, Area::Matches, Area::Inbox, Area::Agent];
-    if can(role, Area::Settings) {
-        areas.push(Area::Settings);
-    }
-    if can(role, Area::Ops) {
-        areas.push(Area::Ops);
-    }
-    areas
+    [Area::Profiles, Area::Intake, Area::Matches, Area::Inbox, Area::Agent, Area::Settings, Area::Ops]
+        .into_iter().filter(|area| area.built() && can(role, *area)).collect()
 }
 
 pub fn home_keyboard(locale: Locale, role: Role) -> Keyboard {

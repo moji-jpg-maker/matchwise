@@ -500,31 +500,37 @@ impl JobRunner {
         detail: String,
         retryable: bool,
     ) {
+        let reference = crate::telegram::user_error::reference_id(job.id);
+        let text = render::with_reference(stages.loc, failure(stages.loc, category), &reference);
+        log::warn!("Staff job failed (ref {reference}, {})", category.as_str());
         let _ = mark(
             &self.pool,
             job.id,
             "failed",
-            Some(&failure(stages.loc, category)),
+            Some(&text),
             Some(category.as_str()),
             Some(&detail),
         )
         .await;
         let keyboard = retry_keyboard(stages.loc, job.id, retryable);
-        stages.finish(failure(stages.loc, category), keyboard);
+        stages.finish(text, keyboard);
     }
 
     async fn finish_timeout(&self, job: &Job, stages: &Stages) {
+        let reference = crate::telegram::user_error::reference_id(job.id);
+        let text = render::with_reference(stages.loc, failure(stages.loc, Failure::TimedOut), &reference);
+        log::warn!("Staff job timed out (ref {reference})");
         let _ = mark(
             &self.pool,
             job.id,
             "timed_out",
-            Some(&failure(stages.loc, Failure::TimedOut)),
+            Some(&text),
             Some(Failure::TimedOut.as_str()),
             Some("hard deadline reached"),
         )
         .await;
         stages.finish(
-            failure(stages.loc, Failure::TimedOut),
+            text,
             retry_keyboard(stages.loc, job.id, true),
         );
     }
@@ -883,12 +889,16 @@ pub(crate) fn publish(pump: &StatusPump, job: &Job) {
     let Some(text) = &job.stage else { return };
     let loc = locale_of(job);
     let final_ = !matches!(job.status.as_str(), "queued" | "running");
-    let keyboard = match job.status.as_str() {
+    let keyboard = status_keyboard(job, loc);
+    pump.set(StatusKey::Job(job.id), job.chat_id, job.message_id, text.clone(), keyboard, final_);
+}
+
+fn status_keyboard(job: &Job, loc: Locale) -> Option<Keyboard> {
+    match job.status.as_str() {
         "queued" | "running" => control_keyboard(loc, job.id, job.kind.cancelable()),
         "failed" | "timed_out" => retry_keyboard(loc, job.id, true),
         _ => job.message_keyboard.as_ref().and_then(|value| serde_json::from_str(value).ok()),
-    };
-    pump.set(StatusKey::Job(job.id), job.chat_id, job.message_id, text.clone(), keyboard, final_);
+    }
 }
 
 fn locale_of(job: &Job) -> Locale {
@@ -900,24 +910,30 @@ fn locale_of(job: &Job) -> Locale {
 }
 
 fn control_keyboard(loc: Locale, job_id: i64, cancelable: bool) -> Option<Keyboard> {
+    let mut row = vec![check_status_button(loc, job_id)];
     if cancelable {
-        Some(vec![vec![button(
-            render::cancel_label(loc),
-            format!("jb:c:{job_id}"),
-        )]])
-    } else {
-        None
+        row.push(button(render::cancel_label(loc), format!("jb:c:{job_id}")));
     }
+    Some(vec![row])
 }
 
 fn retry_keyboard(loc: Locale, job_id: i64, retryable: bool) -> Option<Keyboard> {
+    let mut row = vec![check_status_button(loc, job_id)];
     if retryable {
-        Some(vec![vec![button(
-            render::retry_label(loc),
-            format!("jb:r:{job_id}"),
-        )]])
-    } else {
-        None
+        row.push(button(render::retry_label(loc), format!("jb:r:{job_id}")));
+    }
+    Some(vec![row])
+}
+
+fn check_status_button(loc: Locale, job_id: i64) -> crate::telegram::types::InlineButton {
+    button(loc.pick("Check status", "بررسی وضعیت"), format!("jb:s:{job_id}"))
+}
+
+impl JobRunner {
+    pub(super) async fn check_status(&self, chat_id: i64, id: i64) -> Result<Option<Reply>, String> {
+        let Some(job) = get(&self.pool, id).await?.filter(|job| job.chat_id == chat_id) else { return Ok(None) };
+        let keyboard = status_keyboard(&job, locale_of(&job));
+        Ok(job.stage.map(|text| Reply::JobStatus { chat_id, job_id: id, text, keyboard }))
     }
 }
 

@@ -35,6 +35,10 @@ async fn resolve_token(pool: &SqlitePool, kind: &str, token: &str) -> Option<Str
 }
 
 pub async fn assign_list(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> (String, Keyboard) {
+    assign_page(pool, profile_id, chat_id, loc, 0).await
+}
+
+pub(super) async fn assign_page(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale, requested: usize) -> (String, Keyboard) {
     let instruments = crate::questionnaires::commands::list_instruments(pool, Some(false), Some(loc.code().to_string()))
         .await
         .unwrap_or_default();
@@ -43,23 +47,26 @@ pub async fn assign_list(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc:
         Locale::Fa => "<b>اختصاص پرسشنامه</b>\n".to_string(),
     };
     let mut keyboard: Keyboard = Vec::new();
-    for instrument in instruments.iter().filter(|i| i.is_latest) {
+    let latest = instruments.iter().filter(|instrument| instrument.is_latest).collect::<Vec<_>>();
+    let page = crate::telegram::home::Page::new(requested, latest.len());
+    for instrument in latest.into_iter().skip(page.range().start).take(page.range().len()) {
         text.push_str(&format!("• {}\n", esc(&instrument.instrument.name)));
         let target = format!("{profile_id}|{}", instrument.instrument.key);
         if let Ok(token) = make_token(pool, "qassign", &target, chat_id).await {
             keyboard.push(vec![button(instrument.instrument.name.clone(), format!("qn:a:{token}"))]);
         }
     }
+    keyboard.extend(page.controls_with(loc, |page| format!("qn:as:{profile_id}:{page}")));
     keyboard.push(vec![button(loc.pick("Back to card", "بازگشت به کارت"), format!("pr:open:{profile_id}"))]);
     (text, keyboard)
 }
 
 pub async fn assign(pool: &SqlitePool, token: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let Some(target) = resolve_token(pool, "qassign", token).await else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let Some((profile_id, key)) = target.split_once('|') else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     match crate::questionnaires::commands::assign(pool, profile_id, key, Some(loc.code().to_string())).await {
         Ok(result) => {
@@ -80,7 +87,11 @@ pub async fn assign(pool: &SqlitePool, token: &str, chat_id: i64, loc: Locale) -
     }
 }
 
-pub async fn responses(pool: &SqlitePool, profile_id: &str, _chat_id: i64, loc: Locale) -> (String, Keyboard) {
+pub async fn responses(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> (String, Keyboard) {
+    responses_page(pool, profile_id, chat_id, loc, 0).await
+}
+
+pub(super) async fn responses_page(pool: &SqlitePool, profile_id: &str, _chat_id: i64, loc: Locale, requested: usize) -> (String, Keyboard) {
     let rows = crate::questionnaires::commands::profile_responses(pool, profile_id, Some(loc.code().to_string()))
         .await
         .unwrap_or_default();
@@ -89,7 +100,8 @@ pub async fn responses(pool: &SqlitePool, profile_id: &str, _chat_id: i64, loc: 
         Locale::Fa => format!("<b>پاسخ‌های پرسشنامه</b> ({})\n", rows.len()),
     };
     let mut keyboard: Keyboard = Vec::new();
-    for row in &rows {
+    let page = crate::telegram::home::Page::new(requested, rows.len());
+    for row in rows.iter().skip(page.range().start).take(page.range().len()) {
         text.push_str(&format!(
             "• {} — {} {}/{}\n  {} → {}\n",
             esc(&row.instrument_name),
@@ -103,19 +115,20 @@ pub async fn responses(pool: &SqlitePool, profile_id: &str, _chat_id: i64, loc: 
             keyboard.push(vec![button(loc.pick("Scores", "امتیازها"), format!("qn:s:{}", row.id))]);
         }
     }
+    keyboard.extend(page.controls_with(loc, |page| format!("qn:r:{profile_id}:{page}")));
     keyboard.push(vec![button(loc.pick("Back to card", "بازگشت به کارت"), format!("pr:open:{profile_id}"))]);
     (text, keyboard)
 }
 
 pub async fn scores(pool: &SqlitePool, response_id: i64, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let Ok(Some(row)) = crate::questionnaires::repo::get_response(pool, response_id).await else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let rows = crate::questionnaires::commands::profile_responses(pool, &row.profile_id, Some(loc.code().to_string()))
         .await
         .unwrap_or_default();
     let Some(view) = rows.into_iter().find(|r| r.id == response_id) else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     if view.scores.is_empty() {
         return vec![Reply::text(chat_id, loc.pick("No scores yet.", "هنوز امتیازی نیست.").to_string())];

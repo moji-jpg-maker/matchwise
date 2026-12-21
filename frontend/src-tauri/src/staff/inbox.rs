@@ -234,18 +234,18 @@ async fn requestable_fields(pool: &SqlitePool, profile_id: &str) -> Vec<(String,
                 && !matchmaking_core::NEVER_SHARED.contains(&definition.key.as_str())
                 && !matches!(definition.kind, matchmaking_core::FieldKind::Records(_))
         })
-        .take(8)
         .map(|definition| (definition.key.clone(), definition.label.clone()))
         .collect()
 }
 
-pub async fn request_info_picker(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale) -> Vec<Reply> {
+pub async fn request_info_picker(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Locale, requested: usize) -> Vec<Reply> {
     let fields = requestable_fields(pool, profile_id).await;
     if fields.is_empty() {
         return vec![Reply::text(chat_id, loc.pick("There is no missing field to ask about.", "فیلد ناقصی برای پرسیدن نیست.").to_string())];
     }
     let mut keyboard: Keyboard = Vec::new();
-    for (field, label) in fields {
+    let page = crate::telegram::home::Page::new(requested, fields.len());
+    for (field, label) in fields.into_iter().skip(page.range().start).take(page.range().len()) {
         let target = format!("{profile_id}|{field}");
         let token = match make_info_token(pool, &target, chat_id).await {
             Ok(token) => token,
@@ -253,6 +253,7 @@ pub async fn request_info_picker(pool: &SqlitePool, profile_id: &str, chat_id: i
         };
         keyboard.push(vec![button(label, format!("ib:rif:{token}"))]);
     }
+    keyboard.extend(page.controls_with(loc, |page| format!("ib:ri:{profile_id}:{page}")));
     keyboard.push(vec![button(loc.pick("Back to inbox", "بازگشت به صندوق"), "ib:home")]);
     vec![Reply::with_keyboard(chat_id, loc.pick("Which field should be requested?", "کدام فیلد درخواست شود؟").to_string(), keyboard)]
 }
@@ -340,7 +341,7 @@ pub fn delete_data_confirm(id: i64, loc: Locale) -> (String, Keyboard) {
         Locale::Fa => "داده‌های این فرد حذف شود؟ این کار پروفایل، عکس‌ها، پیام‌ها و همهٔ رکوردهای مرتبط را پاک می‌کند و برگشت‌پذیر نیست.".to_string(),
     };
     let keyboard = vec![
-        vec![button(loc.pick("Delete data", "حذف داده‌ها"), format!("ib:drok:{id}"))],
+        vec![crate::telegram::types::danger(loc.pick("Delete data", "حذف داده‌ها"), format!("ib:drok:{id}"))],
         vec![button(loc.pick("Cancel", "لغو"), "ib:r")],
     ];
     (text, keyboard)

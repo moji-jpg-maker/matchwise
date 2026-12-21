@@ -8,7 +8,7 @@ pub(crate) mod admin;
 pub(crate) mod alerts;
 pub mod api;
 mod callback;
-mod user_error;
+pub(crate) mod user_error;
 pub(crate) mod candidate_jobs;
 mod chat_targets;
 mod flow_undo;

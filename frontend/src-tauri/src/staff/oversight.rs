@@ -380,11 +380,11 @@ pub async fn card(pool: &SqlitePool, profile_id: &str, chat_id: i64, locale: Loc
         buttons.push(vec![button(locale.pick("Open the other profile", "باز کردن پروفایل دیگر"), format!("pr:open:{other}"))]);
     }
     buttons.push(vec![
-        button(locale.pick("Find matches", "یافتن افراد متناسب"), format!("fm:start:{profile_id}")),
-        button(locale.pick("Matches", "افراد متناسب"), format!("mt:pf:{profile_id}")),
+        button(locale.pick("Find matches", "یافتن تطبیق‌ها"), format!("fm:start:{profile_id}")),
+        button(locale.pick("Matches", "تطبیق‌ها"), format!("mt:pf:{profile_id}")),
     ]);
     buttons.push(vec![
-        button(locale.pick("Run agent", "اجرای عامل"), format!("ag:runnow:{profile_id}")),
+        button(locale.pick("Run agent", "اجرای دستیار هوشمند"), format!("ag:runnow:{profile_id}")),
         button(locale.pick("Questionnaires", "پرسشنامه‌ها"), format!("qn:as:{profile_id}")),
         button(locale.pick("Responses", "پاسخ‌ها"), format!("qn:r:{profile_id}")),
     ]);
@@ -398,7 +398,7 @@ pub async fn card(pool: &SqlitePool, profile_id: &str, chat_id: i64, locale: Loc
         button(locale.pick("Preferences", "ترجیحات"), format!("pr:pref:{profile_id}")),
         button(locale.pick("Telegram link", "اتصال تلگرام"), format!("pr:link:{profile_id}")),
     ]);
-    buttons.push(vec![button(locale.pick("Undo agent values", "برگرداندن مقادیر عامل"), format!("pr:undo:{profile_id}"))]);
+    buttons.push(vec![button(locale.pick("Undo agent values", "برگرداندن مقادیر دستیار هوشمند"), format!("pr:undo:{profile_id}"))]);
     if crate::mm::intake_repo::IntakeRepo::note_for_profile(pool, profile_id).await.ok().flatten().is_some() {
         buttons.push(vec![button(locale.pick("Intake note", "یادداشت ورودی"), format!("pr:note:{profile_id}"))]);
     }

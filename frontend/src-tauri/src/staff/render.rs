@@ -34,9 +34,9 @@ pub fn area_label(locale: Locale, area: Area) -> String {
         (Locale::En, Area::Ops) => "Ops",
         (Locale::Fa, Area::Profiles) => "پروفایل‌ها",
         (Locale::Fa, Area::Intake) => "ورودی‌ها",
-        (Locale::Fa, Area::Matches) => "افراد متناسب",
+        (Locale::Fa, Area::Matches) => "تطبیق‌ها",
         (Locale::Fa, Area::Inbox) => "صندوق پیام",
-        (Locale::Fa, Area::Agent) => "عامل",
+        (Locale::Fa, Area::Agent) => "دستیار هوشمند",
         (Locale::Fa, Area::Settings) => "تنظیمات",
         (Locale::Fa, Area::Ops) => "عملیات",
     }
@@ -47,19 +47,32 @@ pub fn back_label(locale: Locale) -> String {
     locale.pick("Back", "بازگشت").to_string()
 }
 
-pub fn coming_soon(locale: Locale, area: Area) -> String {
-    match locale {
-        Locale::En => format!("{} is coming soon.", area_label(locale, area)),
-        Locale::Fa => format!("{} به‌زودی. ", area_label(locale, area)),
-    }
+pub fn not_permitted(locale: Locale) -> String {
+    pick(locale, "This action requires the owner role.", "این کار به نقش مالک نیاز دارد.")
 }
 
-pub fn not_permitted(locale: Locale) -> String {
-    pick(locale, "You do not have permission for that.", "شما به آن دسترسی ندارید.")
+fn back_reply(chat_id: i64, locale: Locale, text: String) -> Reply {
+    Reply::with_keyboard(chat_id, text, vec![vec![button(back_label(locale), "home:back")]])
+}
+
+pub(super) fn permission_reply(chat_id: i64, locale: Locale) -> Reply {
+    back_reply(chat_id, locale, not_permitted(locale))
+}
+
+pub(super) fn stale_reply(chat_id: i64, locale: Locale) -> Reply {
+    back_reply(chat_id, locale, pick(locale, "This button is out of date. Go back to open the current menu.", "این دکمه قدیمی است. برای باز کردن منوی فعلی بازگردید."))
+}
+
+pub(crate) fn error_reply(chat_id: i64, locale: Locale, reference: &str) -> Reply {
+    back_reply(chat_id, locale, with_reference(locale, failure(locale, Failure::Internal), reference))
+}
+
+pub(super) fn with_reference(locale: Locale, message: String, reference: &str) -> String {
+    format!("{message}\n{} {reference}", locale.pick("Ref", "کد پیگیری"))
 }
 
 pub fn stale_button(locale: Locale) -> String {
-    pick(locale, "That button is out of date.", "این دکمه قدیمی است.")
+    pick(locale, "This button is out of date.", "این دکمه قدیمی است.")
 }
 
 pub fn cancelled(locale: Locale) -> String {
@@ -154,10 +167,16 @@ pub fn veto_usage(locale: Locale) -> String {
 }
 
 pub fn failed(locale: Locale, error: &str) -> String {
-    match locale {
-        Locale::En => format!("Failed: {}", esc(error)),
-        Locale::Fa => format!("ناموفق: {}", esc(error)),
+    if error == locale.pick("Held: an invite is needed before this introduction can be sent", "نگه داشته شد: پیش از ارسال این معرفی، دعوت‌نامه لازم است") {
+        return pick(locale, "Held: invite the unconnected candidate before sending this introduction.", "ارسال معرفی متوقف شد. ابتدا برای متقاضی دعوت‌نامه بفرستید.");
     }
+    if error == locale.pick("This person already has this questionnaire open", "این فرد هم‌اکنون این پرسشنامه را باز دارد") {
+        return pick(locale, "This person already has this questionnaire open. Check their responses for progress.", "این فرد هم‌اکنون این پرسشنامه را باز دارد. برای دیدن پیشرفت، پاسخ‌های او را بررسی کنید.");
+    }
+    let reference = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let category = Failure::classify(error);
+    log::warn!("Staff action failed (ref {reference}, {})", category.as_str());
+    with_reference(locale, failure(locale, category), &reference)
 }
 
 /// A plain-language reason for a failed action. Raw errors belong in the logs and the job row, never in a message a
@@ -227,13 +246,13 @@ pub fn failure(locale: Locale, category: Failure) -> String {
         (Locale::En, Failure::TimedOut) => "This took too long and was stopped. Try again.".to_string(),
         (Locale::En, Failure::FileUnreadable) => "That file could not be read.".to_string(),
         (Locale::En, Failure::Telegram) => "Telegram had a problem. Please try again in a moment.".to_string(),
-        (Locale::En, Failure::Internal) => "Something went wrong on my side.".to_string(),
+        (Locale::En, Failure::Internal) => "Couldn’t finish that. Check the current state before trying again.".to_string(),
         (Locale::Fa, Failure::AiUnavailable) => "هوش مصنوعی در دسترس نیست. لطفاً بعداً دوباره تلاش کنید.".to_string(),
         (Locale::Fa, Failure::AiPaused) => "در انتظار — هوش مصنوعی توسط مدیر متوقف شده است.".to_string(),
         (Locale::Fa, Failure::TimedOut) => "این کار بیش از حد طول کشید و متوقف شد. دوباره تلاش کنید.".to_string(),
         (Locale::Fa, Failure::FileUnreadable) => "خواندن آن فایل ممکن نشد.".to_string(),
         (Locale::Fa, Failure::Telegram) => "تلگرام مشکل داشت. لطفاً کمی بعد دوباره تلاش کنید.".to_string(),
-        (Locale::Fa, Failure::Internal) => "مشکلی از سمت من پیش آمد.".to_string(),
+        (Locale::Fa, Failure::Internal) => "این کار انجام نشد. پیش از تلاش دوباره، وضعیت فعلی را بررسی کنید.".to_string(),
     }
 }
 
@@ -334,7 +353,7 @@ impl StageName {
         match self {
             StageName::GatheringFacts => locale.pick("Gathering profile facts", "جمع‌آوری اطلاعات پروفایل"),
             StageName::Writing => locale.pick("Asking the AI model", "پرسش از مدل هوش مصنوعی"),
-            StageName::RunningAgent => locale.pick("Running the agent", "اجرای عامل"),
+            StageName::RunningAgent => locale.pick("Running the agent", "اجرای دستیار هوشمند"),
             StageName::Scoring => locale.pick("Scoring candidates", "امتیازدهی به گزینه‌ها"),
             StageName::Ranking => locale.pick("Ranking", "رتبه‌بندی"),
             StageName::BuildingFile => locale.pick("Building the file", "ساخت فایل"),
@@ -415,7 +434,7 @@ pub fn retry_label(locale: Locale) -> String {
 pub fn agent_started(locale: Locale, runs: usize) -> String {
     match locale {
         Locale::En => format!("Started {runs} agent run(s)."),
-        Locale::Fa => format!("{runs} اجرای عامل آغاز شد."),
+        Locale::Fa => format!("{runs} اجرای دستیار هوشمند آغاز شد."),
     }
 }
 

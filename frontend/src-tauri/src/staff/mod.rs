@@ -6,6 +6,7 @@ pub mod access;
 pub(crate) mod advanced;
 pub(crate) mod agent;
 pub(crate) mod batch;
+mod callback;
 pub(crate) mod editor;
 pub mod ephemeral;
 pub mod engine;

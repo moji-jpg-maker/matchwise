@@ -140,7 +140,7 @@ pub async fn list_screen(pool: &SqlitePool, status: Option<MatchStatus>, page: u
     let rows = MatchRepo::page(pool, status, false, offset, PER_PAGE as i64).await.unwrap_or_default();
     let mut text = match loc {
         Locale::En => format!("<b>Matches</b> — {} · {} total, page {}/{}\n", filter_label(loc, status), total, page + 1, total_pages),
-        Locale::Fa => format!("<b>افراد متناسب</b> — {} · {} مورد، صفحهٔ {}/{}\n", filter_label(loc, status), total, page + 1, total_pages),
+        Locale::Fa => format!("<b>تطبیق‌ها</b> — {} · {} مورد، صفحهٔ {}/{}\n", filter_label(loc, status), total, page + 1, total_pages),
     };
     let mut keyboard: Keyboard = Vec::new();
     for (m, card) in &rows {
@@ -185,12 +185,18 @@ pub async fn list_screen(pool: &SqlitePool, status: Option<MatchStatus>, page: u
     (text, keyboard)
 }
 
-pub async fn list_for_profile(pool: &SqlitePool, profile_id: &str, loc: Locale) -> (String, Keyboard) {
-    let rows = MatchRepo::page_for_profile(pool, profile_id, None, false, 0, PER_PAGE as i64).await.unwrap_or_default();
+pub async fn list_for_profile(pool: &SqlitePool, profile_id: &str, loc: Locale, requested: usize) -> Result<(String, Keyboard), String> {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_matches WHERE org_id=? AND hidden=0 AND (profile_a=? OR profile_b=?)")
+        .bind(crate::mm::repository::ORG).bind(profile_id).bind(profile_id)
+        .fetch_one(pool).await.map_err(|error| error.to_string())?;
+    let page = crate::telegram::home::Page::new(requested, count as usize);
+    let range = page.range();
+    let rows = MatchRepo::page_for_profile(pool, profile_id, None, false, range.start as i64, range.len() as i64)
+        .await.map_err(|error| error.to_string())?;
     let name = name_of(pool, profile_id).await;
     let mut text = match loc {
         Locale::En => format!("<b>Matches for {}</b>\n", esc(&name)),
-        Locale::Fa => format!("<b>افراد متناسب با {}</b>\n", esc(&name)),
+        Locale::Fa => format!("<b>تطبیق‌ها با {}</b>\n", esc(&name)),
     };
     let mut keyboard: Keyboard = Vec::new();
     for (m, card) in &rows {
@@ -208,8 +214,9 @@ pub async fn list_for_profile(pool: &SqlitePool, profile_id: &str, loc: Locale) 
     if rows.is_empty() {
         text.push_str(loc.pick("No matches yet.", "هنوز فرد متناسبی نیست."));
     }
+    keyboard.extend(page.controls_with(loc, |page| format!("mt:pf:{profile_id}:{page}")));
     keyboard.push(vec![button(loc.pick("Back to profile", "بازگشت به پروفایل"), format!("pr:open:{profile_id}"))]);
-    (text, keyboard)
+    Ok((text, keyboard))
 }
 
 // ------------------------------------------------------------------ card
@@ -345,14 +352,14 @@ pub async fn card(pool: &SqlitePool, id: &str, chat_id: i64, loc: Locale) -> Res
         button(loc.pick("Rescore", "امتیازدهی دوباره"), format!("mt:rs:{}", m.id)),
     ]);
     if let Some(event) = events.iter().find(|event| event.undo_event_id.is_some()) {
-        keyboard.push(vec![button(loc.pick("Undo agent move", "برگرداندن تغییر عامل"), format!("mt:u:{}", event.id))]);
+        keyboard.push(vec![button(loc.pick("Undo agent move", "برگرداندن تغییر دستیار هوشمند"), format!("mt:u:{}", event.id))]);
     }
     keyboard.push(vec![button(loc.pick("Introduction preview", "پیش‌نمایش معرفی"), format!("mt:ip:{}", m.id))]);
     keyboard.push(vec![
         button(loc.pick("AI prompt", "پرامپت هوش مصنوعی"), format!("mt:ap:{}", m.id)),
         button(loc.pick("AI analysis", "تحلیل هوش مصنوعی"), format!("mt:aa:{}", m.id)),
     ]);
-    keyboard.push(vec![button(loc.pick("All matches", "همهٔ افراد متناسب"), "mt:list:-")]);
+    keyboard.push(vec![button(loc.pick("All matches", "همهٔ تطبیق‌ها"), "mt:list:-")]);
     Ok((text, keyboard))
 }
 

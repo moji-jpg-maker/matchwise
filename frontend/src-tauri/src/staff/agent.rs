@@ -67,7 +67,7 @@ pub async fn screen(pool: &SqlitePool, loc: Locale) -> (String, Keyboard) {
             policy.as_ref().map(|p| p.paused).unwrap_or(false),
         ),
         Locale::Fa => format!(
-            "<b>عامل</b>\nاجراها: {total}\nپیشنهادهای در انتظار: {}\nگام‌های زمان‌بندی‌شده: {scheduled_total}\nسطح: {}\nمتوقف: {}",
+            "<b>دستیار هوشمند</b>\nاجراها: {total}\nپیشنهادهای در انتظار: {}\nگام‌های زمان‌بندی‌شده: {scheduled_total}\nسطح: {}\nمتوقف: {}",
             proposals.len(),
             policy.as_ref().map(|p| format!("{:?}", p.level)).unwrap_or_default(),
             policy.as_ref().map(|p| p.paused).unwrap_or(false),
@@ -101,7 +101,7 @@ pub async fn runs(pool: &SqlitePool, page: usize, loc: Locale) -> (String, Keybo
     let (rows, _) = repo::runs_page(pool, (page * PER_PAGE) as i64, PER_PAGE as i64).await.unwrap_or((vec![], 0));
     let mut text = match loc {
         Locale::En => format!("<b>Agent runs</b> — page {}/{}\n", page + 1, total_pages),
-        Locale::Fa => format!("<b>اجراهای عامل</b> — صفحهٔ {}/{}\n", page + 1, total_pages),
+        Locale::Fa => format!("<b>اجراهای دستیار هوشمند</b> — صفحهٔ {}/{}\n", page + 1, total_pages),
     };
     let mut keyboard: Keyboard = Vec::new();
     for run in &rows {
@@ -184,10 +184,10 @@ pub async fn proposals(pool: &SqlitePool, chat_id: i64, loc: Locale) -> (String,
 
 pub async fn decide(pool: &SqlitePool, token: &str, approve: bool, chat_id: i64, loc: Locale) -> Vec<Reply> {
     let Some(target) = resolve_token(pool, "proposal", token).await else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     let Ok(proposal_id) = target.parse::<i64>() else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     // A proposal that is no longer pending gets a stale toast and changes nothing.
     let pending = repo::traces(pool, None, true)
@@ -196,7 +196,7 @@ pub async fn decide(pool: &SqlitePool, token: &str, approve: bool, chat_id: i64,
         .iter()
         .any(|trace| trace.id == proposal_id && trace.status == "proposed");
     if !pending {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     }
     match crate::agent::commands::decide_proposal(pool, proposal_id, approve, None, Some(loc.code().to_string())).await {
         Ok(()) => {
@@ -261,7 +261,7 @@ pub async fn veto_step(pool: &SqlitePool, step_id: i64, chat_id: i64, loc: Local
     .ok()
     .flatten();
     let Some(run_id) = run_id else {
-        return vec![Reply::text(chat_id, super::render::stale_button(loc))];
+        return vec![super::render::stale_reply(chat_id, loc)];
     };
     match ops::veto_from(pool, run_id, Source::StaffBot, Some(chat_id)).await {
         Ok(changed) => {
@@ -282,7 +282,7 @@ pub async fn run_now(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: Loc
             MmRepository::audit_as_staff(pool, Actor::Matchmaker, "staff_agent_run", "profile", profile_id, Some("run_now"), chat_id).await;
             let text = match loc {
                 Locale::En => format!("Started {} agent run(s).", runs.len()),
-                Locale::Fa => format!("{} اجرای عامل آغاز شد.", runs.len()),
+                Locale::Fa => format!("{} اجرای دستیار هوشمند آغاز شد.", runs.len()),
             };
             vec![Reply::text(chat_id, text)]
         }
@@ -308,7 +308,7 @@ pub async fn undo_list(pool: &SqlitePool, profile_id: &str, chat_id: i64, loc: L
             has_intake = true;
             loc.pick("Intake", "ورودی")
         } else {
-            loc.pick("Agent", "عامل")
+            loc.pick("Agent", "دستیار هوشمند")
         };
         text.push_str(&format!("• {} ({})\n", esc(&action.field), label));
         keyboard.push(vec![button(loc.pick("Undo", "برگرداندن"), format!("pr:undoa:{}", action.id))]);

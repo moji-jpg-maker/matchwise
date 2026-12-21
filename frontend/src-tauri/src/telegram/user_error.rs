@@ -79,7 +79,7 @@ impl UserError {
     }
 }
 
-pub(super) fn reference_id(update_id: i64) -> String {
+pub(crate) fn reference_id(update_id: i64) -> String {
     const DIGITS: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut value = update_id as u64;
     let mut reference = [b'0'; 6];

@@ -196,6 +196,8 @@ async fn a_matchmaker_cannot_reach_ops_and_nothing_is_audited() {
     assert!(texts(&replies).contains(&denied), "{}", texts(&replies));
     let reply = handle_update(&pool, &tap(2, 2, "ops:pause"), &ctx).await.unwrap();
     assert!(texts(&reply).contains(&denied), "{}", texts(&reply));
+    assert!(reply.iter().any(|reply| matches!(reply, Reply::Menu { keyboard, .. }
+        if keyboard.iter().flatten().any(|button| button.callback_data == "home:back" && button.text == "بازگشت"))));
     let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_audit_log").fetch_one(&pool).await.unwrap();
     assert_eq!(audits, 0);
 }
@@ -1906,7 +1908,13 @@ async fn the_outcomes_export_matches_the_columns_and_carries_no_personal_data() 
     // Nothing is sent before the warning is confirmed.
     let warn = handle_update(&pool, &tap(1, 2, "ex:warn"), &ctx).await.unwrap();
     assert!(warn.iter().all(|r| !matches!(r, Reply::Document { .. })), "no file before confirm");
-    let out = handle_update(&pool, &tap(2, 2, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let confirmation = handle_update(&pool, &tap(2, 2, "ex:pick:outcomes"), &ctx).await.unwrap();
+    assert!(texts(&confirmation).contains("Telegram’s servers"));
+    assert!(confirmation.iter().any(|reply| matches!(reply, Reply::Menu { keyboard, .. }
+        if keyboard.iter().flatten().any(|button| button.text == "Export data"
+            && button.style == Some(crate::telegram::types::ButtonStyle::Primary)))));
+    assert!(confirmation.iter().all(|reply| !matches!(reply, Reply::Document { .. })));
+    let out = handle_update(&pool, &tap(2, 2, "ex:send:outcomes"), &ctx).await.unwrap();
     let csv = out
         .iter()
         .find_map(|r| match r {
@@ -2401,8 +2409,10 @@ async fn flow_prompts_offer_cancel_and_name_their_target() {
 
 #[test]
 fn the_generic_error_follows_the_locale() {
-    assert!(crate::telegram::render::generic_error(Locale::Fa).contains("مشکل"));
-    assert!(crate::telegram::render::generic_error(Locale::En).contains("Sorry"));
+    let fa = crate::staff::render::error_reply(1, Locale::Fa, "ABC123");
+    let en = crate::staff::render::error_reply(1, Locale::En, "ABC123");
+    assert!(texts(&[fa]).contains("کد پیگیری ABC123"));
+    assert!(texts(&[en]).contains("Ref ABC123"));
 }
 
 #[test]
@@ -2459,7 +2469,7 @@ fn failure_categories_are_plain_language_and_never_leak_the_raw_error() {
     assert_eq!(internal, Failure::Internal);
     let text = failure(Locale::En, internal);
     assert!(!text.contains("abc123"), "{text}");
-    assert!(text.contains("Something went wrong"), "{text}");
+    assert!(text.contains("Check the current state before trying again"), "{text}");
 }
 
 // ------------------------------------------------------------------ durable job runner
@@ -2503,15 +2513,43 @@ async fn a_slow_export_is_enqueued_and_returns_at_once() {
     let jobs = jobs_runner(&pool, api.clone());
     let ctx = ctx_with_jobs(rt, jobs.clone());
     english(&pool, 2).await;
-    let out = handle_update(&pool, &tap(1, 2, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let out = handle_update(&pool, &tap(1, 2, "ex:send:outcomes"), &ctx).await.unwrap();
     assert!(out.iter().any(|r| matches!(r, Reply::JobStatus { .. })), "enqueued, not run inline: {out:?}");
     assert!(out.iter().all(|r| !matches!(r, Reply::Document { .. })), "no file before the job runs");
     let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE kind='export'").fetch_one(&pool).await.unwrap();
     assert_eq!(status, "queued");
+    let id = job_id(&out);
+    let check = handle_update(&pool, &tap(10, 2, &format!("jb:s:{id}")), &ctx).await.unwrap();
+    assert_eq!(job_id(&check), id);
 
     assert_eq!(jobs.run_pending().await, 1);
     let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE kind='export'").fetch_one(&pool).await.unwrap();
     assert_eq!(status, "succeeded");
+}
+
+#[tokio::test]
+async fn malformed_staff_button_gets_one_answer_and_recovery() {
+    let pool = test_pool().await;
+    let (runtime, _) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(runtime);
+    for data in ["cf:typo", "ex:send:missing", "jb:s:0", "home:open:future"] {
+        let replies = handle_update(&pool, &tap(1, 1, data), &ctx).await.unwrap();
+        assert_eq!(replies.iter().filter(|reply| matches!(reply, Reply::AnswerCallback { .. })).count(), 1);
+        assert!(replies.iter().any(|reply| matches!(reply, Reply::Menu { keyboard, .. }
+            if keyboard.iter().flatten().any(|button| button.callback_data == "home:back"))));
+    }
+}
+
+#[tokio::test]
+async fn staff_worker_failure_shows_reference_without_database_details() {
+    let pool = test_pool().await;
+    let (runtime, api) = runtime(vec![owner(1)]);
+    let ctx = ctx_with(runtime);
+    english(&pool, 1).await;
+    sqlx::query("DROP TABLE mm_staff_jobs").execute(&pool).await.unwrap();
+    crate::telegram::worker::process_update(&pool, api.as_ref(), tap(5, 1, "home:open:agent"), &ctx).await.unwrap();
+    let sent = api.sent.lock().unwrap();
+    assert!(sent.iter().any(|(_, message)| message.contains("Ref ") && !message.contains("mm_staff_jobs")), "{sent:?}");
 }
 
 #[tokio::test]
@@ -2520,8 +2558,8 @@ async fn a_repeat_press_reuses_the_active_job() {
     let (rt, api) = runtime(vec![owner(1)]);
     let jobs = jobs_runner(&pool, api);
     let ctx = ctx_with_jobs(rt, jobs);
-    let first = handle_update(&pool, &tap(1, 1, "ex:ok:outcomes"), &ctx).await.unwrap();
-    let second = handle_update(&pool, &tap(2, 1, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let first = handle_update(&pool, &tap(1, 1, "ex:send:outcomes"), &ctx).await.unwrap();
+    let second = handle_update(&pool, &tap(2, 1, "ex:send:outcomes"), &ctx).await.unwrap();
     assert_eq!(job_id(&first), job_id(&second), "the same status message is re-shown");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_staff_jobs").fetch_one(&pool).await.unwrap();
     assert_eq!(count, 1, "no second job is started");
@@ -2533,7 +2571,7 @@ async fn a_queued_job_is_cancelled_outright() {
     let (rt, api) = runtime(vec![owner(1)]);
     let jobs = jobs_runner(&pool, api);
     let ctx = ctx_with_jobs(rt, jobs.clone());
-    let out = handle_update(&pool, &tap(1, 1, "ex:ok:outcomes"), &ctx).await.unwrap();
+    let out = handle_update(&pool, &tap(1, 1, "ex:send:outcomes"), &ctx).await.unwrap();
     let id = job_id(&out);
     handle_update(&pool, &tap(2, 1, &format!("jb:c:{id}")), &ctx).await.unwrap();
     let status: String = sqlx::query_scalar("SELECT status FROM mm_staff_jobs WHERE id=?").bind(id).fetch_one(&pool).await.unwrap();

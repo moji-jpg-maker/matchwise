@@ -188,7 +188,7 @@ async fn route_command(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_
 
 async fn start_batch(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, role: Role, loc: Locale) -> R {
     if !can(role, Area::Intake) {
-        return Ok(vec![Reply::text(chat_id, render::not_permitted(loc))]);
+        return Ok(vec![render::permission_reply(chat_id, loc)]);
     }
     if !staff.intake_enabled() {
         return Ok(vec![Reply::text(chat_id, intake_disabled(loc))]);
@@ -232,7 +232,7 @@ async fn show_agent(pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
 
 async fn show_settings(pool: &SqlitePool, staff: &StaffRuntime, chat_id: i64, role: Role, loc: Locale) -> R {
     if !can(role, Area::Settings) {
-        return Ok(vec![Reply::text(chat_id, render::not_permitted(loc))]);
+        return Ok(vec![render::permission_reply(chat_id, loc)]);
     }
     let config = super::settings::current_config(staff);
     let (text, keyboard) = super::settings::screen(pool, &config, loc).await;
@@ -258,7 +258,7 @@ fn language_keyboard() -> crate::telegram::types::Keyboard {
 
 async fn show_ops(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, chat_id: i64, role: Role, loc: Locale, arg: &str) -> R {
     if !can(role, Area::Ops) {
-        return Ok(vec![Reply::text(chat_id, render::not_permitted(loc))]);
+        return Ok(vec![render::permission_reply(chat_id, loc)]);
     }
     let mut parts = arg.split_whitespace();
     let sub = parts.next().unwrap_or("");
@@ -366,8 +366,8 @@ fn add_home_buttons(replies: &mut [Reply], loc: Locale) {
         if keyboard.iter().flatten().any(|button| button.callback_data.starts_with("home:open:")) {
             continue;
         }
-        if let Some(home) = keyboard.iter_mut().flatten().find(|button| button.callback_data == "home:back") {
-            *home = render::home_row(loc).remove(0);
+        if keyboard.iter().flatten().any(|button| button.callback_data == "home:back") {
+            continue;
         } else if let Some(row) = keyboard.iter_mut().rev().find(|row| row.iter().any(|button|
             button.callback_data == "flow:cancel" || button.text.starts_with(loc.pick("Back", "بازگشت")))) {
             row.extend(render::home_row(loc));
@@ -379,11 +379,20 @@ fn add_home_buttons(replies: &mut [Reply], loc: Locale) {
 
 async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: &CallbackQuery) -> R {
     let mut replies = route_callback(pool, staff, ctx, cb).await?;
-    if !replies.iter().any(|reply| matches!(reply, Reply::Menu { .. } | Reply::Send { keyboard: Some(_), .. })) {
+    if !replies.iter().any(|reply| matches!(reply, Reply::Menu { .. } | Reply::Send { .. })) {
         return Ok(replies);
     }
     let chat_id = cb.message.as_ref().map_or(cb.from.id, |message| message.chat.id);
-    add_home_buttons(&mut replies, state::locale(pool, chat_id).await.map_err(err)?);
+    let loc = state::locale(pool, chat_id).await.map_err(err)?;
+    for reply in &mut replies {
+        if matches!(reply, Reply::Send { text, keyboard: None, .. } if *text == render::stale_button(loc)) {
+            *reply = render::stale_reply(chat_id, loc);
+        }
+    }
+    if !replies.iter().any(|reply| matches!(reply, Reply::Menu { .. } | Reply::Send { keyboard: Some(_), .. })) {
+        return Ok(replies);
+    }
+    add_home_buttons(&mut replies, loc);
     if let Some(message) = &cb.message {
         let operation: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM mm_intake_queue WHERE chat_id=? AND receipt_message_id=?
@@ -409,9 +418,6 @@ async fn handle_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb:
 }
 
 async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: &CallbackQuery) -> R {
-    let Some(data) = cb.data.as_deref() else {
-        return Ok(vec![toast(&cb.id, None)]);
-    };
     let from = &cb.from;
     if from.is_bot {
         return Ok(vec![toast(&cb.id, None)]);
@@ -428,8 +434,14 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         return Ok(vec![toast(&cb.id, None)]);
     }
     let loc = state::locale(pool, chat_id).await.map_err(err)?;
-    let parts: Vec<&str> = data.split(':').collect();
-    match parts.as_slice() {
+    let Some(callback) = cb.data.as_deref().and_then(super::callback::Callback::parse) else {
+        return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
+    };
+    let parts = callback.parts();
+    if matches!(callback.route, super::callback::Route::Operations | super::callback::Route::Settings) && role != Role::Owner {
+        return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
+    }
+    match parts {
         ["home", "back"] => {
             let dropped = drop_open_flow(pool, chat_id).await?;
             Ok(vec![
@@ -438,17 +450,17 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
             ])
         }
         ["in", "rr", id] => {
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]); };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]); };
             let row = crate::intake::repo::retry_row(pool, chat_id, id).await?;
             match row {
                 Some(row) => Ok(vec![toast(&cb.id, None), crate::intake::receipt::reply(pool, &row, chat_id, loc).await]),
-                None => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                None => Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             }
         }
         ["home", "open", area] => {
-            let Some(area) = Area::parse(area) else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Some(area) = Area::parse(area) else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             if !can(role, area) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             if area == Area::Ops {
                 return Ok(vec![
@@ -482,15 +494,15 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
                 return Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]);
             }
             if !area.built() {
-                return Ok(vec![toast(&cb.id, Some(render::coming_soon(loc, area)))]);
+                return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
             }
-            Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))])
+            Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)])
         }
         ["lang", "set", code] => {
             let new = match *code {
                 "en" => Locale::En,
                 "fa" => Locale::Fa,
-                _ => return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                _ => return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             };
             state::set_locale(pool, chat_id, new).await.map_err(err)?;
             Ok(vec![
@@ -527,10 +539,10 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["it", "add", token] => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let Some((message_id, text)) = super::oversight::take_intake_text(pool, token).await else {
-                return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
             };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(
@@ -549,14 +561,14 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["ops", "veto", run_id] => {
             if !can(role, Area::Ops) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let text = run_ops(pool, staff, ctx, chat_id, loc, "veto", run_id).await;
             Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
         }
         ["ops", action] => {
             if !can(role, Area::Ops) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             if *action == "doctor" {
                 if let Some(jobs) = &ctx.jobs {
@@ -584,14 +596,14 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["intake", "retry"] => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let text = super::oversight::retry_failed(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, super::oversight::intake_keyboard(loc))])
         }
         ["in", code, token] if matches!(*code, "bcx" | "brs" | "brt") => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (kind, action) = match *code {
                 "bcx" => ("batch_cancel", "cancel"),
@@ -599,7 +611,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
                 _ => ("batch_retry", "retry"),
             };
             let Some(prefix) = super::batch::resolve_handle(pool, kind, token).await else {
-                return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
             };
             let (text, keyboard) = super::batch::apply_control(pool, chat_id, action, &prefix, loc).await;
             let mut out = vec![toast(&cb.id, None)];
@@ -613,23 +625,23 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["intake", "dups"] => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::oversight::duplicates(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["intake", "leftover"] => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::oversight::leftover(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["intake", "dup", id, action] => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let action = match *action {
                 "a" => super::oversight::DupAction::ArchiveOther,
                 "t" => super::oversight::DupAction::ArchiveThis,
@@ -640,36 +652,36 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["sug", id, action] => {
             if !can(role, Area::Intake) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let text = super::oversight::decide_leftover(pool, id, *action == "a", chat_id, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
         }
         ["pr", "open", id] => {
             if !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             match super::oversight::card(pool, id, chat_id, loc).await {
                 Ok((text, keyboard)) => Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]),
-                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                Err(_) => Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             }
         }
         ["pr", "rev", token] => {
             if !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             match super::oversight::reveal(pool, token, chat_id, loc).await {
                 Ok((text, _field)) => Ok(vec![
                     toast(&cb.id, None),
                     Reply::Ephemeral { chat_id, text, delete_after_secs: 600 },
                 ]),
-                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                Err(_) => Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             }
         }
         ["pr", "find", token, page] => {
             if !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let page = page.parse::<usize>().unwrap_or(0);
             let query = super::oversight::find_query(pool, token).await.unwrap_or_default();
@@ -682,7 +694,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["pr", "find", page] => {
             if !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let page = page.parse::<usize>().unwrap_or(0);
             let (text, keyboard) = super::oversight::find(pool, "", page, None, loc, None).await;
@@ -694,14 +706,14 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "list", code] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::matches::list_screen(pool, parse_match_status(code), 0, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["mt", "page", code, page] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let page = page.parse::<usize>().unwrap_or(0);
             let (text, keyboard) = super::matches::list_screen(pool, parse_match_status(code), page, loc).await;
@@ -713,23 +725,24 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "open", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             match super::matches::card(pool, id, chat_id, loc).await {
                 Ok((text, keyboard)) => Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)]),
-                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                Err(_) => Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             }
         }
-        ["mt", "pf", profile_id] => {
+        ["mt", "pf", profile_id, page @ ..] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let (text, keyboard) = super::matches::list_for_profile(pool, profile_id, loc).await;
+            let requested = page.first().and_then(|value| value.parse().ok()).unwrap_or(0);
+            let (text, keyboard) = super::matches::list_for_profile(pool, profile_id, loc, requested).await?;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["mt", action @ ("t" | "r" | "o"), token] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let _ = action;
             let message_id = cb.message.as_ref().map(|m| m.message_id);
@@ -739,7 +752,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "h", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::matches::start_hold(pool, id, chat_id, loc).await);
@@ -747,7 +760,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "hr", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let message_id = cb.message.as_ref().map(|m| m.message_id);
             let mut out = vec![toast(&cb.id, None)];
@@ -756,7 +769,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", action @ ("hd" | "hu"), id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let message_id = cb.message.as_ref().map(|m| m.message_id);
             let mut out = vec![toast(&cb.id, None)];
@@ -765,7 +778,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "n", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::matches::start_note(pool, id, chat_id, loc).await);
@@ -773,7 +786,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "rs", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let message_id = cb.message.as_ref().map(|m| m.message_id);
             let mut out = vec![toast(&cb.id, None)];
@@ -782,9 +795,9 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "u", event_id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(event_id) = event_id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(event_id) = event_id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let message_id = cb.message.as_ref().map(|m| m.message_id);
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::matches::undo(pool, event_id, chat_id, message_id, loc).await);
@@ -792,7 +805,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "ip", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::matches::intro_preview(pool, id, chat_id, loc).await);
@@ -800,7 +813,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "ap", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::matches::ai_preview(pool, id, chat_id, loc).await);
@@ -808,7 +821,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["mt", "aa", id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             if let Some(jobs) = &ctx.jobs {
                 let spec = crate::staff::jobs::JobSpec {
@@ -835,7 +848,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["fm", "start", profile_id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::find_matches::start(pool, profile_id, chat_id, loc).await);
@@ -843,10 +856,10 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["fm", "rs", token, rule_set_id] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let Some(profile_id) = super::find_matches::profile_of(pool, token).await else {
-                return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
             };
             if let Some(jobs) = &ctx.jobs {
                 let spec = crate::staff::jobs::JobSpec {
@@ -873,7 +886,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["fm", "p", token, page] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let page = page.parse::<usize>().unwrap_or(0);
             let mut out = vec![toast(&cb.id, None)];
@@ -882,7 +895,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["fm", "s", token, index] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let index = index.parse::<usize>().unwrap_or(usize::MAX);
             let mut out = vec![toast(&cb.id, None)];
@@ -891,7 +904,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["fm", "c", token, index] => {
             if !can(role, Area::Matches) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let index = index.parse::<usize>().unwrap_or(usize::MAX);
             let mut out = vec![toast(&cb.id, None)];
@@ -900,14 +913,14 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["ib", "home"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::inbox::screen(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ib", "id"] => {
             if !can(role, Area::Inbox) || !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let reviews = crate::telegram::registration::identity_reviews(pool).await?;
             let mut keyboard = Vec::new();
@@ -919,7 +932,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         }
         ["ib", "id", account] => {
             if !can(role, Area::Inbox) || !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let account = account.parse::<i64>().map_err(|error| error.to_string())?;
             let review = crate::telegram::registration::identity_reviews(pool).await?.into_iter()
@@ -937,16 +950,21 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ib", "ir", account, action, profile @ ..] => {
             if !can(role, Area::Inbox) || !can(role, Area::Profiles) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let account = account.parse::<i64>().map_err(|error| error.to_string())?;
-            let action = match *action { "l" => "link", "n" => "new", "c" => "code", _ => return Ok(vec![toast(&cb.id, None)]) };
+            let Ok(account) = account.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
+            let action = match (*action, profile) {
+                ("l", [_]) => "link",
+                ("n", []) => "new",
+                ("c", []) => "code",
+                _ => return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
+            };
             crate::telegram::registration::resolve_identity_review(pool, account, action, profile.first().copied(), Some(chat_id)).await?;
             Ok(vec![toast(&cb.id, Some(loc.pick("Review resolved", "بررسی انجام شد").to_owned()))])
         }
         ["ib", "fail"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let times: Vec<String> = crate::telegram::repo::delivery_failures(pool).await.map_err(err)?
                 .into_iter().map(|(kind, profile, at, error)| format!("{} · {} · {} · {}",
@@ -958,35 +976,35 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ib", "m"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::inbox::messages_list(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ib", "r"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::inbox::requests_list(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ib", "i"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::inbox::invite_list(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ib", "d"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::oversight::duplicates(pool, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ib", "t", profile_id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::thread(pool, profile_id, chat_id, loc).await);
@@ -994,23 +1012,24 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ib", "rep", profile_id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::start_reply(pool, profile_id, chat_id, loc).await);
             Ok(out)
         }
-        ["ib", "ri", profile_id] => {
+        ["ib", "ri", profile_id, page @ ..] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
-            out.extend(super::inbox::request_info_picker(pool, profile_id, chat_id, loc).await);
+            let requested = page.first().and_then(|value| value.parse().ok()).unwrap_or(0);
+            out.extend(super::inbox::request_info_picker(pool, profile_id, chat_id, loc, requested).await);
             Ok(out)
         }
         ["ib", "rif", token] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::start_request_info(pool, token, chat_id, loc).await);
@@ -1018,7 +1037,7 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ib", "res", profile_id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::resolve_thread(pool, profile_id, chat_id, loc).await);
@@ -1026,42 +1045,42 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ib", "dr", id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::resolve_request(pool, id, chat_id, loc).await);
             Ok(out)
         }
         ["ib", "drd", id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let (text, keyboard) = super::inbox::delete_data_confirm(id, loc);
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ib", "drok", id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::delete_data(pool, ctx, id, chat_id, loc).await);
             Ok(out)
         }
         ["ib", "ci", id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::create_invite(pool, id, chat_id, loc).await);
             Ok(out)
         }
         ["ib", "pc"] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::inbox::paid_chats(pool, loc).await?;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
@@ -1077,16 +1096,16 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ib", "o", id] => {
             if !can(role, Area::Inbox) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::inbox::open_event(pool, id, chat_id, loc).await);
             Ok(out)
         }
         ["ag", "runs", page] | ["ag", "sched", page] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let page = page.parse::<usize>().unwrap_or(0);
             let (text, keyboard) = if parts[1] == "runs" {
@@ -1102,22 +1121,22 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ag", "run", id] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let text = super::agent::run_detail(pool, id, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::text(chat_id, text)])
         }
         ["ag", "props"] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let (text, keyboard) = super::agent::proposals(pool, chat_id, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
         ["ag", action @ ("pa" | "pr"), token] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::agent::decide(pool, token, *action == "pa", chat_id, loc).await);
@@ -1125,16 +1144,16 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ag", "veto", id] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::agent::veto_step(pool, id, chat_id, loc).await);
             Ok(out)
         }
         ["ag", "runnow", profile_id] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             if let Some(jobs) = &ctx.jobs {
                 let spec = crate::staff::jobs::JobSpec {
@@ -1161,7 +1180,7 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ag", "undoall", profile_id] => {
             if !can(role, Area::Agent) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::agent::undo_all_intake(pool, profile_id, chat_id, loc).await);
@@ -1169,7 +1188,7 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ag", action @ ("pause" | "resume" | "lvl" | "bud")] => {
             if !can(role, Area::Settings) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             match *action {
@@ -1186,7 +1205,7 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ag", "setlvl", level] => {
             if !can(role, Area::Settings) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let value = serde_json::Value::String(level.to_string());
             let mut out = vec![toast(&cb.id, None)];
@@ -1198,7 +1217,7 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["ag", "bud", key] => {
             if !can(role, Area::Settings) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             state::set_state(pool, chat_id, Some(&serde_json::json!({"flow": "budget_edit", "key": key}))).await.map_err(err)?;
             let text = match loc {
@@ -1209,18 +1228,18 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
         }
         ["st", ..] => {
             if !can(role, Area::Settings) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
-            match super::settings::handle_callback(pool, staff, chat_id, loc, &parts).await {
+            match super::settings::handle_callback(pool, staff, chat_id, loc, parts).await {
                 Some(replies) => out.extend(replies),
-                None => out.push(Reply::text(chat_id, render::stale_button(loc))),
+                None => out.push(render::stale_reply(chat_id, loc)),
             }
             Ok(out)
         }
         ["cf", action] => {
             if !can(role, Area::Settings) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::settings::set_consent(pool, chat_id, *action == "ok", loc).await);
@@ -1230,7 +1249,15 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
             let (text, keyboard) = super::export::warning(loc);
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
-        ["ex", "ok", which] => {
+        ["ex", "cancel"] => Ok(vec![
+            toast(&cb.id, None),
+            Reply::with_keyboard(chat_id, render::home_title(loc), menu::home_keyboard(loc, role)),
+        ]),
+        ["ex", "pick", which] | ["ex", "ok", which] => {
+            let (text, keyboard) = super::export::confirm(loc, which);
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
+        ["ex", "send", which] => {
             if let Some(jobs) = &ctx.jobs {
                 let spec = crate::staff::jobs::JobSpec {
                     kind: crate::staff::jobs::JobKind::Export,
@@ -1254,21 +1281,30 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
             out.extend(super::export::send(pool, chat_id, which, loc).await);
             Ok(out)
         }
+        ["jb", "s", id] => {
+            let id = id.parse::<i64>().map_err(err)?;
+            if let Some(jobs) = &ctx.jobs {
+                if let Some(reply) = jobs.check_status(chat_id, id).await? {
+                    return Ok(vec![toast(&cb.id, None), reply]);
+                }
+            }
+            Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)])
+        }
         ["jb", "c", id] => {
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
-            let Some(jobs) = &ctx.jobs else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
+            let Some(jobs) = &ctx.jobs else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             match jobs.cancel(chat_id, id).await {
                 Ok(()) => Ok(vec![toast(&cb.id, Some(render::job_cancelled(loc)))]),
-                Err(_) => Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                Err(_) => Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             }
         }
         ["jb", "r", id] => {
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
-            let Some(jobs) = &ctx.jobs else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
+            let Some(jobs) = &ctx.jobs else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             match jobs.retry(chat_id, id).await {
                 Ok(Some(reply)) => out.push(reply),
-                Ok(None) | Err(_) => out.push(Reply::text(chat_id, render::stale_button(loc))),
+                Ok(None) | Err(_) => out.push(render::stale_reply(chat_id, loc)),
             }
             Ok(out)
         }
@@ -1285,27 +1321,38 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
             let (text, keyboard) = super::questionnaires::responses(pool, profile_id, chat_id, loc).await;
             Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
         }
+        ["qn", action @ ("as" | "r"), profile_id, page] => {
+            let Ok(page) = page.parse::<usize>() else {
+                return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
+            };
+            let (text, keyboard) = if *action == "as" {
+                super::questionnaires::assign_page(pool, profile_id, chat_id, loc, page).await
+            } else {
+                super::questionnaires::responses_page(pool, profile_id, chat_id, loc, page).await
+            };
+            Ok(vec![toast(&cb.id, None), Reply::with_keyboard(chat_id, text, keyboard)])
+        }
         ["qn", "s", id] => {
-            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]) };
+            let Ok(id) = id.parse::<i64>() else { return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]) };
             let mut out = vec![toast(&cb.id, None)];
             out.extend(super::questionnaires::scores(pool, id, chat_id, loc).await);
             Ok(out)
         }
         _ => {
-            let area = match parts.as_slice() {
+            let area = match parts {
                 ["pr", "sugv", ..] | ["pr", "suge", ..] => Area::Intake,
                 ["pr", ..] | ["pf", ..] => Area::Profiles,
-                _ => return Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))]),
+                _ => return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]),
             };
             if !can(role, area) {
-                return Ok(vec![toast(&cb.id, Some(render::not_permitted(loc)))]);
+                return Ok(vec![toast(&cb.id, None), render::permission_reply(chat_id, loc)]);
             }
-            if let Some(replies) = super::editor::callback(pool, ctx, chat_id, loc, &parts).await {
+            if let Some(replies) = super::editor::callback(pool, ctx, chat_id, loc, parts).await {
                 let mut out = vec![toast(&cb.id, None)];
                 out.extend(replies);
                 return Ok(out);
             }
-            Ok(vec![toast(&cb.id, Some(render::stale_button(loc)))])
+            Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)])
         }
     }
 }
