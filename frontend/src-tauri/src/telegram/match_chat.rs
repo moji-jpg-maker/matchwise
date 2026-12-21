@@ -1,7 +1,7 @@
 use super::{chat_targets, engine, render, repo, types::{button, Keyboard, Message, Reply}};
 use crate::mm::match_repo::MatchRepo;
 use chrono::Utc;
-use matchmaking_core::{autonomy::Actor, Locale, MatchStatus};
+use matchmaking_core::{autonomy::Actor, localize_digits, Locale, MatchStatus};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::sync::{atomic::{AtomicU32, Ordering}, LazyLock};
 
@@ -15,12 +15,12 @@ pub(crate) fn configure(hours: u32) {
 
 fn err(error: sqlx::Error) -> String { error.to_string() }
 
-pub(crate) fn keyboard(id: &str, open: bool) -> Keyboard {
+pub(crate) fn keyboard(id: &str, open: bool, loc: Locale) -> Keyboard {
     let mut buttons = Vec::new();
     if open {
-        buttons.push(vec![button("گفتگو با طرف مقابل", format!("talk:{id}"))]);
+        buttons.push(vec![button(loc.pick("Chat with the other person", "گفتگو با طرف مقابل"), format!("talk:{id}"))]);
     }
-    buttons.push(vec![button("علاقه‌ای ندارم", format!("outcome:no:{id}"))]);
+    buttons.push(vec![button(loc.pick("Not interested", "علاقه‌ای ندارم"), format!("outcome:no:{id}"))]);
     buttons
 }
 
@@ -55,7 +55,7 @@ pub(crate) async fn open_on(conn: &mut SqliteConnection, id: &str) -> Result<(),
             let locale: Option<String> = sqlx::query_scalar("SELECT language FROM mm_telegram_links WHERE profile_id=?").bind(side).fetch_optional(&mut *conn).await?;
             let loc = Locale::parse_or_default(locale.as_deref().unwrap_or("fa"));
             let text = render::both_interested_text(loc, hours);
-            repo::enqueue_on_as(conn, Actor::System, side, "both_interested", &text, Some(&keyboard(id, true)), Some(id)).await?;
+            repo::enqueue_on_as(conn, Actor::System, side, "both_interested", &text, Some(&keyboard(id, true, loc)), Some(id)).await?;
         }
         inbox(conn, "mutual_interest", id).await?;
     }
@@ -85,7 +85,7 @@ pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, i
     } else if msg.text.as_deref().is_some_and(|text| !text.trim().starts_with('/')) {
         ("text", None)
     } else {
-        return Ok(vec![Reply::text(chat, "لطفاً فقط متن، پیام صوتی یا عکس بفرستید. برای خروج /cancel را بزنید.")]);
+        return Ok(vec![Reply::text(chat, link.locale.pick("Send text, a voice message, or a photo. To leave, send /cancel.", "لطفاً فقط متن، پیام صوتی یا عکس بفرستید. برای خروج /cancel را بزنید."))]);
     };
     let content = if file.is_some() { msg.caption.as_deref() } else { msg.text.as_deref() };
     let blocked = content.is_some_and(has_contact) || msg.entities.iter().chain(&msg.caption_entities)
@@ -111,10 +111,11 @@ pub(crate) async fn relay(pool: &SqlitePool, link: &repo::Link, msg: &Message, i
         .execute(&mut *tx).await.map_err(err)?;
     chat_targets::set_on(&mut tx, chat, Some(id)).await.map_err(err)?;
     tx.commit().await.map_err(err)?;
-    if blocked { return Ok(vec![Reply::text(chat, BLOCKED)]); }
-    let label = chat_targets::label(pool, &link.profile_id, Locale::parse_or_default(&language)).await?;
-    let text = format!("<b>پیام از {}</b>\n{}", render::esc(&label), render::esc(content.unwrap_or("")));
-    let keyboard = vec![vec![button("گفتگوها", "talk:list")]];
+    if blocked { return Ok(vec![Reply::text(chat, link.locale.pick("Contact details are shared after the remaining steps. For now, chat without sharing phone numbers or usernames.", BLOCKED))]); }
+    let loc = Locale::parse_or_default(&language);
+    let label = chat_targets::label(pool, &link.profile_id, loc).await?;
+    let text = format!("<b>{} {}</b>\n{}", loc.pick("Message from", "پیام از"), render::esc(&label), render::esc(content.unwrap_or("")));
+    let keyboard = vec![vec![button(loc.pick("Chats", "گفتگوها"), "talk:list")]];
     Ok(vec![match file {
         Some(file) => Reply::RelayMedia { chat_id: recipient, match_id: id.into(), voice: kind == "voice", file_id: file.into(), caption: text, keyboard },
         None => Reply::RelayText { chat_id: recipient, match_id: id.into(), text, keyboard },
@@ -135,7 +136,11 @@ pub(crate) async fn expire(pool: &SqlitePool) -> Result<(), String> {
         sqlx::query("UPDATE mm_match_chats SET status='awaiting_payment' WHERE match_id=?")
             .bind(&id).execute(&mut *tx).await.map_err(err)?;
         for profile in [&first, &second] {
-            repo::enqueue_on_as(&mut tx, Actor::System, profile, "chat_awaiting_payment", WAITING, Some(&keyboard(&id, false)), Some(&id)).await.map_err(err)?;
+            let language: Option<String> = sqlx::query_scalar("SELECT language FROM mm_telegram_links WHERE profile_id=?")
+                .bind(profile).fetch_optional(&mut *tx).await.map_err(err)?;
+            let loc = language.as_deref().and_then(Locale::parse).unwrap_or(Locale::Fa);
+            let text = loc.pick("The trial chat ended. Your matchmaker will contact you about payment before contact details are shared.", WAITING);
+            repo::enqueue_on_as(&mut tx, Actor::System, profile, "chat_awaiting_payment", text, Some(&keyboard(&id, false, loc)), Some(&id)).await.map_err(err)?;
         }
         inbox(&mut tx, "awaiting_payment", &id).await.map_err(err)?;
     }
@@ -174,8 +179,14 @@ pub(crate) async fn staff_action(pool: &SqlitePool, staff: i64, actor: Actor, id
             if result.rows_affected() == 0 { return Ok(vec![Reply::text(staff, "این گفتگو قابل تمدید نیست.")]); }
             let sides: (String, String) = sqlx::query_as("SELECT profile_a,profile_b FROM mm_matches WHERE id=?").bind(id).fetch_one(&mut *tx).await.map_err(err)?;
             for side in [&sides.0, &sides.1] {
-                let text = format!("زمان گفتگو {} ساعت تمدید شد.", matchmaking_core::localize_digits(Locale::Fa, &hours.to_string()));
-                repo::enqueue_on_as(&mut tx, Actor::System, side, "chat_extended", &text, Some(&keyboard(id, true)), Some(id)).await.map_err(err)?;
+                let language: Option<String> = sqlx::query_scalar("SELECT language FROM mm_telegram_links WHERE profile_id=?")
+                    .bind(side).fetch_optional(&mut *tx).await.map_err(err)?;
+                let loc = language.as_deref().and_then(Locale::parse).unwrap_or(Locale::Fa);
+                let text = match loc {
+                    Locale::En => format!("The chat was extended by {hours} hours."),
+                    Locale::Fa => format!("زمان گفتگو {} ساعت تمدید شد.", localize_digits(loc, &hours.to_string())),
+                };
+                repo::enqueue_on_as(&mut tx, Actor::System, side, "chat_extended", &text, Some(&keyboard(id, true, loc)), Some(id)).await.map_err(err)?;
             }
             "زمان گفتگو تمدید شد."
         }

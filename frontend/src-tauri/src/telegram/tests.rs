@@ -2786,8 +2786,8 @@ async fn identity_review_notifies_unlinked_candidates_with_retry() {
     assert_eq!(super::worker::flush_outbox(&pool, &api, &context.store).await.unwrap().sent, 1);
     assert_eq!(super::worker::flush_outbox(&pool, &api, &context.store).await.unwrap().sent, 0);
     let sent = api.sent.lock().unwrap();
-    assert!(sent.contains(&(100, super::registration::identity_decision_text("approved_new").to_owned())));
-    assert!(sent.contains(&(200, super::registration::identity_decision_text("code_required").to_owned())));
+    assert!(sent.contains(&(100, super::registration::identity_decision_text("approved_new", Locale::Fa).to_owned())));
+    assert!(sent.contains(&(200, super::registration::identity_decision_text("code_required", Locale::Fa).to_owned())));
 }
 
 #[tokio::test]
@@ -2913,7 +2913,8 @@ async fn failed_candidate_write_is_reported_without_saving() {
     sqlx::query("DROP TABLE mm_profile_photos").execute(&pool).await.unwrap();
     super::worker::process_update(&pool, &api, numbered(801, 100, "/profile"), &context).await.unwrap();
     let sent = api.sent.lock().unwrap();
-    assert!(sent.last().unwrap().1.contains("Sorry"));
+    assert!(sent.last().unwrap().1.contains("Couldn’t finish that."));
+    assert!(sent.last().unwrap().1.contains(&format!("Ref {}", super::user_error::reference_id(801))));
     assert!(!sent.last().unwrap().1.contains("Not saved"));
 }
 
@@ -3270,7 +3271,7 @@ async fn registration_buttons_are_checked_against_the_stored_state() {
     // A wrong challenge nonce changes nothing.
     start_registration(&pool, 100).await;
     press(&pool, 100, "reg:lang:en").await;
-    let r = texts(&press(&pool, 100, "reg:human:deadbeef").await);
+    let r = texts(&press(&pool, 100, "reg:human:deadbeefdeadbeefdeadbeefdeadbeef").await);
     assert!(r.contains("out of date"), "{r}");
     assert_eq!(registration_state(&pool, 100).await, "awaiting_challenge");
     // Consent cannot be given out of order.
@@ -4390,7 +4391,12 @@ async fn every_wizard_message_is_persian() {
     let pool = test_pool().await;
     let mut seen = String::new();
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let r = say(&pool, 100, "/start").await;
+    let mut r = say(&pool, 100, "/start").await;
+    if let Some(Reply::Send { keyboard: Some(keyboard), .. }) = r.first_mut() {
+        for row in keyboard {
+            row.retain(|button| !(button.callback_data == "lang:en" && button.text == "English"));
+        }
+    }
     collect_visible(&r, &mut seen);
     let nonce = challenge_nonce(&r);
     let r = press(&pool, 100, &format!("reg:human:{nonce}")).await;
@@ -4740,6 +4746,108 @@ struct CaretApi {
 }
 
 #[tokio::test]
+async fn phase_one_onboarding_honors_hint_and_keeps_the_chosen_language() {
+    let pool = test_pool().await;
+    repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
+    let start = handle_update(&pool, msg_in(100, "/start", "en-US")).await.unwrap();
+    let challenge = challenge_nonce(&start);
+    assert!(!has_persian(&texts(&start)));
+    let next = press(&pool, 100, &format!("reg:human:{challenge}")).await;
+    assert!(texts(&next).contains("Do you agree"));
+    let next = press(&pool, 100, "reg:consent:y").await;
+    assert!(texts(&next).contains("enter your phone number"));
+    press(&pool, 100, "lang:fa").await;
+    let next = handle_update(&pool, msg_in(100, "/menu", "en")).await.unwrap();
+    assert!(has_persian(&texts(&next)));
+    press(&pool, 100, "reg:phone:skip").await;
+    assert_eq!(repo::link_by_chat(&pool, 100).await.unwrap().unwrap().locale, Locale::Fa);
+}
+
+#[tokio::test]
+async fn phase_one_invalid_and_versioned_callbacks_recover_without_writing() {
+    use super::callback::Confirmation;
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[]).await;
+    make_profile(&pool, "pb", &[]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    let id = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &id).await;
+    let stale = Confirmation::Decline { id: &id, status: MatchStatus::BothInterested }.encode();
+    let replies = press(&pool, 100, &stale).await;
+    assert!(matches!(&replies[..], [Reply::AnswerCallback { .. }, Reply::Menu { message_id: Some(77), keyboard, .. }]
+        if keyboard[0][0].callback_data == "home:matches"));
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::IntroductionProposed);
+    let malformed = press(&pool, 100, "consent:maybe").await;
+    assert!(matches!(&malformed[..], [Reply::AnswerCallback { .. }, Reply::Menu { message_id: Some(77), keyboard, .. }]
+        if keyboard[0][0].callback_data == "home:menu"));
+    let current = Confirmation::Decline { id: &id, status: MatchStatus::IntroductionProposed }.encode();
+    press(&pool, 100, &current).await;
+    assert_eq!(MatchRepo::get(&pool, &id).await.unwrap().unwrap().status, MatchStatus::Declined);
+}
+
+#[test]
+fn phase_one_button_styles_are_optional_in_json() {
+    use super::types::{button, danger, primary, success, InlineButton};
+    let old = json!({"text": "Back", "callback_data": "home:menu"});
+    assert_eq!(serde_json::from_value::<InlineButton>(old.clone()).unwrap(), button("Back", "home:menu"));
+    assert_eq!(serde_json::to_value(button("Back", "home:menu")).unwrap(), old);
+    for (button, style) in [
+        (primary("Open profile", "home:profile"), "primary"),
+        (success("Record interest", "intro:y:match-id"), "success"),
+        (danger("Decline introduction", "cf:d:match-id:both_interested"), "danger"),
+    ] {
+        assert_eq!(serde_json::to_value(button).unwrap()["style"], style);
+    }
+}
+
+#[test]
+fn phase_one_callback_codec_checks_shape_and_byte_limits() {
+    use super::callback::{object_version, Callback, Confirmation};
+    let id = uuid::Uuid::new_v4().to_string();
+    let version = object_version(&id);
+    for confirmation in [
+        Confirmation::Decline { id: &id, status: MatchStatus::IntroductionProposed },
+        Confirmation::Photo { id: &id, version: &version },
+        Confirmation::Preference { id: &id, version: &version },
+    ] {
+        let wire = confirmation.encode();
+        assert!(wire.len() <= 64);
+        assert_eq!(Callback::parse(&wire), Some(Callback::Confirm(confirmation)));
+    }
+    for valid in ["chat:some-id", "talk:mm", "q:a:1:0:-2", "edit:done", "reg:date:none", "pref:s:deal_breaker"] {
+        assert!(Callback::parse(valid).is_some(), "{valid}");
+    }
+    for invalid in ["", "consent:yes", "q:a:1:0:2:extra", "edit:b:2", "ph:del:", "lang:en-US", "cf:p:id:short"] {
+        assert!(Callback::parse(invalid).is_none(), "{invalid}");
+    }
+    assert!(Callback::parse(&format!("match:open:{}", "a".repeat(53))).is_some());
+    assert!(Callback::parse(&format!("match:open:{}", "a".repeat(54))).is_none());
+}
+
+#[test]
+fn phase_one_error_replies_offer_only_safe_actions() {
+    use super::user_error::{reference_id, UserError};
+    let id = reference_id(1_234_567);
+    assert_eq!(id.len(), 6);
+    assert_ne!(id, reference_id(1_234_568));
+    let internal = UserError::from("private database detail".to_owned());
+    for callback in ["home:profile", "q:start:12", "lang:en", "match:open:example", "home:msg", "intro:n:example", "q:a:1:0:1", "forged"] {
+        let reply = internal.reply(100, Locale::En, &id, Some(callback));
+        assert!(texts(&[reply.clone()]).contains(&format!("Ref {id}")));
+        assert!(!texts(&[reply.clone()]).contains("private database detail"));
+        let keyboard = first_keyboard(&[reply]).unwrap();
+        assert_eq!(keyboard.iter().flatten().any(|button| button.callback_data == callback),
+            matches!(callback, "home:profile" | "q:start:12" | "lang:en" | "match:open:example"), "{callback}");
+    }
+    let reply = UserError::introduction("example", "lost connection".to_owned())
+        .reply(100, Locale::En, &id, Some("intro:n:example"));
+    assert!(texts(&[reply.clone()]).contains("Couldn’t confirm the result"));
+    let keyboard = first_keyboard(&[reply]).unwrap();
+    assert_eq!(keyboard[0][0].callback_data, "match:open:example");
+}
+
+#[tokio::test]
 async fn phase_zero_candidate_button_presses_are_answered_once() {
     let pool = test_pool().await;
     let profile = uuid::Uuid::new_v4().to_string();
@@ -4938,7 +5046,7 @@ async fn paid_introduction_chat_relays_and_releases_only_after_both_payments() {
     }
     for contact in ["۰۹۱۲ ۳۴۵ ۶۷۸۹", "@handle", "example.com", "test@example.org", "واتساپ آیدی"] {
         let replies = say(&pool, 100, contact).await;
-        assert!(matches!(&replies[..], [Reply::Send { chat_id: 100, text, .. }] if text.contains("برای امنیت هر دو نفر")));
+        assert!(matches!(&replies[..], [Reply::Send { chat_id: 100, text, .. }] if text.contains("Contact details are shared")));
     }
     for (field, payload) in [
         ("voice", serde_json::json!({"file_id":"voice-id"})),
@@ -5027,8 +5135,8 @@ async fn chat_picker_routes_pending_messages_and_replies_to_deliveries() {
     }
     sqlx::query("UPDATE mm_match_chats SET window_until=0 WHERE match_id=?").bind(&second).execute(&pool).await.unwrap();
     super::match_chat::expire(&pool).await.unwrap();
-    assert!(texts(&say(&pool, 100, "پیام بعدی").await).contains("این گفتگو به پایان رسیده است"));
-    assert!(texts(&handle_update(&pool, reply("پاسخ دیرهنگام")).await.unwrap()).contains("این گفتگو به پایان رسیده است"));
+    assert!(texts(&say(&pool, 100, "پیام بعدی").await).contains("This chat ended"));
+    assert!(texts(&handle_update(&pool, reply("پاسخ دیرهنگام")).await.unwrap()).contains("This chat ended"));
     assert!(matches!(press(&pool, 100, &format!("talk:{first}")).await.last(), Some(Reply::RelayText { chat_id: 200, text, .. }) if text.contains("پاسخ دیرهنگام")));
     say(&pool, 100, "/edit").await;
     assert!(say(&pool, 100, "پاسخ پروفایل").await.iter().all(|reply| !matches!(reply, Reply::RelayText { .. })));
@@ -5078,5 +5186,5 @@ async fn photo_write_retries_and_uses_a_photo_specific_message_on_persistent_con
     assert_eq!(photo_rows(&pool, "p1").await.len(), 2);
     let replies = api.sent.lock().unwrap();
     assert_eq!(replies.len(), 2);
-    assert_eq!(replies[1].1, super::render::photo_save_error());
+    assert!(replies[1].1.starts_with(super::render::photo_save_error(Locale::En)));
 }

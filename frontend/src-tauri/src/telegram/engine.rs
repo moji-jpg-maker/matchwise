@@ -13,7 +13,6 @@ use super::repo::{self, Link, LinkError, MAX_FAILED_CODES};
 use super::types::{button, CallbackQuery, InlineButton, Keyboard, Message, Reply, Update};
 use super::fields::{has_not_applicable, not_applicable_phrase, option_label, parse_number, rows};
 pub(super) use super::fields::{normalize_digits, parse_typed};
-use crate::mm::match_commands::set_response_inner;
 use crate::mm::photo_repo::{PhotoRepo, PhotoRow, MAX_PHOTOS_PER_PROFILE, MAX_PHOTO_BYTES};
 use crate::questionnaires::{repo as qrepo, service as qservice};
 use crate::mm::match_repo::{MatchRepo, MatchRow};
@@ -41,17 +40,17 @@ const MAX_TEXT_CHARS: usize = 2000;
 const MAX_PREFERENCES: usize = 100;
 
 pub async fn handle_update(pool: &SqlitePool, update: Update) -> R {
-    handle_update_with_store(pool, update, None).await
+    handle_update_with_store(pool, update, None).await.map_err(|error| error.detail().to_owned())
 }
 
 /// The same as [`handle_update`], with the photo store available so a candidate can remove one of their photos
 /// (the row and the file). The worker passes its store; tests that do not touch photos can use [`handle_update`].
-pub async fn handle_update_with_store(pool: &SqlitePool, update: Update, store: Option<&crate::mm::photo_repo::PhotoStore>) -> R {
+pub(super) async fn handle_update_with_store(pool: &SqlitePool, update: Update, store: Option<&crate::mm::photo_repo::PhotoStore>) -> Result<Vec<Reply>, super::user_error::UserError> {
     if let Some(cb) = update.callback_query {
         return handle_callback(pool, cb, store).await;
     }
     if let Some(msg) = update.message {
-        return handle_message(pool, msg).await;
+        return Ok(handle_message(pool, msg).await?);
     }
     Ok(vec![])
 }
@@ -134,13 +133,14 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     }
     let mut state = None;
     if let Some(link) = link {
-        state = repo::get_state(pool, chat_id).await.map_err(err)?;
+        state = repo::get_state(pool, chat_id).await.map_err(err)?
+            .filter(|state| state["flow"] != "onboarding_locale");
         if let Some(legacy) = state.as_ref().filter(|state| state["flow"] == "match_chat") {
             super::chat_targets::migrate(pool, link, legacy).await?;
             state = None;
         }
         if msg.text.as_deref().and_then(parse_command).is_some_and(|(cmd, _)| cmd == "chats") {
-            return super::chat_targets::picker(pool, link, "گفتگوها").await;
+        return super::chat_targets::picker(pool, link, link.locale.pick("Chats", "گفتگوها")).await;
         }
     }
     // Open registration is the only unauthenticated surface: bound how fast one chat can talk, and drop blocked chats.
@@ -218,7 +218,12 @@ async fn ordinary_message(pool: &SqlitePool, msg: Message, existing: Option<Link
         )]);
     }
     match existing {
-        None => unlinked(pool, chat_id, from.id, from.username.as_deref(), loc, text).await,
+        None => {
+            let loc = if parse_command(text).is_some_and(|(cmd, arg)| matches!(cmd.as_str(), "start" | "menu") && arg.is_empty()) {
+                super::registration::onboarding_locale(pool, chat_id, from.language_code.as_deref()).await?
+            } else { loc };
+            unlinked(pool, chat_id, from.id, from.username.as_deref(), loc, text).await
+        },
         Some(link) if !link.consented => awaiting_consent(pool, &link, text).await,
         Some(link) => linked(pool, &link, text).await,
     }
@@ -348,7 +353,11 @@ async fn unlinked(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Optio
                     Ok(vec![Reply::text(chat_id, render::invalid_code_text(loc))])
                 }
                 Ok(profile_id) => match repo::create_link(pool, &profile_id, chat_id, user_id, username, loc).await {
-                    Ok(()) => Ok(vec![consent_prompt(chat_id, loc)]),
+                    Ok(()) => {
+                        sqlx::query("DELETE FROM mm_telegram_state WHERE chat_id = ? AND json_extract(state, '$.flow') = 'onboarding_locale'")
+                            .bind(chat_id).execute(pool).await.map_err(err)?;
+                        Ok(vec![consent_prompt(chat_id, loc)])
+                    }
                     Err(LinkError::ProfileHasChat) => Ok(vec![Reply::text(
                         chat_id,
                         loc.pick(
@@ -506,7 +515,7 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "cancel" => {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
             if super::chat_targets::cancel(pool, chat_id).await? {
-                return Ok(vec![Reply::text(chat_id, "اکنون با مشاور شما گفتگو می‌کنید.")]);
+                return Ok(vec![Reply::text(chat_id, loc.pick("You’re now chatting with your matchmaker.", "اکنون با مشاور شما گفتگو می‌کنید."))]);
             }
             Ok(vec![Reply::text(chat_id, loc.pick("Okay, cancelled.", "باشه، لغو شد."))])
         }
@@ -626,7 +635,7 @@ pub(super) async fn show_matches(pool: &SqlitePool, link: &Link) -> R {
         let name = other_name(pool, &other, link.locale).await?;
         text.push_str(&format!("{}. {} - {}\n", num(loc, i + 1), render::user_text(loc, &name), render::friendly_status(loc, m.status, mine != Interest::Unknown, &name)));
         if m.status == MatchStatus::BothInterested && super::match_chat::is_open(pool, &m.id).await.map_err(err)? {
-            buttons.push(button(format!("گفتگو با طرف مقابل ({})", num(loc, i + 1)), format!("talk:{}", m.id)));
+            buttons.push(button(format!("{} ({})", loc.pick("Chat with the other person", "گفتگو با طرف مقابل"), num(loc, i + 1)), format!("talk:{}", m.id)));
         } else {
             buttons.push(button(format!("{} {}", loc.pick("Open", "باز کردن"), num(loc, i + 1)), format!("match:open:{}", m.id)));
         }
@@ -661,7 +670,7 @@ async fn open_match(pool: &SqlitePool, link: &Link, m: &MatchRow) -> R {
     let keyboard = if awaiting {
         Some(notify::intro_keyboard(loc, &m.id))
     } else if m.status == MatchStatus::BothInterested {
-        Some(super::match_chat::keyboard(&m.id, super::match_chat::is_open(pool, &m.id).await.map_err(err)?))
+        Some(super::match_chat::keyboard(&m.id, super::match_chat::is_open(pool, &m.id).await.map_err(err)?, link.locale))
     } else if matches!(
         m.status,
         MatchStatus::ContactExchanged | MatchStatus::Conversation | MatchStatus::Meeting | MatchStatus::Feedback
@@ -1446,7 +1455,8 @@ pub(super) fn done(id: &str) -> Reply {
     Reply::AnswerCallback { id: id.to_string(), text: None }
 }
 
-async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&crate::mm::photo_repo::PhotoStore>) -> R {
+async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&crate::mm::photo_repo::PhotoStore>) -> Result<Vec<Reply>, super::user_error::UserError> {
+    use super::{callback::{Callback, Confirmation}, user_error::UserError};
     let (chat_id, message_id) = match &cb.message {
         Some(m) => (m.chat.id, Some(m.message_id)),
         None => (cb.from.id, None),
@@ -1454,36 +1464,58 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
     if cb.message.as_ref().map_or(false, |m| m.chat.kind != "private") || cb.from.is_bot || cb.from.id != chat_id {
         return Ok(vec![done(&cb.id)]);
     }
-    let Some(link) = repo::link_by_chat(pool, chat_id).await.map_err(err)? else {
-        if let Some(action) = cb.data.as_deref().and_then(|data| data.strip_prefix("reg:")) {
-            if !super::registration::is_blocked(pool, chat_id).await? {
-                return super::registration::onboarding_callback(pool, chat_id, cb.from.username.as_deref(), &cb.id, action).await;
+    let link = repo::link_by_chat(pool, chat_id).await.map_err(err)?;
+    let guessed = match &link {
+        Some(link) => link.locale,
+        None => super::registration::onboarding_locale(pool, chat_id, cb.from.language_code.as_deref()).await?,
+    };
+    let stale = |kind| {
+        let (popup, text, keyboard) = render::stale(kind, guessed);
+        vec![toast(&cb.id, popup), Reply::menu(chat_id, message_id, text, keyboard)]
+    };
+    let Some(action) = cb.data.as_deref().and_then(Callback::parse) else {
+        return Ok(stale(render::StaleKind::Button));
+    };
+    let Some(link) = link else {
+        let choice = match action {
+            Callback::Language(chosen) => Some(chosen),
+            Callback::Registration(rest) => rest.strip_prefix("lang:").and_then(Locale::parse),
+            _ => None,
+        };
+        if let Some(chosen) = choice {
+            if super::registration::choose_onboarding_locale(pool, chat_id, chosen).await? {
+                let mut replies = vec![done(&cb.id)];
+                replies.extend(super::registration::onboarding_prompt(pool, chat_id).await?);
+                return Ok(replies);
             }
         }
-        let guessed = Locale::parse_or_default(cb.from.language_code.as_deref().unwrap_or(""));
-        return Ok(vec![toast(&cb.id, guessed.pick("This chat is not linked to a profile.", "این گفتگو به هیچ پروفایلی وصل نیست."))]);
+        if let Callback::Registration(action) = action {
+            if !super::registration::is_blocked(pool, chat_id).await? {
+                return Ok(super::registration::onboarding_callback(pool, chat_id, cb.from.username.as_deref(), &cb.id, action).await?);
+            }
+        }
+        let loc = Locale::parse_or_default(cb.from.language_code.as_deref().unwrap_or(""));
+        return Ok(vec![toast(&cb.id, loc.pick("This chat is not linked to a profile.", "این گفتگو به هیچ پروفایلی وصل نیست."))]);
     };
     let loc = link.locale;
     let invalid = loc.pick("This button is no longer valid.", "این دکمه دیگر معتبر نیست.");
     let unavailable = loc.pick("This introduction is no longer available.", "این معرفی دیگر در دسترس نیست.");
-    let data = cb.data.clone().unwrap_or_default();
-    let (verb, rest) = data.split_once(':').unwrap_or((data.as_str(), ""));
+    let mut confirmation = None;
     let clear = |kb: Option<Keyboard>| message_id.map(|mid| Reply::EditMarkup { chat_id, message_id: mid, keyboard: kb });
     let mut out: Vec<Reply> = vec![];
 
     // Self-service registration buttons are pressed before consent exists, so they run before the consent gate.
-    if verb == "reg" {
+    if let Callback::Registration(rest) = action {
         if repo::get_state(pool, chat_id).await.map_err(err)?.is_some_and(|state| state["flow"] == "template_ai") {
             return Ok(vec![toast(&cb.id, loc.pick(
                 "I'm still reading your profile (40%). Please wait. You can send photos.",
                 "هنوز در حال خواندن پروفایل شما هستم (۴۰٪). لطفاً صبر کنید. می‌توانید عکس بفرستید.",
             ))]);
         }
-        return super::registration::callback(pool, &link, &cb.id, rest, message_id).await;
+        return Ok(super::registration::callback(pool, &link, &cb.id, rest, message_id).await?);
     }
 
-    if verb == "lang" {
-        let Some(chosen) = Locale::parse(rest) else { return Ok(vec![toast(&cb.id, invalid)]) };
+    if let Callback::Language(chosen) = action {
         repo::set_language(pool, &link.profile_id, chosen).await.map_err(err)?;
         // A registration in progress stays in charge: resume it in the newly chosen language, never the generic
         // consent notice.
@@ -1502,7 +1534,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
         return Ok(out);
     }
 
-    if verb == "consent" {
+    if let Callback::Consent(rest) = action {
         // The generic notice must never move a self-registration's consent: that is the wizard's own button.
         if super::registration::active(pool, chat_id).await.map_err(err)? {
             return Ok(vec![toast(&cb.id, &render::registration_button_stale_text(loc))]);
@@ -1541,8 +1573,42 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
         return Ok(vec![toast(&cb.id, loc.pick("Please answer the privacy notice first.", "لطفاً ابتدا به اعلان حریم خصوصی پاسخ دهید."))]);
     }
 
-    match verb {
-        "chat" | "talk" => {
+    let confirmed_data;
+    let action = match action {
+        Callback::Confirm(check) => {
+            let (id, answer) = match check {
+                Confirmation::Decline { id, status } => {
+                    confirmation = Some((check, status));
+                    (id, "n")
+                }
+                Confirmation::End { id, status } => {
+                    confirmation = Some((check, status));
+                    (id, "done")
+                }
+                Confirmation::Stop { id, status } => {
+                    confirmation = Some((check, status));
+                    (id, "no")
+                }
+                Confirmation::Photo { id, .. } | Confirmation::Preference { id, .. } => {
+                    if !check.is_current(id, None) {
+                        return Ok(stale(render::StaleKind::Button));
+                    }
+                    (id, "del")
+                }
+            };
+            confirmed_data = format!("{answer}:{id}");
+            match check {
+                Confirmation::Decline { .. } => Callback::Intro(&confirmed_data),
+                Confirmation::End { .. } | Confirmation::Stop { .. } => Callback::Outcome(&confirmed_data),
+                Confirmation::Photo { .. } => Callback::Photo(&confirmed_data),
+                Confirmation::Preference { .. } => Callback::Preference(&confirmed_data),
+            }
+        }
+        action => action,
+    };
+    let expected = confirmation.map(|(_, status)| status);
+    match action {
+        Callback::Chat(rest) => {
             if let Some(legacy) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(|state| state["flow"] == "match_chat") {
                 super::chat_targets::migrate(pool, &link, &legacy).await?;
             }
@@ -1550,12 +1616,15 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             out.extend(super::chat_targets::switch(pool, &link, rest).await?);
             Ok(out)
         }
-        "intro" => {
+        Callback::Intro(rest) => {
             let Some((answer, match_id)) = rest.split_once(':') else { return Ok(vec![toast(&cb.id, invalid)]) };
             let Some(m) = MatchRepo::get(pool, match_id).await.map_err(err)? else { return Ok(vec![toast(&cb.id, unavailable)]) };
             if m.profile_a != link.profile_id && m.profile_b != link.profile_id {
                 // Someone pressed a button for a match that is not theirs: refuse without saying anything about it.
                 return Ok(vec![toast(&cb.id, invalid)]);
+            }
+            if confirmation.is_some_and(|(check, _)| !check.is_current(&m.id, Some(m.status))) {
+                return Ok(stale(render::StaleKind::Introduction));
             }
             if crate::mm::match_commands::require_opposite_gender(pool, &m.profile_a, &m.profile_b, loc).await.is_err() {
                 return Ok(vec![toast(&cb.id, unavailable)]);
@@ -1574,7 +1643,8 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             if mine == response {
                 return Ok(vec![toast(&cb.id, loc.pick("Already recorded.", "قبلاً ثبت شده است."))]);
             }
-            let (_, new_status) = set_response_inner(pool, &m.id, side, response, loc).await?;
+            let (_, new_status) = crate::mm::match_commands::set_response_if_current(pool, &m.id, side, response, loc, expected)
+                .await.map_err(|error| UserError::introduction(&m.id, error))?;
             out.push(done(&cb.id));
             out.extend(clear(None));
             match (response, new_status) {
@@ -1582,7 +1652,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                 (Interest::Interested, MatchStatus::BothInterested | MatchStatus::ContactExchanged) => {}
                 (Interest::NotInterested, _) => out.push(Reply::text(chat_id, loc.pick("Understood, thank you. I have noted that you are not interested. Nothing more will be shared.", "متوجه شدم، ممنون. ثبت کردم که علاقه‌ای ندارید. چیز دیگری به اشتراک گذاشته نمی‌شود."))),
                 (Interest::Interested, _) => {
-                    let name = other_name(pool, &other, link.locale).await?;
+                    let name = other_name(pool, &other, link.locale).await.map_err(|error| UserError::introduction(&m.id, error))?;
                     out.push(Reply::text(chat_id, match loc {
                         Locale::En => format!("Thank you! I will let you know when {} has answered.", render::esc(&name)),
                         Locale::Fa => format!("ممنون! وقتی {} پاسخ داد به شما خبر می‌دهم.", render::user_text(loc, &name)),
@@ -1592,8 +1662,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             }
             Ok(out)
         }
-        "match" => {
-            let Some(match_id) = rest.strip_prefix("open:") else { return Ok(vec![toast(&cb.id, invalid)]) };
+        Callback::MatchOpen(match_id) => {
             let ms = visible_matches(pool, &link.profile_id).await?;
             match ms.iter().find(|m| m.id == match_id) {
                 Some(m) => {
@@ -1601,18 +1670,30 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                     out.extend(open_match(pool, &link, m).await?);
                     Ok(out)
                 }
-                None => Ok(vec![toast(&cb.id, unavailable)]),
+                None => {
+                    let terminal = MatchRepo::get(pool, match_id).await.map_err(err)?.filter(|m|
+                        (m.profile_a == link.profile_id || m.profile_b == link.profile_id)
+                            && matches!(m.status, MatchStatus::Declined | MatchStatus::Stopped | MatchStatus::Closed));
+                    match terminal {
+                        Some(m) => Ok(vec![done(&cb.id), Reply::text(chat_id, render::closed_introduction_status(loc, m.status))]),
+                        None => Ok(vec![toast(&cb.id, unavailable)]),
+                    }
+                },
             }
         }
-        "outcome" => {
+        Callback::Outcome(rest) => {
             let Some((code, match_id)) = rest.split_once(':') else { return Ok(vec![toast(&cb.id, invalid)]) };
             let Some(m) = MatchRepo::get(pool, match_id).await.map_err(err)? else { return Ok(vec![toast(&cb.id, unavailable)]) };
             if m.profile_a != link.profile_id && m.profile_b != link.profile_id {
                 return Ok(vec![toast(&cb.id, invalid)]);
             }
+            if confirmation.is_some_and(|(check, _)| !check.is_current(&m.id, Some(m.status))) {
+                return Ok(stale(render::StaleKind::Introduction));
+            }
             if code == "no" && m.status == MatchStatus::BothInterested {
                 let (side, _, _) = my_side(&m, &link.profile_id);
-                set_response_inner(pool, &m.id, side, Interest::NotInterested, loc).await?;
+                crate::mm::match_commands::set_response_if_current(pool, &m.id, side, Interest::NotInterested, loc, expected)
+                    .await.map_err(|error| UserError::introduction(&m.id, error))?;
                 return Ok(vec![done(&cb.id), Reply::text(chat_id, render::not_going_ahead_text(loc))]);
             }
             let to = match code {
@@ -1633,7 +1714,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             match matchmaking_core::validate_transition_by_for(matchmaking_core::autonomy::Actor::Candidate, &ctx, to, &req, loc) {
                 Err(e) => Ok(vec![toast(&cb.id, &e)]),
                 Ok(_) => {
-                    crate::mm::match_commands::transition_match_as(
+                    crate::mm::match_commands::transition_match_if_current(
                         pool,
                         matchmaking_core::autonomy::Actor::Candidate,
                         &m.id,
@@ -1642,8 +1723,9 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                         None,
                         None,
                         loc,
+                        expected,
                     )
-                    .await?;
+                    .await.map_err(|error| UserError::introduction(&m.id, error))?;
                     out.push(done(&cb.id));
                     out.push(Reply::text(
                         chat_id,
@@ -1653,7 +1735,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
                 }
             }
         }
-        "set" => match rest {
+        Callback::Settings(rest) => match rest {
             "n:on" | "n:off" => {
                 repo::set_notifications(pool, &link.profile_id, rest == "n:on").await.map_err(err)?;
                 out.push(toast(&cb.id, if rest == "n:on" { loc.pick("Notifications on", "اعلان‌ها روشن شد") } else { loc.pick("Notifications off", "اعلان‌ها خاموش شد") }));
@@ -1667,7 +1749,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             "forget" => Ok(vec![done(&cb.id), Reply::with_keyboard(chat_id, loc.pick("Ask your matchmaker to delete all your data?", "از مچ‌میکر بخواهید همه داده‌های شما را حذف کند؟"), vec![vec![button(loc.pick("Yes, delete my data", "بله، داده‌هایم حذف شود"), "forget:y"), button(loc.pick("Keep", "نگه داشتن"), "forget:n")]])]),
             _ => Ok(vec![toast(&cb.id, invalid)]),
         },
-        "unlink" => {
+        Callback::Unlink(rest) => {
             out.push(done(&cb.id));
             out.extend(clear(None));
             if rest == "y" {
@@ -1679,7 +1761,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             }
             Ok(out)
         }
-        "forget" => {
+        Callback::Forget(rest) => {
             out.push(done(&cb.id));
             out.extend(clear(None));
             if rest == "y" {
@@ -1693,7 +1775,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             }
             Ok(out)
         }
-        "claim" => match rest {
+        Callback::Claim(rest) => match rest {
             "ok" => {
                 // Confirming a claim review records that the person checked it; provenance stays AI/rule so the
                 // values remain undoable, and nothing the person did not edit becomes theirs.
@@ -1712,11 +1794,11 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             }
             _ => Ok(vec![toast(&cb.id, invalid)]),
         },
-        "home" => super::home::callback(pool, &link, &cb.id, rest, message_id, store).await,
-        "ph" => super::home::photo_callback(pool, &link, &cb.id, rest, message_id, store).await,
-        "q" => questionnaire_callback(pool, &link, &cb.id, rest, message_id).await,
-        "edit" => Ok(with_message_id(edit_callback(pool, &link, &cb.id, rest, out).await?, chat_id, message_id)),
-        "pref" => Ok(with_message_id(pref_callback(pool, &link, &cb.id, rest, out).await?, chat_id, message_id)),
+        Callback::Home(rest) => Ok(super::home::callback(pool, &link, &cb.id, rest, message_id, store).await?),
+        Callback::Photo(rest) => Ok(super::home::photo_callback(pool, &link, &cb.id, rest, message_id, store).await?),
+        Callback::Questionnaire(rest) => Ok(questionnaire_callback(pool, &link, &cb.id, rest, message_id).await?),
+        Callback::Edit(rest) => Ok(with_message_id(edit_callback(pool, &link, &cb.id, rest, out).await?, chat_id, message_id)),
+        Callback::Preference(rest) => Ok(with_message_id(pref_callback(pool, &link, &cb.id, rest, out).await?, chat_id, message_id)),
         _ => Ok(vec![toast(&cb.id, invalid)]),
     }
 }

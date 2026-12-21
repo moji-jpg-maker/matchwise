@@ -69,12 +69,12 @@ pub(crate) async fn picker(pool: &SqlitePool, link: &repo::Link, prompt: &str) -
     for (id, profile, deadline) in chats(pool, link).await? {
         let name = label(pool, &profile, link.locale).await?;
         let hours = ((deadline - Utc::now().timestamp()).max(0) + 3599) / 3600;
-        let hours = localize_digits(Locale::Fa, &hours.to_string());
+        let hours = localize_digits(link.locale, &hours.to_string());
         let check = if current.as_ref().and_then(|row| row.0.as_deref()) == Some(&id) { "✅ " } else { "" };
-        keyboard.push(vec![button(format!("{check}{name} · {hours} ساعت مانده"), format!("talk:{id}"))]);
+        keyboard.push(vec![button(format!("{check}{name} · {hours} {}", link.locale.pick("hours left", "ساعت مانده")), format!("talk:{id}"))]);
     }
     let check = if matches!(current, Some((None, None))) { "✅ " } else { "" };
-    keyboard.push(vec![button(format!("{check}مشاور شما"), "talk:mm")]);
+    keyboard.push(vec![button(format!("{check}{}", link.locale.pick("Your matchmaker", "مشاور شما")), "talk:mm")]);
     Ok(vec![Reply::with_keyboard(link.chat_id, prompt, keyboard)])
 }
 
@@ -83,7 +83,11 @@ pub(crate) async fn choose_later(pool: &SqlitePool, link: &repo::Link, message: 
     sqlx::query("INSERT INTO mm_telegram_chat_targets(chat_id,pending,updated_at) VALUES(?,?,?)
         ON CONFLICT(chat_id) DO UPDATE SET match_id=NULL,pending=excluded.pending,updated_at=excluded.updated_at")
         .bind(link.chat_id).bind(pending).bind(repo::now_str()).execute(pool).await.map_err(err)?;
-    picker(pool, link, if ended { "این گفتگو به پایان رسیده است. این پیام را برای چه کسی بفرستم؟" } else { "این پیام را برای چه کسی بفرستم؟" }).await
+    picker(pool, link, if ended {
+        link.locale.pick("This chat ended. Who should receive this message?", "این گفتگو به پایان رسیده است. این پیام را برای چه کسی بفرستم؟")
+    } else {
+        link.locale.pick("Who should receive this message?", "این پیام را برای چه کسی بفرستم؟")
+    }).await
 }
 
 pub(crate) async fn reply_match(pool: &SqlitePool, chat: i64, message: &Message) -> Result<Option<String>, String> {
@@ -110,18 +114,23 @@ pub(crate) async fn route(pool: &SqlitePool, link: &repo::Link, message: &Messag
 }
 
 pub(crate) async fn switch(pool: &SqlitePool, link: &repo::Link, choice: &str) -> Replies {
-    if choice == "list" { return picker(pool, link, "گفتگوها").await; }
+    let loc = link.locale;
+    if choice == "list" { return picker(pool, link, loc.pick("Chats", "گفتگوها")).await; }
     let (id, name) = if choice == "mm" {
-        (None, "مشاور شما".to_string())
+        (None, loc.pick("your matchmaker", "مشاور شما").to_string())
     } else {
         let Some((_, profile, _)) = chats(pool, link).await?.into_iter().find(|row| row.0 == choice) else {
-            return picker(pool, link, "این گفتگو به پایان رسیده است.").await;
+            return picker(pool, link, loc.pick("This chat ended.", "این گفتگو به پایان رسیده است.")).await;
         };
         (Some(choice), label(pool, &profile, link.locale).await?)
     };
     let pending = target(pool, link.chat_id).await?.and_then(|row| row.1)
         .map(|json| serde_json::from_str::<Message>(&json)).transpose().map_err(err)?;
-    let mut replies = vec![Reply::text(link.chat_id, format!("اکنون با {} گفتگو می‌کنید.", render::esc(&name)))];
+    let name = render::esc(&name);
+    let mut replies = vec![Reply::text(link.chat_id, match loc {
+        Locale::En => format!("You’re now chatting with {name}."),
+        Locale::Fa => format!("اکنون با {name} گفتگو می‌کنید."),
+    })];
     if let (Some(message), Some(id)) = (&pending, id) {
         replies.extend(match_chat::relay(pool, link, message, id).await?);
         return Ok(replies);

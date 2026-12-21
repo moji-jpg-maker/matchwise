@@ -506,8 +506,19 @@ pub(crate) async fn transition_match_as(
     pool: &SqlitePool, actor: Actor, id: &str, to: MatchStatus,
     reason: Option<String>, override_reason: Option<String>, outcome: Option<Outcome>, locale: Locale,
 ) -> Result<(), String> {
+    transition_match_if_current(pool, actor, id, to, reason, override_reason, outcome, locale, None).await
+}
+
+pub(crate) async fn transition_match_if_current(
+    pool: &SqlitePool, actor: Actor, id: &str, to: MatchStatus,
+    reason: Option<String>, override_reason: Option<String>, outcome: Option<Outcome>, locale: Locale,
+    expected: Option<MatchStatus>,
+) -> Result<(), String> {
     let req = TransitionRequest { reason, override_reason, outcome };
     let (m, plan) = check_transition_as(pool, actor, id, to, &req, locale).await?;
+    if expected.is_some_and(|status| status != m.status) {
+        return Err("Match status changed".into());
+    }
     // A person with no bot link cannot receive an introduction. Hold the pair, raise an invite-needed item for each
     // unlinked side, and refuse the move; once they link and consent the agent proposes the introduction itself.
     if !actor.is_agent() && to == MatchStatus::IntroductionProposed {
@@ -590,6 +601,12 @@ pub(crate) async fn undo_transition(pool: &SqlitePool, event_id: i64, locale: Lo
 /// Record one person's answer and let it move the match. Used by the app and by the Telegram bot, so both
 /// follow the same rules and trigger the same notifications. Returns the status before and after.
 pub(crate) async fn set_response_inner(pool: &SqlitePool, id: &str, side: &str, response: Interest, locale: Locale) -> Result<(MatchStatus, MatchStatus), String> {
+    set_response_if_current(pool, id, side, response, locale, None).await
+}
+
+pub(crate) async fn set_response_if_current(
+    pool: &SqlitePool, id: &str, side: &str, response: Interest, locale: Locale, expected: Option<MatchStatus>,
+) -> Result<(MatchStatus, MatchStatus), String> {
     let m = require_match(pool, id, locale).await?;
     require_opposite_gender(pool, &m.profile_a, &m.profile_b, locale).await?;
     if !can_record_responses(m.status) {
@@ -603,7 +620,7 @@ pub(crate) async fn set_response_inner(pool: &SqlitePool, id: &str, side: &str, 
     if !matches!(side, "a" | "b") {
         return Err(locale.pick("side must be 'a' or 'b'", "سمت باید «a» یا «b» باشد").into());
     }
-    let (previous, new_status) = MatchRepo::record_one_response(pool, id, side, response).await.map_err(err)?;
+    let (previous, new_status) = MatchRepo::record_one_response(pool, id, side, response, expected).await.map_err(err)?;
     MmRepository::audit(pool, "match_response", "match", id, Some(new_status.as_str())).await;
     if new_status != previous {
         crate::telegram::notify::after_status_change(pool, id, previous, new_status).await;

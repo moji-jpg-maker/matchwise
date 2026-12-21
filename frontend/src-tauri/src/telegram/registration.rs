@@ -237,7 +237,28 @@ fn challenge_prompt(chat_id: i64, locale: Locale, challenge: &str) -> Reply {
     )
 }
 
-pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Option<&str>, _locale: Locale) -> R {
+pub(super) async fn onboarding_locale(pool: &SqlitePool, chat_id: i64, hint: Option<&str>) -> Result<Locale, String> {
+    let saved = repo::get_state(pool, chat_id).await.map_err(err)?;
+    Ok(saved.as_ref().filter(|state| state["flow"] == "onboarding_locale")
+        .and_then(|state| state["language"].as_str()).and_then(Locale::parse)
+        .or_else(|| hint.and_then(Locale::parse)).unwrap_or(Locale::Fa))
+}
+
+pub(super) async fn choose_onboarding_locale(pool: &SqlitePool, chat_id: i64, locale: Locale) -> Result<bool, String> {
+    if is_blocked(pool, chat_id).await? {
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        "INSERT INTO mm_telegram_state (chat_id, state, updated_at)
+         SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM mm_onboarding_sessions WHERE chat_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM mm_telegram_links WHERE chat_id = ?)
+         ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
+    ).bind(chat_id).bind(json!({"flow":"onboarding_locale", "language":locale.code()}).to_string())
+        .bind(repo::now_str()).bind(chat_id).bind(chat_id).execute(pool).await.map_err(err)?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Option<&str>, locale: Locale) -> R {
     let approved = sqlx::query("UPDATE mm_onboarding_sessions SET state = 'checking', updated_at = ? WHERE chat_id = ? AND telegram_user_id = ? AND state = 'approved_new'")
         .bind(repo::now_str()).bind(chat_id).bind(user_id).execute(pool).await.map_err(err)?;
     if approved.rows_affected() == 1 {
@@ -259,13 +280,16 @@ pub async fn start(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Opti
     }
     match admit(pool, chat_id).await? {
         Admission::Blocked => return Ok(vec![]),
-        Admission::DailyLimit => return Ok(vec![Reply::text(chat_id, render::registration_paused_text(Locale::Fa))]),
-        Admission::HourlyLimit => return Ok(vec![Reply::text(chat_id, render::registration_busy_text(Locale::Fa))]),
+        Admission::DailyLimit => return Ok(vec![Reply::text(chat_id, render::registration_paused_text(locale))]),
+        Admission::HourlyLimit => return Ok(vec![Reply::text(chat_id, render::registration_busy_text(locale))]),
         Admission::Allowed => {}
     }
     let challenge = nonce();
-    sqlx::query("INSERT INTO mm_onboarding_sessions (chat_id, telegram_user_id, state, challenge, created_at, updated_at) VALUES (?, ?, 'human', ?, ?, ?) ON CONFLICT(chat_id) DO NOTHING")
+    let inserted = sqlx::query("INSERT INTO mm_onboarding_sessions (chat_id, telegram_user_id, state, challenge, created_at, updated_at) VALUES (?, ?, 'human', ?, ?, ?) ON CONFLICT(chat_id) DO NOTHING")
         .bind(chat_id).bind(user_id).bind(&challenge).bind(repo::now_str()).bind(repo::now_str()).execute(pool).await.map_err(err)?;
+    if inserted.rows_affected() == 1 {
+        choose_onboarding_locale(pool, chat_id, locale).await?;
+    }
     onboarding_prompt(pool, chat_id).await
 }
 
@@ -280,10 +304,10 @@ fn phone_key(input: &str) -> Option<String> {
     (digits.len() >= 10).then(|| digits[digits.len()-10..].to_owned())
 }
 
-const OWNERSHIP_QUESTIONS: [(&str, &str); 3] = [
-    ("city", "شهر محل سکونت شما چیست؟"),
-    ("birth_city", "شهر محل تولد شما چیست؟"),
-    ("siblings_count", "چند خواهر و برادر دارید؟"),
+const OWNERSHIP_QUESTIONS: [(&str, &str, &str); 3] = [
+    ("city", "Which city do you live in?", "شهر محل سکونت شما چیست؟"),
+    ("birth_city", "Which city were you born in?", "شهر محل تولد شما چیست؟"),
+    ("siblings_count", "How many siblings do you have?", "چند خواهر و برادر دارید؟"),
 ];
 
 fn ownership_answer(value: &Value) -> Option<String> {
@@ -309,7 +333,7 @@ pub(crate) fn ownership_text(input: &str) -> String {
 }
 
 async fn attach_existing(pool: &SqlitePool, chat_id: i64, username: Option<&str>, profile_id: &str) -> Result<Option<Vec<Reply>>, String> {
-    let locale = Locale::Fa;
+    let locale = onboarding_locale(pool, chat_id, None).await?;
     match repo::create_link(pool, profile_id, chat_id, chat_id, username, locale).await {
         Ok(()) => {}
         Err(repo::LinkError::Db(error)) => return Err(error),
@@ -318,6 +342,7 @@ async fn attach_existing(pool: &SqlitePool, chat_id: i64, username: Option<&str>
     repo::set_consent(pool, profile_id).await.map_err(err)?;
     crate::mm::invite::release(pool, profile_id).await.map_err(err)?;
     sqlx::query("DELETE FROM mm_onboarding_sessions WHERE chat_id = ?").bind(chat_id).execute(pool).await.map_err(err)?;
+    repo::clear_state(pool, chat_id).await.map_err(err)?;
     let link = repo::link_by_chat(pool, chat_id).await.map_err(err)?.ok_or("Link not found")?;
     Ok(Some(super::home::open(pool, &link, None).await?))
 }
@@ -338,7 +363,7 @@ pub(super) async fn onboarding_answer(pool: &SqlitePool, chat_id: i64, username:
     let index = index as usize;
     let ids: Vec<String> = serde_json::from_str(&ids).map_err(err)?;
     let [profile_id] = ids.as_slice() else { return Err("Invalid ownership challenge".into()) };
-    let (field, _) = OWNERSHIP_QUESTIONS.get(index).ok_or("Invalid ownership question")?;
+    let (field, _, _) = OWNERSHIP_QUESTIONS.get(index).ok_or("Invalid ownership question")?;
     let profile = MmRepository::get_profile(pool, profile_id).await.map_err(err)?;
     let expected = profile.as_ref().filter(|stored| stored.status == "active")
         .and_then(|stored| stored.profile.get(field)).and_then(ownership_answer);
@@ -385,7 +410,7 @@ async fn review_name_and_birth_date(pool: &SqlitePool, chat_id: i64, text: &str)
 }
 
 pub(super) async fn onboarding_phone(pool: &SqlitePool, chat_id: i64, username: Option<&str>, phone: Option<&str>) -> R {
-    let locale = Locale::Fa;
+    let locale = onboarding_locale(pool, chat_id, None).await?;
     let phone = match phone {
         Some(raw) => match super::engine::typed_phone(raw).and_then(|value| phone_key(&value)) {
             Some(key) => Some(key),
@@ -419,7 +444,7 @@ pub(super) async fn onboarding_phone(pool: &SqlitePool, chat_id: i64, username: 
                 .bind(&profile.id).fetch_one(pool).await.map_err(err)?;
             let has_username = matches!(profile.get("telegram_username"), Some(Value::Text(value)) if !value.trim().is_empty());
             let can_challenge = !linked && number && !has_username && !has_identity
-                && OWNERSHIP_QUESTIONS.iter().all(|(field, _)| profile.get(field).and_then(ownership_answer).is_some());
+                && OWNERSHIP_QUESTIONS.iter().all(|(field, ..)| profile.get(field).and_then(ownership_answer).is_some());
             let evidence = if id { "Verified Telegram ID" } else if number && handle { "Phone and Telegram username" } else if number { "Phone" } else { "Telegram username" };
             let reason = if linked { "Profile already linked" } else if !number && handle { "Username alone" } else { "Insufficient ownership evidence" };
             matches.push((profile.id, !linked && (id || (number && handle)), can_challenge, evidence, reason));
@@ -453,27 +478,36 @@ pub(super) async fn onboarding_phone(pool: &SqlitePool, chat_id: i64, username: 
 pub(super) async fn onboarding_prompt(pool: &SqlitePool, chat_id: i64) -> R {
     let state: Option<(String, String, i64)> = sqlx::query_as("SELECT state, challenge, question_index FROM mm_onboarding_sessions WHERE chat_id = ?")
         .bind(chat_id).fetch_optional(pool).await.map_err(err)?;
-    let locale = Locale::Fa;
+    let locale = onboarding_locale(pool, chat_id, None).await?;
     Ok(vec![match state.as_ref().map(|entry| entry.0.as_str()) {
-        Some("human") => challenge_prompt(chat_id, locale, &state.unwrap().1),
+        Some("human") => {
+            let mut reply = challenge_prompt(chat_id, locale, &state.unwrap().1);
+            if let Reply::Send { keyboard: Some(keyboard), .. } = &mut reply {
+                keyboard.extend(super::engine::language_keyboard());
+            }
+            reply
+        }
         Some("consent") => consent_prompt(chat_id, locale),
         Some("contact") => Reply::with_keyboard(
             chat_id,
-            "برای پیدا کردن پروفایل قبلی، شماره تلفن خود را تایپ کنید (مثلاً ۰۹۱۲۱۲۳۴۵۶۷).",
-            vec![vec![button("ادامه بدون شماره تلفن", "reg:phone:skip")]],
+            locale.pick("To find your existing profile, enter your phone number, for example +989121234567.", "برای پیدا کردن پروفایل قبلی، شماره تلفن خود را تایپ کنید (مثلاً ۰۹۱۲۱۲۳۴۵۶۷)."),
+            vec![vec![button(locale.pick("Continue without a phone number", "ادامه بدون شماره تلفن"), "reg:phone:skip")]],
         ),
-        Some("review") => Reply::text(chat_id, "درخواست شما در انتظار بررسی مشاور است."),
-        Some("code_required") => Reply::text(chat_id, identity_decision_text("code_required")),
-        Some("questions") => Reply::text(chat_id, OWNERSHIP_QUESTIONS.get(state.unwrap().2 as usize).ok_or("Invalid ownership question")?.1),
+        Some("review") => Reply::text(chat_id, locale.pick("Your request is waiting for your matchmaker to review it.", "درخواست شما در انتظار بررسی مشاور است.")),
+        Some("code_required") => Reply::text(chat_id, identity_decision_text("code_required", locale)),
+        Some("questions") => {
+            let (_, en, fa) = OWNERSHIP_QUESTIONS.get(state.unwrap().2 as usize).ok_or("Invalid ownership question")?;
+            Reply::text(chat_id, locale.pick(en, fa))
+        }
         _ => Reply::text(chat_id, render::unlinked_text(locale)),
     }])
 }
 
-pub(super) fn identity_decision_text(decision: &str) -> &'static str {
+pub(super) fn identity_decision_text(decision: &str, locale: Locale) -> &'static str {
     if decision == "approved_new" {
-        "مشاور ثبت‌نام جدید شما را تأیید کرد. برای ادامه /start را بفرستید."
+        locale.pick("Your matchmaker approved your registration. Send /start to continue.", "مشاور ثبت‌نام جدید شما را تأیید کرد. برای ادامه /start را بفرستید.")
     } else {
-        "مشاور از شما خواسته است با کد دعوت ثبت‌نام کنید. لطفاً کد را از مشاور خود بگیرید."
+        locale.pick("Ask your matchmaker for an invitation code to register.", "مشاور از شما خواسته است با کد دعوت ثبت‌نام کنید. لطفاً کد را از مشاور خود بگیرید.")
     }
 }
 
@@ -519,6 +553,7 @@ pub(crate) async fn identity_reviews(pool: &SqlitePool) -> Result<Vec<IdentityRe
 }
 
 pub(crate) async fn resolve_identity_review(pool: &SqlitePool, chat_id: i64, action: &str, profile_id: Option<&str>, staff_chat_id: Option<i64>) -> Result<(), String> {
+    let locale = onboarding_locale(pool, chat_id, None).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
     let (user_id, ids): (i64, String) = sqlx::query_as(
         "SELECT telegram_user_id, candidate_profile_ids FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'review'",
@@ -533,9 +568,9 @@ pub(crate) async fn resolve_identity_review(pool: &SqlitePool, chat_id: i64, act
             }
             let linked = sqlx::query(
                 "INSERT INTO mm_telegram_links (profile_id, chat_id, telegram_user_id, linked_at, language)
-                 SELECT id, ?, ?, ?, 'fa' FROM mm_profiles WHERE id = ? AND status = 'active' AND org_id = ?
+                 SELECT id, ?, ?, ?, ? FROM mm_profiles WHERE id = ? AND status = 'active' AND org_id = ?
                  ON CONFLICT DO NOTHING",
-            ).bind(chat_id).bind(user_id).bind(&now).bind(profile_id).bind(crate::mm::repository::ORG)
+            ).bind(chat_id).bind(user_id).bind(&now).bind(locale.code()).bind(profile_id).bind(crate::mm::repository::ORG)
                 .execute(&mut *tx).await.map_err(err)?;
             if linked.rows_affected() != 1 {
                 return Err("The candidate or profile is already linked, or the profile is inactive".into());
@@ -546,8 +581,9 @@ pub(crate) async fn resolve_identity_review(pool: &SqlitePool, chat_id: i64, act
             sqlx::query("INSERT INTO mm_activity (audience, profile_id, kind, dedupe_key, created_at, updated_at) VALUES ('candidate', ?, 'identity_linked', ?, ?, ?)")
                 .bind(profile_id).bind(&key).bind(&now).bind(&now).execute(&mut *tx).await.map_err(err)?;
             sqlx::query("INSERT INTO mm_outbox (bot, profile_id, kind, text, next_attempt_at, created_at, dedupe_key) VALUES ('candidate', ?, 'identity_linked', ?, ?, ?, ?)")
-                .bind(profile_id).bind("مشاور پروفایل شما را به این حساب متصل کرد. برای دیدن آن /profile را بفرستید.")
+                .bind(profile_id).bind(locale.pick("Your matchmaker linked your profile to this chat. Send /profile to view it.", "مشاور پروفایل شما را به این حساب متصل کرد. برای دیدن آن /profile را بفرستید."))
                 .bind(&now).bind(&now).bind(&key).execute(&mut *tx).await.map_err(err)?;
+            sqlx::query("DELETE FROM mm_telegram_state WHERE chat_id = ?").bind(chat_id).execute(&mut *tx).await.map_err(err)?;
             ("linked", profile_id.to_owned())
         }
         "new" => ("approved_new", chat_id.to_string()),
@@ -591,7 +627,7 @@ pub(super) async fn onboarding_callback(pool: &SqlitePool, chat_id: i64, usernam
 }
 
 async fn create_consented_draft(pool: &SqlitePool, chat_id: i64, user_id: i64, username: Option<&str>) -> R {
-    let locale = Locale::Fa;
+    let locale = onboarding_locale(pool, chat_id, None).await?;
     let profile_id = uuid::Uuid::new_v4().to_string();
     MmRepository::insert_profile_with_status(pool, &Profile::new(&profile_id), "draft").await.map_err(err)?;
     if let Err(e) = repo::create_link(pool, &profile_id, chat_id, user_id, username, locale).await {

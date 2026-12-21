@@ -142,15 +142,39 @@ pub struct CallbackQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ButtonStyle {
+    Primary,
+    Success,
+    Danger,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineButton {
     pub text: String,
     pub callback_data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<ButtonStyle>,
 }
 
 pub type Keyboard = Vec<Vec<InlineButton>>;
 
 pub fn button(text: impl Into<String>, data: impl Into<String>) -> InlineButton {
-    InlineButton { text: text.into(), callback_data: data.into() }
+    let callback_data = data.into();
+    assert!((1..=64).contains(&callback_data.len()), "invalid Telegram callback byte length");
+    InlineButton { text: text.into(), callback_data, style: None }
+}
+
+pub fn primary(text: impl Into<String>, data: impl Into<String>) -> InlineButton {
+    InlineButton { style: Some(ButtonStyle::Primary), ..button(text, data) }
+}
+
+pub fn success(text: impl Into<String>, data: impl Into<String>) -> InlineButton {
+    InlineButton { style: Some(ButtonStyle::Success), ..button(text, data) }
+}
+
+pub fn danger(text: impl Into<String>, data: impl Into<String>) -> InlineButton {
+    InlineButton { style: Some(ButtonStyle::Danger), ..button(text, data) }
 }
 
 /// What the bot wants to do in response to an update. The caller performs these against the real API (or a test double).

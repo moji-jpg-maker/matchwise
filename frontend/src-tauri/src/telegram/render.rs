@@ -39,8 +39,8 @@ pub fn esc(s: &str) -> String {
 
 /// The one text shown when an update fails for a reason we cannot explain to the person. Persian-first, since both
 /// bots serve Persian speakers by default.
-pub fn photo_save_error() -> &'static str {
-    "این عکس ذخیره نشد؛ لطفاً دوباره بفرستید."
+pub fn photo_save_error(locale: Locale) -> &'static str {
+    locale.pick("Your photo wasn’t saved. Please send it again.", "این عکس ذخیره نشد؛ لطفاً دوباره بفرستید.")
 }
 
 pub fn generic_error(locale: Locale) -> String {
@@ -834,4 +834,31 @@ pub fn plain(html: &str) -> String {
         }
     }
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(super) enum StaleKind {
+    Button,
+    Question,
+    Introduction,
+    Questionnaire,
+    Chat,
+    Unauthorized,
+}
+
+pub(super) fn closed_introduction_status(loc: Locale, status: MatchStatus) -> String {
+    format!("{}: {}", loc.pick("Introduction status", "وضعیت معرفی"), status.label_for(loc))
+}
+
+pub(super) fn stale(kind: StaleKind, loc: Locale) -> (&'static str, &'static str, super::types::Keyboard) {
+    use super::types::button;
+    let (text, label, data) = match kind {
+        StaleKind::Button => (loc.pick("This button is no longer valid. Open the menu to continue.", "این دکمه دیگر معتبر نیست. برای ادامه منو را باز کنید."), loc.pick("Open menu", "باز کردن منو"), "home:menu"),
+        StaleKind::Question => (loc.pick("This question is no longer open. Continue editing to see the current question.", "این پرسش دیگر باز نیست. برای دیدن پرسش فعلی به ویرایش ادامه دهید."), loc.pick("Continue editing", "ادامه ویرایش"), "home:edit"),
+        StaleKind::Introduction => (loc.pick("This introduction is no longer available. Open your introductions to see what’s available.", "این معرفی دیگر در دسترس نیست. فهرست معرفی‌ها را باز کنید."), loc.pick("Open introductions", "باز کردن معرفی‌ها"), "home:matches"),
+        StaleKind::Questionnaire => (loc.pick("This questionnaire is no longer open. Open your questionnaires to see what’s available.", "این پرسشنامه دیگر باز نیست. فهرست پرسشنامه‌ها را باز کنید."), loc.pick("Open questionnaires", "باز کردن پرسشنامه‌ها"), "home:q"),
+        StaleKind::Chat => (loc.pick("This chat is no longer open. Open the menu to continue.", "این گفتگو دیگر باز نیست. برای ادامه منو را باز کنید."), loc.pick("Open menu", "باز کردن منو"), "home:menu"),
+        StaleKind::Unauthorized => (loc.pick("This button isn’t available to you. Open the menu to continue.", "این دکمه برای شما در دسترس نیست. برای ادامه منو را باز کنید."), loc.pick("Open menu", "باز کردن منو"), "home:menu"),
+    };
+    (loc.pick("Button unavailable", "دکمه در دسترس نیست"), text, vec![vec![button(label, data)]])
 }

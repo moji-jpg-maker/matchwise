@@ -387,7 +387,8 @@ async fn flush_onboarding_notices(pool: &SqlitePool, api: &dyn TelegramApi, stat
         if super::registration::is_blocked(pool, chat_id).await? {
             continue;
         }
-        let (status, delay, limited) = match api.send_message(chat_id, super::registration::identity_decision_text(&decision), None).await {
+        let locale = super::registration::onboarding_locale(pool, chat_id, None).await?;
+        let (status, delay, limited) = match api.send_message(chat_id, super::registration::identity_decision_text(&decision, locale), None).await {
             Ok(_) => { stats.sent += 1; ("sent", 0, false) }
             Err(TgError::Unauthorized) => return Err(TgError::Unauthorized.to_string()),
             Err(TgError::RateLimited { retry_after_secs }) => {
@@ -571,12 +572,12 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         if let Some(post) = &update.channel_post {
             // Only the staff bot can be an admin of an allowlisted channel; other bots ignore channel posts.
             if ctx.bot == repo::Bot::Staff {
-                crate::intake::live::handle_channel_post(pool, ctx, post).await
+                crate::intake::live::handle_channel_post(pool, ctx, post).await.map_err(super::user_error::UserError::from)
             } else {
                 Ok(vec![])
             }
         } else if ctx.bot == repo::Bot::Staff {
-            crate::staff::engine::handle_update(pool, &update, ctx).await
+            crate::staff::engine::handle_update(pool, &update, ctx).await.map_err(super::user_error::UserError::from)
         } else {
             match super::admin::intercept(pool, &update, ctx).await {
                 Some(replies) => Ok(replies),
@@ -587,10 +588,7 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     let handler = async {
         for delay in [200, 500, 1000] {
             match handler().await {
-                Err(error) if {
-                    let error = error.to_ascii_lowercase();
-                    error.contains("database is locked") || error.contains("busy")
-                } => tokio::time::sleep(Duration::from_millis(delay)).await,
+                Err(error) if error.retry_busy() => tokio::time::sleep(Duration::from_millis(delay)).await,
                 result => return result,
             }
         }
@@ -605,21 +603,26 @@ pub(super) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     };
     let replies = match handled {
         Ok(r) => r,
-        Err(e) => {
-            log::error!("Telegram update failed: {e}");
-            match chat {
-                Some(c) => vec![Reply::text(c, if photo {
-                    render::photo_save_error().to_string()
-                } else {
-                    let locale = error_locale(pool, ctx, c).await;
-                    if ctx.bot == repo::Bot::Candidate && e.starts_with(super::engine::SAVE_ERROR_PREFIX) {
-                        locale.pick("Not saved; please try again.", "ذخیره نشد؛ لطفاً دوباره تلاش کنید.").to_string()
-                    } else {
-                        render::generic_error(locale)
-                    }
-                })],
-                None => vec![],
+        Err(error) => {
+            let reference = super::user_error::reference_id(id);
+            log::error!("Telegram update failed (ref {reference}): {}", error.detail());
+            let mut replies = Vec::new();
+            if let Some(callback_id) = callback_id.as_ref() {
+                replies.push(Reply::AnswerCallback { id: callback_id.clone(), text: None });
             }
+            if let Some(chat_id) = chat {
+                let locale = error_locale(pool, ctx, chat_id).await;
+                let reply = if ctx.bot == repo::Bot::Staff {
+                    Reply::text(chat_id, render::generic_error(locale))
+                } else if photo {
+                    Reply::with_keyboard(chat_id, format!("{}\n{} {reference}", render::photo_save_error(locale), locale.pick("Ref", "کد پیگیری")),
+                        vec![vec![super::types::button(locale.pick("Open menu", "باز کردن منو"), "home:menu")]])
+                } else {
+                    error.reply(chat_id, locale, &reference, callback.as_ref().map(|(_, data)| data.as_str()))
+                };
+                replies.push(reply);
+            }
+            replies
         }
     };
     repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
@@ -668,8 +671,12 @@ pub(super) async fn clear_legacy_phone_keyboards(pool: &SqlitePool, api: &dyn Te
 async fn clear_legacy_phone_keyboard(pool: &SqlitePool, api: &dyn TelegramApi, chat_id: i64) -> Result<(), String> {
     let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mm_onboarding_sessions WHERE chat_id = ? AND state = 'contact' AND keyboard_cleared = 0)")
         .bind(chat_id).fetch_one(pool).await.map_err(err)?;
-    if pending && api.send_remove_keyboard(chat_id, "لطفاً شماره تلفن خود را تایپ کنید یا /menu را برای ادامه بفرستید.").await.is_ok() {
-        mark_phone_keyboard_cleared(pool, chat_id).await.map_err(err)?;
+    if pending {
+        let locale = super::registration::onboarding_locale(pool, chat_id, None).await?;
+        let text = locale.pick("Type your phone number, or send /menu to continue.", "لطفاً شماره تلفن خود را تایپ کنید یا /menu را برای ادامه بفرستید.");
+        if api.send_remove_keyboard(chat_id, text).await.is_ok() {
+            mark_phone_keyboard_cleared(pool, chat_id).await.map_err(err)?;
+        }
     }
     Ok(())
 }
@@ -768,6 +775,8 @@ async fn error_locale(pool: &SqlitePool, ctx: &Ctx, chat: i64) -> Locale {
         }
     } else if let Ok(Some(link)) = repo::link_by_chat(pool, chat).await {
         return link.locale;
+    } else if let Ok(locale) = super::registration::onboarding_locale(pool, chat, None).await {
+        return locale;
     }
     Locale::Fa
 }
@@ -791,7 +800,9 @@ async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, repl
                     log::debug!("could not edit the staff menu: {e}; sending a new one");
                     return match api.send_message(*chat_id, &text, Some(keyboard)).await {
                         Ok(new_id) => {
-                            let _ = crate::staff::state::set_menu_message(pool, *chat_id, new_id).await;
+                            if ctx.bot == repo::Bot::Staff {
+                                let _ = crate::staff::state::set_menu_message(pool, *chat_id, new_id).await;
+                            }
                             true
                         }
                         Err(e) => {
@@ -804,7 +815,9 @@ async fn deliver_reply_with_retry(pool: &SqlitePool, api: &dyn TelegramApi, repl
         } else {
             return match api.send_message(*chat_id, &text, Some(keyboard)).await {
                 Ok(id) => {
-                    let _ = crate::staff::state::set_menu_message(pool, *chat_id, id).await;
+                    if ctx.bot == repo::Bot::Staff {
+                        let _ = crate::staff::state::set_menu_message(pool, *chat_id, id).await;
+                    }
                     true
                 }
                 Err(e) => {

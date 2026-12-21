@@ -397,12 +397,14 @@ impl MatchRepo {
         Ok(())
     }
 
-    pub(crate) async fn record_one_response(pool: &SqlitePool, id: &str, side: &str, response: Interest) -> Result<(MatchStatus, MatchStatus), sqlx::Error> {
+    pub(crate) async fn record_one_response(pool: &SqlitePool, id: &str, side: &str, response: Interest, expected: Option<MatchStatus>) -> Result<(MatchStatus, MatchStatus), sqlx::Error> {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(&format!("SELECT {COLS} FROM mm_matches WHERE id=? AND org_id=?"))
             .bind(id).bind(ORG).fetch_one(&mut *tx).await?;
         let pair = row_to_match(&row)?;
-        if !matchmaking_core::can_record_responses(pair.status) { return Err(bad("Match status changed")); }
+        if expected.is_some_and(|status| status != pair.status) || !matchmaking_core::can_record_responses(pair.status) {
+            return Err(bad("Match status changed"));
+        }
         let (first, second) = match side {
             "a" => (response, pair.b_response),
             "b" => (pair.a_response, response),
