@@ -6,7 +6,7 @@
 //! `show_questionnaires`, the language picker, `set:n:*` and `forget:*`.
 
 use super::engine::{
-    done, greeting_name, language_keyboard, load_profile, show_matches, show_questionnaires, start_edit, stale_reply,
+    done, language_keyboard, load_profile, show_matches, show_questionnaires, start_edit, stale_reply,
 };
 use super::render;
 use super::repo::{self, Link};
@@ -82,14 +82,12 @@ fn home_keyboard(loc: Locale, introductions: usize, questionnaires: usize) -> Ke
 
 /// Open the home menu. `message_id` edits an existing menu in place; `None` sends a new one.
 pub async fn open(pool: &SqlitePool, link: &Link, message_id: Option<i64>) -> R {
-    let p = load_profile(pool, &link.profile_id).await?;
-    let name = greeting_name(&p.profile, link.locale);
     let (introductions, questionnaires) = super::engine::waiting_counts(pool, link).await?;
     let loc = link.locale;
     let count = |value: usize| matchmaking_core::localize_digits(loc, &value.to_string());
     let summary = format!("{}: {}\n{}: {}", loc.pick("Introductions to review", "معرفی‌های منتظر بررسی"), count(introductions),
         loc.pick("Questionnaires to complete", "پرسشنامه‌های ناتمام"), count(questionnaires));
-    Ok(vec![Reply::menu(link.chat_id, message_id, format!("{}\n\n{summary}", render::home_menu_text(loc, &name)), home_keyboard(loc, introductions, questionnaires))])
+    Ok(vec![Reply::menu(link.chat_id, message_id, format!("{}\n\n{summary}", render::home_menu_text(loc)), home_keyboard(loc, introductions, questionnaires))])
 }
 
 /// Turn the replies of an existing command screen into one in-place menu, adding a Back button.

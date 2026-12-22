@@ -146,7 +146,7 @@ async fn link(pool: &SqlitePool, profile: &str, chat: i64) {
 async fn unlinked_chats_get_nothing_and_groups_bots_are_ignored() {
     let pool = test_pool().await;
     make_profile(&pool, "p1", &[("full_name", txt("Sara Karimi"))]).await;
-    let start = say(&pool, 500, "/start").await;
+    let start = start_onboarding(&pool, 500).await;
     assert_eq!(challenge_nonce(&start).len(), 32);
     assert!(repo::link_by_chat(&pool, 500).await.unwrap().is_none());
     for t in ["/profile", "/matches", "hello", "/edit"] {
@@ -2631,6 +2631,11 @@ async fn start_registration(pool: &SqlitePool, chat: i64) -> String {
     profile_id
 }
 
+async fn start_onboarding(pool: &SqlitePool, chat: i64) -> Vec<Reply> {
+    say(pool, chat, "/start").await;
+    press(pool, chat, "lang:fa").await
+}
+
 /// The nonce carried by the "I am a person" button.
 fn challenge_nonce(replies: &[Reply]) -> String {
     first_keyboard(replies)
@@ -2784,13 +2789,13 @@ async fn registration_through_consent(pool: &SqlitePool, chat: i64) -> String {
 
 async fn registration_through_consent_in(pool: &SqlitePool, chat: i64, lang: &str) -> String {
     repo::set_meta(pool, "telegram_open_registration", "1").await.unwrap();
-    let start = say(pool, chat, "/start").await;
+    let start = start_onboarding(pool, chat).await;
     let nonce = challenge_nonce(&start);
     press(pool, chat, &format!("reg:human:{nonce}")).await;
     let consent = press(pool, chat, "reg:consent:y").await;
-    assert!(first_keyboard(&consent).unwrap().iter().flatten().any(|button| button.callback_data == "reg:phone:skip"));
+    assert!(first_keyboard(&consent).is_none());
     assert!(repo::link_by_chat(pool, chat).await.unwrap().is_none());
-    let registration = say(pool, chat, "ادامه بدون شماره").await;
+    let registration = say(pool, chat, "09351234567").await;
     let rendered = texts(&registration);
     let welcome = rendered.find("پاسخ به پرسش‌ها").expect("welcome offers the wizard");
     let template = rendered.find(&super::render::profile_template_text(Locale::Fa)).expect("welcome supplies the template");
@@ -2912,7 +2917,7 @@ async fn direct_reply_retry_is_deduplicated_for_the_original_chat() {
 async fn weak_or_ambiguous_identity_matches_go_to_review() {
     for (input, profile_count, already_linked, match_type) in [
         ("09121234567", 2, false, "Multiple matches"),
-        ("ادامه بدون شماره", 1, false, "Telegram username"),
+        ("09351234567", 1, false, "Telegram username"),
         ("Full name: Private Name\nDate of birth: 1992-07-19", 1, false, "Name and birth date"),
         ("09121234567", 1, true, "Phone and Telegram username"),
     ] {
@@ -2930,7 +2935,7 @@ async fn weak_or_ambiguous_identity_matches_go_to_review() {
         if already_linked {
             link(&pool, "existing", 200).await;
         }
-        let start = say(&pool, 100, "/start").await;
+        let start = start_onboarding(&pool, 100).await;
         press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
         press(&pool, 100, "reg:consent:y").await;
         let replies = texts(&say(&pool, 100, input).await);
@@ -2968,19 +2973,29 @@ async fn failed_candidate_write_is_reported_without_saving() {
 }
 
 #[tokio::test]
-async fn menu_resumes_phone_onboarding_and_registration() {
+async fn menu_resumes_phone_onboarding_and_pauses_registration_questions() {
     let pool = test_pool().await;
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let start = say(&pool, 100, "/menu").await;
+    let start = start_onboarding(&pool, 100).await;
     press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
-    press(&pool, 100, "reg:consent:y").await;
-    assert!(first_keyboard(&say(&pool, 100, "/menu").await).unwrap().iter().flatten().any(|button| button.callback_data == "reg:phone:skip"));
-    press(&pool, 100, "reg:phone:skip").await;
+    let phone_prompt = press(&pool, 100, "reg:consent:y").await;
+    assert_eq!(texts(&say(&pool, 100, "/menu").await), texts(&phone_prompt));
+    let question = say(&pool, 100, "09351234567").await;
     let before = repo::get_state(&pool, 100).await.unwrap().unwrap();
-    say(&pool, 100, "/menu").await;
+    let menu = texts(&say(&pool, 100, "/menu").await);
+    assert!(menu.starts_with("<b>منو</b>"), "{menu}");
+    assert!(!menu.contains('؟') && !menu.contains("پیش‌نویس"), "{menu}");
     let after = repo::get_state(&pool, 100).await.unwrap().unwrap();
-    assert_eq!(before["current"], after["current"]);
+    assert_eq!(after["paused"], true);
+    assert_ne!(before["rev"], after["rev"]);
     assert_eq!(before["queue"], after["queue"]);
+    let resumed = say(&pool, 100, "/start").await;
+    assert!(texts(&question).ends_with(&texts(&resumed)), "{}", texts(&resumed));
+    let pause = first_keyboard(&resumed).unwrap().into_iter().flatten()
+        .find(|button| button.text == "توقف موقت").unwrap();
+    assert!(texts(&press(&pool, 100, &pause.callback_data).await)
+        .contains("پیش‌نویس شما ذخیره شد. برای ادامه این دستور را بفرستید:\n/start"));
+    assert_eq!(texts(&say(&pool, 100, "/menu").await), menu);
 }
 
 #[tokio::test]
@@ -3012,7 +3027,7 @@ async fn onboarding_checks_phone_and_private_answers_before_linking() {
             ("birth_city", txt("تهران")),
             ("siblings_count", Value::Num(2.0)),
         ]).await;
-        let start = say(&pool, chat, "/start").await;
+        let start = start_onboarding(&pool, chat).await;
         press(&pool, chat, &format!("reg:human:{}", challenge_nonce(&start))).await;
         press(&pool, chat, "reg:consent:y").await;
         let challenge = texts(&say(&pool, chat, "۰۹۱۲۱۲۳۴۵۶۷").await);
@@ -3041,12 +3056,12 @@ async fn onboarding_relinks_a_verified_account_without_creating_a_profile() {
     make_profile(&pool, "existing", &[]).await;
     link(&pool, "existing", 100).await;
     repo::delete_link(&pool, "existing").await.unwrap();
-    let start = say(&pool, 100, "/start").await;
+    let start = start_onboarding(&pool, 100).await;
     assert!(repo::link_by_chat(&pool, 100).await.unwrap().is_none());
     press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
     let consent = press(&pool, 100, "reg:consent:y").await;
-    assert!(first_keyboard(&consent).unwrap().iter().flatten().any(|button| button.callback_data == "reg:phone:skip"));
-    say(&pool, 100, "ادامه بدون شماره").await;
+    assert!(first_keyboard(&consent).is_none());
+    say(&pool, 100, "09351234567").await;
     let attached = repo::link_by_chat(&pool, 100).await.unwrap().unwrap();
     assert_eq!(attached.profile_id, "existing");
     assert!(attached.consented);
@@ -3061,10 +3076,10 @@ async fn registration_state(pool: &SqlitePool, chat: i64) -> String {
 #[tokio::test]
 async fn registration_is_off_until_the_operator_opens_it() {
     let pool = test_pool().await;
-    let start = say(&pool, 100, "/start").await;
+    let start = start_onboarding(&pool, 100).await;
     press(&pool, 100, &format!("reg:human:{}", challenge_nonce(&start))).await;
     press(&pool, 100, "reg:consent:y").await;
-    let replies = say(&pool, 100, "ادامه بدون شماره").await;
+    let replies = say(&pool, 100, "09351234567").await;
     assert_eq!(texts(&replies), super::render::unlinked_text(matchmaking_core::Locale::Fa));
     let registrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mm_registrations").fetch_one(&pool).await.unwrap();
     assert_eq!(registrations, 0);
@@ -3527,11 +3542,11 @@ async fn persian_wizard_shows_persian_option_labels_without_a_step_header() {
 async fn consent_sends_the_welcome_separately_then_the_first_question() {
     let pool = test_pool().await;
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let r = say(&pool, 100, "/start").await;
+    let r = start_onboarding(&pool, 100).await;
     let nonce = challenge_nonce(&r);
     press(&pool, 100, &format!("reg:human:{nonce}")).await;
     press(&pool, 100, "reg:consent:y").await;
-    let r = say(&pool, 100, "ادامه بدون شماره").await;
+    let r = say(&pool, 100, "09351234567").await;
     let sends: Vec<&str> = r
         .iter()
         .filter_map(|x| match x {
@@ -3557,7 +3572,7 @@ async fn consent_sends_the_welcome_separately_then_the_first_question() {
 async fn the_registration_challenge_uses_the_new_wording() {
     let pool = test_pool().await;
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let r = say(&pool, 100, "/start").await;
+    let r = start_onboarding(&pool, 100).await;
     let sends: Vec<&str> = r
         .iter()
         .filter_map(|x| match x {
@@ -3573,7 +3588,7 @@ async fn the_registration_challenge_uses_the_new_wording() {
 async fn the_consent_notice_uses_the_new_wording() {
     let pool = test_pool().await;
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let r = say(&pool, 100, "/start").await;
+    let r = start_onboarding(&pool, 100).await;
     let nonce = challenge_nonce(&r);
     let r = press(&pool, 100, &format!("reg:human:{nonce}")).await;
     let text = texts(&r);
@@ -3639,11 +3654,11 @@ async fn a_question_shows_only_its_label_and_navigation() {
 async fn sensitive_fields_show_no_note_and_the_phone_step_is_typed() {
     let pool = test_pool().await;
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let r = say(&pool, 100, "/start").await;
+    let r = start_onboarding(&pool, 100).await;
     let nonce = challenge_nonce(&r);
     press(&pool, 100, &format!("reg:human:{nonce}")).await;
     press(&pool, 100, "reg:consent:y").await;
-    let r = say(&pool, 100, "ادامه بدون شماره").await;
+    let r = say(&pool, 100, "09351234567").await;
     assert!(!texts(&r).contains("فقط مشاورتان"), "the name question has no sensitive note: {}", texts(&r));
 
     answer(&pool, 100, "full_name", txt("Sara Karimi")).await;
@@ -3703,7 +3718,7 @@ async fn exit_on_a_free_text_question_pauses_and_start_resumes_there() {
         .clone();
     let r = press(&pool, 100, &exit).await;
     assert!(texts(&r).contains("Your draft is saved. Send /start to continue."), "{}", texts(&r));
-    assert!(texts(&r).contains("What would you like to do?"), "the home menu follows: {}", texts(&r));
+    assert!(texts(&r).contains("<b>Menu</b>"), "the home menu follows: {}", texts(&r));
     assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["paused"], true);
     assert_eq!(registration_state(&pool, 100).await, "collecting", "the registration stays open");
     let stored = MmRepository::get_profile(&pool, &profile).await.unwrap().unwrap();
@@ -3730,7 +3745,7 @@ async fn exit_in_the_edit_flow_preserves_the_question_without_saving() {
         .clone();
     let r = press(&pool, 100, &exit).await;
     assert!(texts(&r).contains("Your draft is saved. Send /start to continue."), "{}", texts(&r));
-    assert!(texts(&r).contains("What would you like to do?"), "the home menu follows: {}", texts(&r));
+    assert!(texts(&r).contains("<b>Menu</b>"), "the home menu follows: {}", texts(&r));
     assert_eq!(repo::get_state(&pool, 100).await.unwrap().unwrap()["paused"], true);
     assert!(texts(&say(&pool, 100, "/edit").await).contains("Question 1 of"));
     let p = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
@@ -4092,7 +4107,7 @@ async fn a_pasted_template_on_an_active_profile_shows_the_summary_and_home() {
     let text = texts(&r);
     assert!(text.contains("Profile received"), "{text}");
     assert!(text.contains("Your profile"), "the profile summary follows: {text}");
-    assert!(text.contains("What would you like to do?"), "the home menu follows: {text}");
+    assert!(text.contains("<b>Menu</b>"), "the home menu follows: {text}");
     let stored = MmRepository::get_profile(&pool, "p1").await.unwrap().unwrap();
     assert_eq!(stored.profile.get("full_name"), Some(&txt("مهسا قویمی")));
 }
@@ -4282,11 +4297,11 @@ async fn typed_phone_stores_e164_and_username_is_prefilled_or_asked() {
     // A chat with no Telegram username is asked for it.
     let pool2 = test_pool().await;
     repo::set_meta(&pool2, "telegram_open_registration", "1").await.unwrap();
-    let r = handle_update(&pool2, msg_no_username(300, "/start")).await.unwrap();
+    let r = start_onboarding(&pool2, 300).await;
     let nonce = challenge_nonce(&r);
     press(&pool2, 300, &format!("reg:human:{nonce}")).await;
     press(&pool2, 300, "reg:consent:y").await;
-    handle_update(&pool2, msg_no_username(300, "ادامه بدون شماره")).await.unwrap();
+    handle_update(&pool2, msg_no_username(300, "09351234567")).await.unwrap();
     let st = repo::get_state(&pool2, 300).await.unwrap().unwrap();
     let section0: Vec<String> = st["sections"][0].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     assert!(section0.iter().any(|k| k == "telegram_username"), "an absent username is asked: {section0:?}");
@@ -4486,19 +4501,14 @@ async fn every_wizard_message_is_persian() {
     let pool = test_pool().await;
     let mut seen = String::new();
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let mut r = say(&pool, 100, "/start").await;
-    if let Some(Reply::Send { keyboard: Some(keyboard), .. }) = r.first_mut() {
-        for row in keyboard {
-            row.retain(|button| !(button.callback_data == "lang:en" && button.text == "English"));
-        }
-    }
+    let r = start_onboarding(&pool, 100).await;
     collect_visible(&r, &mut seen);
     let nonce = challenge_nonce(&r);
     let r = press(&pool, 100, &format!("reg:human:{nonce}")).await;
     collect_visible(&r, &mut seen);
     let r = press(&pool, 100, "reg:consent:y").await;
     collect_visible(&r, &mut seen);
-    let r = say(&pool, 100, "ادامه بدون شماره").await;
+    let r = say(&pool, 100, "09351234567").await;
     collect_visible(&r, &mut seen);
 
     let answers = [
@@ -4858,21 +4868,45 @@ struct CaretApi {
 }
 
 #[tokio::test]
-async fn phase_one_onboarding_honors_hint_and_keeps_the_chosen_language() {
+async fn onboarding_asks_for_language_first_and_requires_a_valid_phone() {
     let pool = test_pool().await;
     repo::set_meta(&pool, "telegram_open_registration", "1").await.unwrap();
-    let start = handle_update(&pool, msg_in(100, "/start", "en-US")).await.unwrap();
-    let challenge = challenge_nonce(&start);
-    assert!(!has_persian(&texts(&start)));
-    let next = press(&pool, 100, &format!("reg:human:{challenge}")).await;
-    assert!(texts(&next).contains("Do you agree"));
-    let next = press(&pool, 100, "reg:consent:y").await;
-    assert!(texts(&next).contains("enter your phone number"));
-    press(&pool, 100, "lang:fa").await;
-    let next = handle_update(&pool, msg_in(100, "/menu", "en")).await.unwrap();
-    assert!(has_persian(&texts(&next)));
-    press(&pool, 100, "reg:phone:skip").await;
-    assert_eq!(repo::link_by_chat(&pool, 100).await.unwrap().unwrap().locale, Locale::Fa);
+    for (chat, language, step, phone, yes, no) in [
+        (100, "en", "Step 1 of 3", "Enter your mobile number, for example 09121234567.", "I agree", "No, thanks."),
+        (200, "fa", "مرحله ۱ از ۳", "شماره تلفن همراه خود را وارد کنید (مثلاً ۰۹۱۲۱۲۳۴۵۶۷).", "موافقم", "نه، ممنون."),
+    ] {
+        let start = handle_update(&pool, msg_in(chat, "/start", "en-US")).await.unwrap();
+        assert_eq!(texts(&start), super::render::language_prompt_text());
+        assert_eq!(first_keyboard(&start).unwrap().iter().flatten().map(|button| button.callback_data.as_str()).collect::<Vec<_>>(), ["lang:en", "lang:fa"]);
+        let challenge = press(&pool, chat, &format!("lang:{language}")).await;
+        assert!(texts(&challenge).contains(step), "{}", texts(&challenge));
+        assert_eq!(first_keyboard(&challenge).unwrap().iter().flatten().count(), 1);
+        let consent = press(&pool, chat, &format!("reg:human:{}", challenge_nonce(&challenge))).await;
+        assert_eq!(first_keyboard(&consent).unwrap().iter().flatten().map(|button| button.text.as_str()).collect::<Vec<_>>(), [yes, no]);
+        let prompt = press(&pool, chat, "reg:consent:y").await;
+        assert!(first_keyboard(&prompt).is_none());
+        assert!(texts(&prompt).contains(phone));
+        let locale = Locale::parse(language).unwrap();
+        let (toast, message, _) = super::render::stale(super::render::StaleKind::Unlinked, locale);
+        assert_eq!(texts(&press(&pool, chat, "reg:phone:skip").await), format!("{toast}\n{message}"));
+        for invalid in ["ادامه بدون شماره", "123"] {
+            let retry = say(&pool, chat, invalid).await;
+            assert!(first_keyboard(&retry).is_none());
+            assert!(texts(&retry).contains(&super::render::phone_invalid_text(locale)));
+            assert!(texts(&retry).ends_with(&texts(&prompt)));
+            assert!(repo::link_by_chat(&pool, chat).await.unwrap().is_none());
+        }
+        say(&pool, chat, "09351234567").await;
+        assert_eq!(repo::link_by_chat(&pool, chat).await.unwrap().unwrap().locale, locale);
+
+        let invited_chat = chat + 1;
+        make_profile(&pool, language, &[]).await;
+        let invite = repo::create_invite(&pool, language).await.unwrap();
+        let consent = handle_update(&pool, msg_in(invited_chat, &format!("/start {}", invite.code), language)).await.unwrap();
+        assert_eq!(first_keyboard(&consent).unwrap().iter().flatten()
+            .map(|button| (button.text.as_str(), button.callback_data.as_str())).collect::<Vec<_>>(),
+            [(yes, "consent:y"), (no, "consent:n")]);
+    }
 }
 
 #[tokio::test]

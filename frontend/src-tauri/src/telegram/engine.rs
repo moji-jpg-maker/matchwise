@@ -201,9 +201,6 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
         return Ok(vec![]);
     }
     if existing.is_none() {
-        if msg.text.as_deref() == Some("ادامه بدون شماره") {
-            return super::registration::onboarding_phone(pool, chat_id, from.username.as_deref(), None).await;
-        }
         if let Some(text) = msg.text.as_deref().filter(|text| parse_command(text).is_none()) {
             if let Some(replies) = super::registration::onboarding_answer(pool, chat_id, from.username.as_deref(), text).await? {
                 return Ok(replies);
@@ -377,7 +374,7 @@ fn consent_prompt(chat_id: i64, loc: Locale) -> Reply {
     Reply::with_keyboard(
         chat_id,
         render::consent_text(loc),
-        vec![vec![button(loc.pick("Agree and continue", "پذیرش و ادامه"), "consent:y"), button(loc.pick("Decline consent", "رد رضایت"), "consent:n")]],
+        vec![vec![button(loc.pick("I agree", "موافقم"), "consent:y"), button(loc.pick("No, thanks.", "نه، ممنون."), "consent:n")]],
     )
 }
 
@@ -507,9 +504,11 @@ async fn linked(pool: &SqlitePool, link: &Link, text: &str) -> R {
     }
     if let Some((cmd, arg)) = parse_command(text) {
         // `/start` mid-registration must not wipe the wizard: it resumes it instead.
-        let resuming = matches!(cmd.as_str(), "start" | "menu") && super::registration::active(pool, chat_id).await.map_err(err)?;
+        let state = repo::get_state(pool, chat_id).await.map_err(err)?;
+        let resuming = matches!(cmd.as_str(), "start" | "menu") && super::registration::active(pool, chat_id).await.map_err(err)?
+            || cmd == "menu" && state.as_ref().is_some_and(super::registration::is_wizard);
         if !matches!(cmd.as_str(), "cancel" | "template" | "edit") && !resuming
-            && !repo::get_state(pool, chat_id).await.map_err(err)?.is_some_and(|state| state["paused"] == true) {
+            && !state.is_some_and(|state| state["paused"] == true) {
             repo::clear_state(pool, chat_id).await.map_err(err)?;
         }
         return command(pool, link, &cmd, &arg).await;
@@ -567,8 +566,14 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
             }
             Ok(replies)
         }
-        "menu" if super::registration::active(pool, chat_id).await.map_err(err)? => super::registration::resume(pool, link).await,
-        "menu" => super::home::open(pool, link, None).await,
+        "menu" => {
+            if let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)?.filter(super::registration::is_wizard) {
+                super::registration::pause_wizard(pool, chat_id, state).await?;
+            } else if super::registration::active(pool, chat_id).await.map_err(err)? {
+                return super::registration::resume(pool, link).await;
+            }
+            super::home::open(pool, link, None).await
+        }
         "inbox" => super::home::inbox(pool, link, None).await,
         "chats" => super::chat_targets::picker(pool, link, loc.pick("Chats", "گفتگوها")).await,
         "template" => Ok(vec![Reply::with_keyboard(chat_id, render::profile_template_text(loc), vec![super::home::navigation(loc, "home:profile")])]),
@@ -1999,12 +2004,10 @@ async fn edit_callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, 
     }
 
     if rest == "exit" {
-        let Some(mut state) = repo::get_state(pool, chat_id).await.map_err(err)? else {
+        let Some(state) = repo::get_state(pool, chat_id).await.map_err(err)? else {
             return Ok(stale_reply(chat_id, message_id, cb_id, render::StaleKind::Question, loc));
         };
-        state["paused"] = json!(true);
-        state["rev"] = json!(uuid::Uuid::new_v4().simple().to_string());
-        repo::set_state(pool, chat_id, &state).await.map_err(err)?;
+        super::registration::pause_wizard(pool, chat_id, state).await?;
         out.push(Reply::text(chat_id, render::wizard_paused_text(loc)));
         out.extend(super::home::open(pool, link, None).await?);
         return Ok(out);

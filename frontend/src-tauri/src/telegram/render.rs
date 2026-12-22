@@ -171,7 +171,7 @@ pub fn wizard_paused_text(locale: Locale) -> String {
     locale
         .pick(
             "Your draft is saved. Send /start to continue.",
-            "پیش‌نویس شما ذخیره شد. برای ادامه: /start",
+            "پیش‌نویس شما ذخیره شد. برای ادامه این دستور را بفرستید:\n/start",
         )
         .to_string()
 }
@@ -421,11 +421,8 @@ pub fn claim_review_text(locale: Locale, profile: &Profile, registry: &FieldRegi
 
 // ------------------------------------------------------------------ candidate home menu
 
-pub fn home_menu_text(locale: Locale, name: &str) -> String {
-    match locale {
-        Locale::En => format!("<b>Menu</b>\nHello, {}. What would you like to do?", esc(name)),
-        Locale::Fa => format!("<b>منو</b>\nسلام {}. چه کاری می‌خواهید انجام دهید؟", user_text(locale, name)),
-    }
+pub fn home_menu_text(locale: Locale) -> &'static str {
+    locale.pick("<b>Menu</b>", "<b>منو</b>")
 }
 
 pub fn home_profile_text(locale: Locale) -> String {

@@ -610,10 +610,14 @@ fn registration_answers(gender: &str) -> Vec<(&'static str, Value)> {
 /// Drive one chat through the whole wizard on the fake bot.
 async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
     wait_update(pool, bot.enqueue(chat, "/start", None)).await;
+    let message = bot.button(chat, "lang:en").await;
+    wait_update(pool, bot.enqueue(chat, "", Some((message, "lang:en")))).await;
     let (message, challenge) = bot.button_prefix(chat, "reg:human:").await;
     wait_update(pool, bot.enqueue(chat, "", Some((message, &challenge)))).await;
     let message = bot.button(chat, "reg:consent:y").await;
     wait_update(pool, bot.enqueue(chat, "", Some((message, "reg:consent:y")))).await;
+    let phone = format!("09123456{chat:03}");
+    wait_update(pool, bot.enqueue(chat, &phone, None)).await;
 
     // A photo is required for completion; give the draft one directly.
     let profile_id: String = sqlx::query_scalar("SELECT profile_id FROM mm_registrations WHERE chat_id = ?").bind(chat).fetch_one(pool).await.unwrap();
@@ -625,7 +629,7 @@ async fn register_chat(bot: &Bot, pool: &SqlitePool, chat: i64) -> String {
         // Each test chat needs its own phone: a shared one would raise the phone-duplicate flag, and the engine
         // never pairs two flagged profiles, so the scripted match would never be created.
         let value = if key == "phone" {
-            Value::Text(format!("09123456{chat:03}"))
+            Value::Text(phone.clone())
         } else {
             value
         };
