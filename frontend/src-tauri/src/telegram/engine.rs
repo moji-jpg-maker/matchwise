@@ -127,6 +127,29 @@ async fn handle_message(pool: &SqlitePool, msg: Message) -> R {
     let existing = repo::link_by_chat(pool, chat_id).await.map_err(err)?;
     let loc = existing.as_ref().map_or_else(|| Locale::parse_or_default(from.language_code.as_deref().unwrap_or("")), |link| link.locale);
     let link = existing.as_ref().filter(|link| link.consented);
+    if existing.is_some() && super::registration::is_blocked(pool, chat_id).await.map_err(err)? {
+        return Ok(vec![Reply::remove_keyboard(chat_id, loc.pick("This bot is unavailable for this chat.", "این ربات برای این گفتگو در دسترس نیست."))]);
+    }
+    if let (Some(link), Some(entry)) = (link, msg.text.as_deref().and_then(|text| super::bottom_menu::find(super::bottom_menu::CANDIDATE, text))) {
+        let state = repo::get_state(pool, chat_id).await.map_err(err)?;
+        if let Some(legacy) = state.as_ref().filter(|state| state["flow"] == "match_chat") {
+            super::chat_targets::migrate(pool, link, legacy).await?;
+        }
+        let switched = super::chat_targets::cancel(pool, chat_id).await?;
+        crate::runtime::metrics::inc_telegram_menu_tap("candidate", switched);
+        if !super::registration::active(pool, chat_id).await.map_err(err)?
+            && !state.is_some_and(|state| state["paused"] == true || state["flow"] == "template_ai") {
+            repo::clear_state(pool, chat_id).await.map_err(err)?;
+        }
+        let mut replies = command(pool, link, entry.command, "").await?;
+        super::bottom_menu::remove_back(&mut replies);
+        if switched {
+            if let Some(Reply::Send { text, .. } | Reply::Menu { text, .. }) = replies.first_mut() {
+                text.insert_str(0, loc.pick("You’re now chatting with your matchmaker.\n\n", "اکنون با مشاورتان گفتگو می‌کنید.\n\n"));
+            }
+        }
+        return Ok(replies);
+    }
     if msg.contact.is_some() {
         let mut replies = vec![Reply::remove_keyboard(chat_id, loc.pick(
             "Please type your phone number instead of sharing a contact.",
@@ -547,6 +570,7 @@ async fn command(pool: &SqlitePool, link: &Link, cmd: &str, arg: &str) -> R {
         "menu" if super::registration::active(pool, chat_id).await.map_err(err)? => super::registration::resume(pool, link).await,
         "menu" => super::home::open(pool, link, None).await,
         "inbox" => super::home::inbox(pool, link, None).await,
+        "chats" => super::chat_targets::picker(pool, link, loc.pick("Chats", "گفتگوها")).await,
         "template" => Ok(vec![Reply::with_keyboard(chat_id, render::profile_template_text(loc), vec![super::home::navigation(loc, "home:profile")])]),
         "help" => Ok(vec![Reply::with_keyboard(chat_id, render::help_text(loc), vec![super::home::back_row(loc)])]),
         "language" => Ok(vec![super::home::settings_detail(link, None, "lang")]),
@@ -1585,6 +1609,9 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
         None => super::registration::onboarding_locale(pool, chat_id, cb.from.language_code.as_deref()).await?,
     };
     let stale = |kind| stale_reply(chat_id, message_id, &cb.id, kind, guessed);
+    if link.is_some() && super::registration::is_blocked(pool, chat_id).await? {
+        return Ok(vec![done(&cb.id), Reply::remove_keyboard(chat_id, guessed.pick("This bot is unavailable for this chat.", "این ربات برای این گفتگو در دسترس نیست."))]);
+    }
     let Some(action) = cb.data.as_deref().and_then(Callback::parse) else {
         return Ok(stale(if link.is_some() { render::StaleKind::Button } else { render::StaleKind::Unlinked }));
     };
@@ -1673,7 +1700,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             }
         } else {
             repo::delete_link(pool, &link.profile_id).await.map_err(err)?;
-            out.push(Reply::text(chat_id, render::consent_declined_text(loc)));
+            out.push(Reply::remove_keyboard(chat_id, render::consent_declined_text(loc)));
         }
         return Ok(out);
     }
@@ -1882,7 +1909,7 @@ async fn handle_callback(pool: &SqlitePool, cb: CallbackQuery, store: Option<&cr
             if rest == "y" {
                 repo::delete_link(pool, &link.profile_id).await.map_err(err)?;
                 MmRepository::audit(pool, "telegram_unlink", "profile", &link.profile_id, None).await;
-                out.push(Reply::text(chat_id, loc.pick("This chat is disconnected. Your matchmaker can send a new invitation if you want to reconnect.", "انجام شد. این گفتگو دیگر وصل نیست. اگر خواستید دوباره وصل شوید، مشاورتان می‌تواند دعوت‌نامه جدیدی بفرستد.")));
+                out.push(Reply::remove_keyboard(chat_id, loc.pick("This chat is disconnected. Your matchmaker can send a new invitation if you want to reconnect.", "انجام شد. این گفتگو دیگر وصل نیست. اگر خواستید دوباره وصل شوید، مشاورتان می‌تواند دعوت‌نامه جدیدی بفرستد.")));
             } else {
                 out.push(super::home::settings(&link, message_id));
             }

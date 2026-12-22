@@ -180,6 +180,7 @@ pub fn danger(text: impl Into<String>, data: impl Into<String>) -> InlineButton 
 /// What the bot wants to do in response to an update. The caller performs these against the real API (or a test double).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
+    ReplyKeyboard { chat_id: i64, text: String, markup: ReplyKeyboardMarkup },
     RelayMedia { chat_id: i64, sender: super::repo::Link, match_id: String, voice: bool, file_id: String, caption: String, keyboard: Keyboard },
     RelayText { chat_id: i64, sender: super::repo::Link, match_id: String, text: String, keyboard: Keyboard },
     Send { chat_id: i64, text: String, keyboard: Option<Keyboard> },
@@ -216,6 +217,25 @@ pub enum Reply {
     CandidateJobStatus { chat_id: i64, job_id: i64, text: String },
     /// A short-lived message (a revealed value) the worker records and a sweeper deletes after the delay.
     Ephemeral { chat_id: i64, text: String, delete_after_secs: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReplyButton {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_custom_emoji_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReplyKeyboardMarkup {
+    pub keyboard: Vec<Vec<ReplyButton>>,
+    pub is_persistent: bool,
+    pub resize_keyboard: bool,
+    pub one_time_keyboard: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_field_placeholder: Option<String>,
 }
 
 impl Reply {

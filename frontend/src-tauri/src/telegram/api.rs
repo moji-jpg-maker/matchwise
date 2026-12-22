@@ -59,6 +59,9 @@ pub trait TelegramApi: Send + Sync {
     async fn get_me(&self) -> Result<BotInfo, TgError>;
     async fn get_updates(&self, offset: i64, timeout_secs: u32) -> Result<Vec<Update>, TgError>;
     async fn send_message(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>) -> Result<i64, TgError>;
+    async fn send_reply_keyboard(&self, chat_id: i64, html: &str, _markup: &super::types::ReplyKeyboardMarkup) -> Result<i64, TgError> {
+        self.send_message(chat_id, html, None).await
+    }
     async fn send_reply(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>, _reply_to: i64) -> Result<i64, TgError> {
         self.send_message(chat_id, html, keyboard).await
     }
@@ -129,16 +132,10 @@ pub trait TelegramApi: Send + Sync {
 }
 
 /// Perform one reply. Errors for purely cosmetic actions (a toast, button clean-up) are ignored by the caller.
-pub(super) fn candidate_commands(loc: matchmaking_core::Locale) -> [(&'static str, &'static str); 7] {
-    [
-        ("menu", loc.pick("Open the menu", "باز کردن منو")),
-        ("profile", loc.pick("View your profile", "دیدن پروفایل")),
-        ("introductions", loc.pick("View your introductions", "دیدن معرفی‌ها")),
-        ("chats", loc.pick("Open chats", "باز کردن گفتگوها")),
-        ("questionnaires", loc.pick("Open questionnaires", "باز کردن پرسشنامه‌ها")),
-        ("settings", loc.pick("Open settings", "باز کردن تنظیمات")),
-        ("help", loc.pick("Get help", "دریافت راهنما")),
-    ]
+pub(super) fn candidate_commands(loc: matchmaking_core::Locale) -> Vec<(&'static str, &'static str)> {
+    let mut commands = super::bottom_menu::commands(loc, super::bottom_menu::CANDIDATE);
+    commands.push(("help", loc.pick("Get help", "دریافت راهنما")));
+    commands
 }
 
 pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError> {
@@ -148,6 +145,7 @@ pub async fn perform(api: &dyn TelegramApi, reply: &Reply) -> Result<(), TgError
             api.send_message(*chat_id, &fit_html(text, super::render::MAX_MESSAGE_CHARS), keyboard.as_ref()).await.map(|_| ())
         }
         Reply::RemoveKeyboard { chat_id, text } => api.send_remove_keyboard(*chat_id, text).await.map(|_| ()),
+        Reply::ReplyKeyboard { chat_id, text, markup } => api.send_reply_keyboard(*chat_id, text, markup).await.map(|_| ()),
         Reply::AnswerCallback { id, text } => api.answer_callback(id, text.as_deref()).await,
         Reply::EditMarkup { chat_id, message_id, keyboard } => api.edit_markup(*chat_id, *message_id, keyboard.as_ref()).await,
         Reply::Edit { chat_id, message_id, text, keyboard } => {
@@ -319,6 +317,13 @@ impl TelegramApi for HttpTelegramApi {
         }
         let r = self.call("sendMessage", body).await?;
         Ok(r.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn send_reply_keyboard(&self, chat_id: i64, html: &str, markup: &super::types::ReplyKeyboardMarkup) -> Result<i64, TgError> {
+        let result = self.call("sendMessage", json!({
+            "chat_id": chat_id, "text": html, "parse_mode": "HTML", "reply_markup": markup
+        })).await?;
+        Ok(result["message_id"].as_i64().unwrap_or(0))
     }
 
     async fn send_reply(&self, chat_id: i64, html: &str, keyboard: Option<&Keyboard>, reply_to: i64) -> Result<i64, TgError> {

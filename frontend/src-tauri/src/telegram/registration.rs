@@ -826,7 +826,7 @@ pub async fn callback(pool: &SqlitePool, link: &Link, cb_id: &str, rest: &str, m
                 }
                 discard(pool, &reg.profile_id).await?;
                 out.push(Reply::AnswerCallback { id: cb_id.to_string(), text: None });
-                out.push(Reply::text(chat_id, render::consent_declined_text(loc)));
+                out.push(Reply::remove_keyboard(chat_id, render::consent_declined_text(loc)));
                 return Ok(());
             }
             "likehome" => {

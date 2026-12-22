@@ -118,6 +118,17 @@ pub fn inc_telegram_repeat_press(bot: &str) {
     inc("matchwise_telegram_repeat_presses_total", &[("bot", bot)]);
 }
 
+pub fn inc_telegram_menu_tap(bot: &str, blocked_relay: bool) {
+    inc("matchwise_telegram_bottom_menu_taps_total", &[("bot", bot)]);
+    if blocked_relay {
+        inc("matchwise_telegram_menu_relay_blocks_total", &[("bot", bot)]);
+    }
+}
+
+pub fn inc_telegram_menu_icon_fallback(bot: &str) {
+    inc("matchwise_telegram_menu_icon_fallbacks_total", &[("bot", bot)]);
+}
+
 pub fn inc_telegram_person_update(bot: &str) {
     inc("matchwise_telegram_person_updates_total", &[("bot", bot)]);
 }

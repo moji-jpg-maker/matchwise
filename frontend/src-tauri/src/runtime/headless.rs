@@ -395,7 +395,7 @@ pub async fn reload_config(
     }
     if let (Some(staff), Some(members)) = (staff, staff_members) {
         staff.replace_members(members);
-        crate::staff::engine::push_scoped_commands(staff).await;
+        crate::staff::engine::push_scoped_commands(pool, staff).await;
     }
     // An intake change restarts the worker in place, so turning intake on or off no longer needs a service restart.
     if intake_changed {
@@ -734,7 +734,7 @@ async fn daemon(options: Options) -> i32 {
 
     let mut staff_supervisor = None;
     if let Some((staff_api, runtime)) = &staff {
-        crate::staff::engine::push_scoped_commands(runtime).await;
+        crate::staff::engine::push_scoped_commands(&pool, runtime).await;
         let sup = Supervisor::spawn(
             pool.clone(),
             staff_api.clone(),

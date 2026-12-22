@@ -802,6 +802,7 @@ pub fn run() {
             mm::autonomy_commands::agent_undo,
             mm::match_commands::agent_undo_transition,
             telegram::commands::tg_get_status,
+            telegram::commands::tg_menu_icons,
             telegram::commands::tg_save_token,
             telegram::commands::tg_clear_token,
             telegram::commands::tg_start,

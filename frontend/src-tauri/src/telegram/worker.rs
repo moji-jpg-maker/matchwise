@@ -607,7 +607,8 @@ pub(crate) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
         }
         _ => (handler.await, false),
     };
-    let language_change = if ctx.bot == repo::Bot::Candidate && handled.is_ok() {
+    let successful_handler = handled.is_ok();
+    let language_change = if ctx.bot == repo::Bot::Candidate && successful_handler {
         update.callback_query.as_ref().and_then(|query| {
             let chat_id = query.from.id;
             if query.from.is_bot || query.message.as_ref().is_some_and(|message| message.chat.kind != "private" || message.chat.id != chat_id) {
@@ -653,12 +654,14 @@ pub(crate) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
     repo::finish_update_bot(pool, ctx.bot, id).await.map_err(err)?;
     let mut first_response = early_answered;
     let mut answered = false;
+    let mut removed_delivered = false;
     for (index, r) in replies.iter().enumerate() {
         // Telegram accepts only one answer per press; the early "Working…" already spent it.
         if early_answered && matches!(r, Reply::AnswerCallback { .. }) {
             continue;
         }
         let delivered = deliver_reply_with_retry(pool, api, r, ctx, Some((id, index))).await;
+        removed_delivered |= delivered && matches!(r, Reply::RemoveKeyboard { .. });
         if delivered && ctx.bot == repo::Bot::Candidate {
             if let Reply::RemoveKeyboard { chat_id, .. } = r {
                 if let Err(error) = mark_phone_keyboard_cleared(pool, *chat_id).await {
@@ -675,7 +678,42 @@ pub(crate) async fn process_update(pool: &SqlitePool, api: &dyn TelegramApi, upd
             metrics::observe_telegram_button_answer(ctx.bot.as_str(), started.elapsed().as_secs_f64());
         }
     }
-    if let Some((chat_id, chosen)) = language_change {
+    let mut synced_candidate_commands = false;
+    if let Some(chat_id) = chat.filter(|chat_id| successful_handler && from_person && (
+        update.message.as_ref().is_some_and(|msg| msg.from.as_ref().is_some_and(|user| user.id == *chat_id)) ||
+        update.callback_query.as_ref().is_some_and(|cb| !cb.from.is_bot && cb.message.as_ref().is_some_and(|msg| msg.chat.id == *chat_id))
+    )) {
+        let removed = replies.iter().any(|reply| matches!(reply, Reply::RemoveKeyboard { .. }));
+        if removed_delivered {
+            super::bottom_menu::invalidate(pool, ctx.bot, chat_id).await;
+            if ctx.bot == repo::Bot::Staff {
+                let _ = api.set_chat_commands(chat_id, &[]).await;
+            }
+        }
+        let menu = match ctx.bot {
+            repo::Bot::Candidate => match repo::link_by_chat(pool, chat_id).await {
+                Ok(Some(link)) if link.consented
+                    && matches!(super::registration::is_blocked(pool, chat_id).await, Ok(false))
+                    && matches!(super::registration::active(pool, chat_id).await, Ok(false)) =>
+                    Some((link.locale, super::bottom_menu::CANDIDATE.iter().collect())),
+                _ => None,
+            },
+            repo::Bot::Staff => ctx.staff.as_ref().and_then(|staff| staff.role_of(chat_id))
+                .map(|role| (matchmaking_core::Locale::Fa, crate::staff::menu::entries(role).collect())),
+        };
+        if let Some((mut locale, entries)) = menu {
+            if ctx.bot == repo::Bot::Staff {
+                locale = crate::staff::state::locale(pool, chat_id).await.unwrap_or(locale);
+            }
+            let force = removed || update.message.as_ref().and_then(|msg| msg.text.as_deref())
+                .and_then(engine::parse_command).is_some_and(|(cmd, _)| matches!(cmd.as_str(), "start" | "menu"));
+            if let Err(error) = super::bottom_menu::refresh(pool, api, ctx.bot, chat_id, locale, entries, force).await {
+                log::debug!("Could not refresh Telegram navigation: {error}");
+            }
+            synced_candidate_commands = ctx.bot == repo::Bot::Candidate;
+        }
+    }
+    if let Some((chat_id, chosen)) = language_change.filter(|_| !synced_candidate_commands) {
         let linked = repo::link_by_chat(pool, chat_id).await.ok().flatten();
         let stored = match linked {
             Some(link) => Some(link.locale),
@@ -1432,6 +1470,11 @@ async fn outbox_loop(pool: SqlitePool, api: Arc<dyn TelegramApi>, store: PhotoSt
         if bot == repo::Bot::Candidate {
             if let Err(e) = send_farewells(&pool, api.as_ref()).await {
                 log::warn!("farewell delivery failed: {e}");
+            }
+            if ticks % 5 == 0 {
+                if let Err(e) = super::bottom_menu::cleanup_candidate(&pool, api.as_ref()).await {
+                    log::debug!("Could not clear disconnected Telegram menus: {e}");
+                }
             }
         }
         // Reminders and tidy-up are the candidate bot's job; running them on both bots would double-queue them.

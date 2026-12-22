@@ -69,18 +69,15 @@ impl Page {
 }
 
 fn home_keyboard(loc: Locale, introductions: usize, questionnaires: usize) -> Keyboard {
-    let badge = |label: &str, count: usize| {
-        if count == 0 { label.to_owned() } else { format!("{label} ({})", matchmaking_core::localize_digits(loc, &count.to_string())) }
-    };
-    vec![
-        vec![button(loc.pick("View profile", "دیدن پروفایل"), "home:profile")],
-        vec![button(badge(loc.pick("View introductions", "دیدن معرفی‌ها"), introductions), "home:matches"),
-             button(loc.pick("Open chats", "باز کردن گفتگوها"), "home:chats")],
-        vec![button(badge(loc.pick("Open questionnaires", "باز کردن پرسشنامه‌ها"), questionnaires), "home:q"),
-             button(loc.pick("View activity", "دیدن فعالیت‌ها"), "home:inbox")],
-        vec![button(loc.pick("Message my matchmaker", "پیام به مشاور"), "home:msg")],
-        vec![button(loc.pick("Open settings", "باز کردن تنظیمات"), "home:settings")],
-    ]
+    let mut rows = Vec::new();
+    if introductions > 0 {
+        rows.push(vec![button(loc.pick("Open introductions", "معرفی‌های باز"), "home:matches")]);
+    }
+    if questionnaires > 0 {
+        rows.push(vec![button(loc.pick("Open questionnaires", "باز کردن پرسشنامه‌ها"), "home:q")]);
+    }
+    rows.push(vec![button(loc.pick("Message my matchmaker", "پیام به مشاور"), "home:msg")]);
+    rows
 }
 
 /// Open the home menu. `message_id` edits an existing menu in place; `None` sends a new one.
@@ -88,7 +85,11 @@ pub async fn open(pool: &SqlitePool, link: &Link, message_id: Option<i64>) -> R 
     let p = load_profile(pool, &link.profile_id).await?;
     let name = greeting_name(&p.profile, link.locale);
     let (introductions, questionnaires) = super::engine::waiting_counts(pool, link).await?;
-    Ok(vec![Reply::menu(link.chat_id, message_id, render::home_menu_text(link.locale, &name), home_keyboard(link.locale, introductions, questionnaires))])
+    let loc = link.locale;
+    let count = |value: usize| matchmaking_core::localize_digits(loc, &value.to_string());
+    let summary = format!("{}: {}\n{}: {}", loc.pick("Introductions to review", "معرفی‌های منتظر بررسی"), count(introductions),
+        loc.pick("Questionnaires to complete", "پرسشنامه‌های ناتمام"), count(questionnaires));
+    Ok(vec![Reply::menu(link.chat_id, message_id, format!("{}\n\n{summary}", render::home_menu_text(loc, &name)), home_keyboard(loc, introductions, questionnaires))])
 }
 
 /// Turn the replies of an existing command screen into one in-place menu, adding a Back button.

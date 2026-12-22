@@ -5,16 +5,31 @@ use matchmaking_core::Locale;
 use super::access::{can, Area, Role};
 use super::render;
 use crate::telegram::types::{button, Keyboard};
+use crate::telegram::bottom_menu::Entry;
+
+pub(crate) const ENTRIES: &[Entry] = &[
+    Entry { key: "profiles", command: "find", en: "Profiles", fa: "پروفایل‌ها", aliases: &[] },
+    Entry { key: "intake", command: "intake", en: "Intake", fa: "ورودی‌ها", aliases: &[] },
+    Entry { key: "matches", command: "matches", en: "Matches", fa: "تطبیق‌ها", aliases: &[] },
+    Entry { key: "inbox", command: "inbox", en: "Inbox", fa: "صندوق پیام", aliases: &[] },
+    Entry { key: "agent", command: "agent", en: "Agent", fa: "دستیار هوشمند", aliases: &[] },
+    Entry { key: "settings", command: "settings", en: "Settings", fa: "تنظیمات", aliases: &[] },
+    Entry { key: "ops", command: "ops", en: "Ops", fa: "عملیات", aliases: &[] },
+];
+
+pub(crate) fn entries(role: Role) -> impl Iterator<Item = &'static Entry> {
+    ENTRIES.iter().filter(move |entry| Area::parse(entry.key).is_some_and(|area| area.built() && can(role, area)))
+}
 
 /// The areas a role sees in the home menu.
 pub fn areas_for(role: Role) -> Vec<Area> {
-    [Area::Profiles, Area::Intake, Area::Matches, Area::Inbox, Area::Agent, Area::Settings, Area::Ops]
-        .into_iter().filter(|area| area.built() && can(role, *area)).collect()
+    entries(role).filter_map(|entry| Area::parse(entry.key)).collect()
 }
 
 pub fn home_keyboard(locale: Locale, role: Role) -> Keyboard {
     let buttons: Vec<_> = areas_for(role)
         .into_iter()
+        .filter(|area| matches!(area, Area::Intake | Area::Inbox))
         .map(|area| button(render::area_label(locale, area), format!("home:open:{}", area.as_str())))
         .collect();
     let mut rows: Keyboard = buttons.chunks(2).map(|row| row.to_vec()).collect();

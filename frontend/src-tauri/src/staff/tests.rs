@@ -26,6 +26,8 @@ async fn test_pool() -> SqlitePool {
 
 #[derive(Default)]
 struct FakeApi {
+    removed_keyboards: Mutex<Vec<i64>>,
+    reply_keyboards: Mutex<Vec<crate::telegram::types::ReplyKeyboardMarkup>>,
     sent: Mutex<Vec<(i64, String)>>,
     edited: Mutex<Vec<(i64, i64, String)>>,
     commands: Mutex<Vec<(i64, Vec<(String, String)>)>>,
@@ -40,6 +42,14 @@ struct FakeApi {
 
 #[async_trait]
 impl TelegramApi for FakeApi {
+    async fn send_remove_keyboard(&self, chat_id: i64, html: &str) -> Result<i64, TgError> {
+        self.removed_keyboards.lock().unwrap().push(chat_id);
+        self.send_message(chat_id, html, None).await
+    }
+    async fn send_reply_keyboard(&self, _chat_id: i64, _html: &str, markup: &crate::telegram::types::ReplyKeyboardMarkup) -> Result<i64, TgError> {
+        self.reply_keyboards.lock().unwrap().push(markup.clone());
+        Ok(1)
+    }
     async fn get_me(&self) -> Result<BotInfo, TgError> {
         Ok(BotInfo { id: 7, username: "staff_bot".into() })
     }
@@ -118,7 +128,7 @@ fn texts(replies: &[Reply]) -> String {
     replies
         .iter()
         .filter_map(|r| match r {
-            Reply::Send { text, .. } | Reply::Menu { text, .. } => Some(text.clone()),
+            Reply::Send { text, .. } | Reply::Menu { text, .. } | Reply::RemoveKeyboard { text, .. } => Some(text.clone()),
             Reply::AnswerCallback { text: Some(t), .. } => Some(t.clone()),
             _ => None,
         })
@@ -150,6 +160,61 @@ fn owner(chat: i64) -> Member {
 }
 fn matchmaker(chat: i64) -> Member {
     Member { chat_id: chat, role: Role::Matchmaker, name: None }
+}
+
+#[tokio::test]
+async fn bottom_menu_bypasses_staff_flow_and_refreshes_after_demotion() {
+    let pool = test_pool().await;
+    let (runtime, api) = runtime(vec![owner(1)]);
+    let context = ctx_with(runtime.clone());
+    english(&pool, 1).await;
+    for flow in ["profile_edit", "inbox_reply", "inbox_request_info", "match_note", "batch_upload"] {
+        crate::staff::state::set_state(&pool, 1, Some(&json!({"flow": flow}))).await.unwrap();
+        let replies = handle_update(&pool, &msg(1, 1, "پروفایل‌ها"), &context).await.unwrap();
+        assert!(find_button(&replies, "home:back").is_none(), "{flow}");
+        assert!(crate::staff::state::get(&pool, 1).await.unwrap().unwrap().state.is_none(), "{flow}");
+    }
+    crate::telegram::worker::process_update(&pool, api.as_ref(), msg(2, 1, "/menu"), &context).await.unwrap();
+    runtime.replace_members(vec![matchmaker(1)]);
+    crate::telegram::worker::process_update(&pool, api.as_ref(), msg(3, 1, "Ops"), &context).await.unwrap();
+    let keyboards = api.reply_keyboards.lock().unwrap();
+    assert_eq!(keyboards.len(), 2);
+    assert_eq!(keyboards[0].keyboard.iter().flatten().count(), 7);
+    assert_eq!(keyboards[1].keyboard.iter().flatten().count(), 5);
+    assert!(api.sent.lock().unwrap().iter().any(|(_, text)| text == &super::render::not_permitted(Locale::En)));
+}
+
+#[tokio::test]
+async fn bottom_menu_revoked_staff_loses_keyboard_on_an_inline_tap() {
+    let pool = test_pool().await;
+    let (runtime, api) = runtime(vec![owner(1)]);
+    let context = ctx_with(runtime.clone());
+    crate::telegram::worker::process_update(&pool, api.as_ref(), msg(1, 1, "/menu"), &context).await.unwrap();
+    runtime.replace_members(vec![]);
+    for id in [2, 3] {
+        crate::telegram::worker::process_update(&pool, api.as_ref(), tap(id, 1, "home:open:profiles"), &context).await.unwrap();
+    }
+    assert_eq!(*api.removed_keyboards.lock().unwrap(), [1]);
+    assert!(api.commands.lock().unwrap().last().unwrap().1.is_empty());
+    assert!(api.edited.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bottom_menu_each_staff_destination_opens_a_fresh_screen() {
+    let pool = test_pool().await;
+    let (runtime, _) = runtime(vec![owner(1)]);
+    let context = ctx_with(runtime);
+    english(&pool, 1).await;
+    for (entry, heading) in super::menu::ENTRIES.iter().zip([
+        "Profiles", "Intake", "Matches", "Inbox", "Agent", "Settings", "Operation",
+    ]) {
+        for label in [entry.en, entry.fa] {
+            let replies = handle_update(&pool, &msg(1, 1, label), &context).await.unwrap();
+            assert!(texts(&replies).contains(heading), "{label}: {replies:?}");
+            assert!(!replies.iter().any(|reply| matches!(reply, Reply::Menu { message_id: Some(_), .. } | Reply::Edit { .. })));
+            assert!(find_button(&replies, "home:back").is_none(), "{label}");
+        }
+    }
 }
 
 #[tokio::test]

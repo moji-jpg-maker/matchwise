@@ -27,6 +27,7 @@ pub mod supervisor;
 pub mod repo;
 pub(crate) mod status;
 pub mod types;
+pub(crate) mod bottom_menu;
 pub mod worker;
 
 #[cfg(test)]

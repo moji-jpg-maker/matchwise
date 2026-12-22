@@ -90,7 +90,7 @@ pub(crate) fn assert_reply_payloads(replies: &[Reply]) {
             Reply::Menu { text, keyboard, .. }
             | Reply::RelayText { text, keyboard, .. }
             | Reply::RelayMedia { caption: text, keyboard, .. } => (Some(text), Some(keyboard)),
-            Reply::RemoveKeyboard { text, .. }
+            Reply::RemoveKeyboard { text, .. } | Reply::ReplyKeyboard { text, .. }
             | Reply::Document { caption: text, .. }
             | Reply::PhotoAck { text, .. }
             | Reply::CandidateJobStatus { text, .. }
@@ -829,6 +829,9 @@ async fn the_tenth_photo_is_the_limit() {
 
 #[derive(Default)]
 struct MockApi {
+    reply_keyboards: Mutex<Vec<super::types::ReplyKeyboardMarkup>>,
+    removed_keyboards: Mutex<Vec<i64>>,
+    reject_menu_icons: bool,
     command_menus: Mutex<Vec<(i64, Vec<(String, String)>)>>,
     sent: Mutex<Vec<(i64, String)>>,
     photos: Mutex<Vec<(i64, String)>>,
@@ -849,6 +852,17 @@ impl MockApi {
 
 #[async_trait]
 impl TelegramApi for MockApi {
+    async fn send_remove_keyboard(&self, chat_id: i64, html: &str) -> Result<i64, TgError> {
+        self.removed_keyboards.lock().unwrap().push(chat_id);
+        self.send_message(chat_id, html, None).await
+    }
+    async fn send_reply_keyboard(&self, _chat_id: i64, _html: &str, markup: &super::types::ReplyKeyboardMarkup) -> Result<i64, TgError> {
+        self.reply_keyboards.lock().unwrap().push(markup.clone());
+        if self.reject_menu_icons && markup.keyboard.iter().flatten().any(|button| button.icon_custom_emoji_id.is_some()) {
+            return Err(TgError::BadRequest("BUTTON_CUSTOM_EMOJI_INVALID".into()));
+        }
+        Ok(1)
+    }
     async fn set_chat_commands(&self, chat_id: i64, commands: &[(&str, &str)]) -> Result<(), TgError> {
         self.command_menus.lock().unwrap().push((chat_id, commands.iter().map(|(name, description)| (name.to_string(), description.to_string())).collect()));
         Ok(())
@@ -2252,6 +2266,9 @@ struct ScriptApi {
 
 #[async_trait]
 impl TelegramApi for ScriptApi {
+    async fn send_reply_keyboard(&self, _chat_id: i64, _html: &str, _markup: &super::types::ReplyKeyboardMarkup) -> Result<i64, TgError> {
+        Ok(1)
+    }
     async fn get_me(&self) -> Result<BotInfo, TgError> {
         let mut me = self.me.lock().unwrap();
         if me.is_empty() { Ok(BotInfo { id: 1, username: "script_bot".into() }) } else { me.remove(0) }
@@ -4715,11 +4732,7 @@ async fn the_home_menu_edits_in_place_and_photo_removal_checks_ownership() {
     let r = say(&pool, 100, "/start").await;
     assert!(texts(&r).contains("Menu"), "{}", texts(&r));
     let kb = menu_keyboard(&r).unwrap();
-    assert_eq!(kb.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 2, 1, 1]);
-    for token in ["home:profile", "home:q", "home:matches", "home:chats", "home:inbox", "home:msg", "home:settings"] {
-        assert!(kb.iter().flatten().any(|b| b.callback_data == token), "missing {token}");
-        assert!(token.len() <= 64);
-    }
+    assert_eq!(kb.iter().flatten().map(|button| button.callback_data.as_str()).collect::<Vec<_>>(), ["home:msg"]);
     for (data, needle) in [
         ("home:profile", "Your profile"),
         ("home:q", "questionnaire"),
@@ -4876,12 +4889,104 @@ async fn phase_three_language_updates_the_scoped_command_menu() {
     }
     let menus = api.command_menus.lock().unwrap();
     assert_eq!(menus.len(), 2);
-    for ((chat, commands), description) in menus.iter().zip(["باز کردن منو", "Open the menu"]) {
+    for ((chat, commands), description) in menus.iter().zip(["نمای کلی", "Overview"]) {
         assert_eq!(*chat, 100);
         assert_eq!(commands[0].1, description);
         assert_eq!(commands.iter().map(|entry| entry.0.as_str()).collect::<Vec<_>>(),
-            ["menu", "profile", "introductions", "chats", "questionnaires", "settings", "help"]);
+            ["menu", "introductions", "chats", "questionnaires", "inbox", "profile", "settings", "help"]);
     }
+    let keyboards = api.reply_keyboards.lock().unwrap();
+    assert_eq!(keyboards.len(), 2);
+    assert_eq!(keyboards[0].keyboard[0][0].text, "معرفی‌های باز");
+    assert_eq!(keyboards[1].keyboard[0][0].text, "Open introductions");
+}
+
+#[tokio::test]
+async fn bottom_menu_labels_bypass_candidate_capture_and_keep_old_labels() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    for flow in ["edit", "request_info", "register", "template_ai", "pref"] {
+        repo::set_state(&pool, 100, &json!({"flow": flow, "current": "city"})).await.unwrap();
+        let replies = say(&pool, 100, "  باز کردن   تنظیمات ").await;
+        assert!(texts(&replies).contains("Settings"), "{flow}: {replies:?}");
+        assert!(menu_keyboard(&replies).unwrap().iter().flatten().all(|button| button.callback_data != "home:menu"));
+    }
+    let replies = say(&pool, 100, "View profile").await;
+    assert!(texts(&replies).contains("Your profile"));
+}
+
+#[tokio::test]
+async fn bottom_menu_each_candidate_destination_opens_a_fresh_screen() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    for (entry, heading) in super::bottom_menu::CANDIDATE.iter().zip([
+        "introductions", "introduction chats", "questionnaires", "activity", "your profile", "settings",
+    ]) {
+        for label in [entry.en, entry.fa] {
+            let replies = say(&pool, 100, label).await;
+            assert!(texts(&replies).to_lowercase().contains(heading), "{label}: {replies:?}");
+            assert!(!replies.iter().any(|reply| matches!(reply, Reply::Menu { message_id: Some(_), .. } | Reply::Edit { .. })));
+        }
+    }
+}
+
+#[tokio::test]
+async fn bottom_menu_icon_rejection_falls_back_once_per_bot() {
+    let pool = test_pool().await;
+    let api = MockApi { reject_menu_icons: true, ..Default::default() };
+    repo::set_meta(&pool, "telegram_menu_icons_candidate", r#"{"matches":"123"}"#).await.unwrap();
+    for chat in [100, 200, 100] {
+        super::bottom_menu::refresh(&pool, &api, repo::Bot::Candidate, chat, Locale::En,
+            super::bottom_menu::CANDIDATE.iter().collect(), false).await.unwrap();
+    }
+    let keyboards = api.reply_keyboards.lock().unwrap();
+    assert_eq!(keyboards.len(), 3);
+    assert_eq!(keyboards[0].keyboard[0][0].icon_custom_emoji_id.as_deref(), Some("123"));
+    assert!(keyboards[1..].iter().flat_map(|markup| markup.keyboard.iter().flatten()).all(|button| button.icon_custom_emoji_id.is_none()));
+    let payload = serde_json::to_value(&keyboards[0]).unwrap();
+    assert_eq!(payload["is_persistent"], true);
+    assert_eq!(payload["resize_keyboard"], true);
+    assert_eq!(payload["one_time_keyboard"], false);
+    let button = &payload["keyboard"][0][0];
+    assert!(button.get("callback_data").is_none() && button.get("style").is_none());
+}
+
+#[tokio::test]
+async fn bottom_menu_exits_an_introduction_without_relaying_the_label() {
+    let pool = test_pool().await;
+    make_profile(&pool, "pa", &[]).await;
+    make_profile(&pool, "pb", &[]).await;
+    link(&pool, "pa", 100).await;
+    link(&pool, "pb", 200).await;
+    let id = new_match(&pool, "pa", "pb").await;
+    propose(&pool, &id).await;
+    for chat in [100, 200] {
+        press(&pool, chat, &format!("intro:y:{id}")).await;
+    }
+    press(&pool, 100, &format!("talk:{id}")).await;
+    let replies = say(&pool, 100, "Open chats").await;
+    assert!(texts(&replies).contains("now chatting with your matchmaker"));
+    assert!(!replies.iter().any(|reply| matches!(reply, Reply::RelayText { .. })));
+    let target: Option<String> = sqlx::query_scalar("SELECT match_id FROM mm_telegram_chat_targets WHERE chat_id=100")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(target, None);
+}
+
+#[tokio::test]
+async fn bottom_menu_removes_the_keyboard_after_staff_disconnect() {
+    let pool = test_pool().await;
+    make_profile(&pool, "p1", &[]).await;
+    link(&pool, "p1", 100).await;
+    let api = MockApi::default();
+    super::worker::process_update(&pool, &api, numbered(1001, 100, "/menu"), &ctx(0)).await.unwrap();
+    assert_eq!(api.reply_keyboards.lock().unwrap().len(), 1);
+    repo::delete_link(&pool, "p1").await.unwrap();
+    for _ in 0..2 {
+        super::bottom_menu::cleanup_candidate(&pool, &api).await.unwrap();
+    }
+    assert_eq!(*api.removed_keyboards.lock().unwrap(), [100]);
 }
 
 #[tokio::test]

@@ -97,6 +97,48 @@ pub async fn tg_get_status(state: State<'_, AppState>, rt: State<'_, TelegramRun
     status(state.db_manager.pool(), &rt).await
 }
 
+#[derive(Serialize)]
+pub struct MenuIconSetting {
+    key: &'static str,
+    label: &'static str,
+    id: String,
+}
+
+#[derive(Serialize)]
+pub struct MenuIconsView {
+    entries: Vec<MenuIconSetting>,
+    status: Option<String>,
+}
+
+#[tauri::command]
+pub async fn tg_menu_icons(state: State<'_, AppState>, bot: String, locale: String, icons: Option<super::bottom_menu::Icons>) -> Result<MenuIconsView, String> {
+    let (bot, entries) = match bot.as_str() {
+        "candidate" => (repo::Bot::Candidate, super::bottom_menu::CANDIDATE),
+        "staff" => (repo::Bot::Staff, crate::staff::menu::ENTRIES),
+        _ => return Err("Unknown Telegram bot".into()),
+    };
+    let pool = state.db_manager.pool();
+    let status_key = format!("telegram_menu_icon_status_{}", bot.as_str());
+    if let Some(mut icons) = icons {
+        icons.retain(|_, id| !id.trim().is_empty());
+        for (key, id) in &mut icons {
+            *id = id.trim().to_owned();
+            if !entries.iter().any(|entry| entry.key == key) || id.len() > 32 || !id.bytes().all(|digit| digit.is_ascii_digit()) {
+                return Err("Enter a numeric custom emoji ID for each icon.".into());
+            }
+        }
+        let value = serde_json::to_string(&icons).map_err(err)?;
+        repo::set_meta(pool, &format!("telegram_menu_icons_{}", bot.as_str()), &value).await.map_err(err)?;
+        repo::set_meta(pool, &status_key, "pending").await.map_err(err)?;
+    }
+    let icons = super::bottom_menu::icons(pool, bot).await;
+    let locale = matchmaking_core::Locale::parse_or_default(&locale);
+    Ok(MenuIconsView {
+        entries: entries.iter().map(|entry| MenuIconSetting { key: entry.key, label: entry.label(locale), id: icons.get(entry.key).cloned().unwrap_or_default() }).collect(),
+        status: repo::get_meta(pool, &status_key).await.map_err(err)?,
+    })
+}
+
 /// Check a token with Telegram, then store it in the credential store. Does not start the bot.
 #[tauri::command]
 pub async fn tg_save_token(state: State<'_, AppState>, rt: State<'_, TelegramRuntime>, token: String) -> Result<TelegramStatus, String> {

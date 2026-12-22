@@ -11,6 +11,80 @@ import { Input } from '@/components/ui/input';
 import { useI18n } from '@/i18n';
 import { FieldDef, TelegramActivityItem, TelegramIdentityReview, TelegramInbox, TelegramStatus, kindName } from '@/types/matchmaking';
 
+type MenuIcons = { entries: { key: string; label: string; id: string }[]; status: string | null };
+
+function MenuIconSettings() {
+  const { locale } = useI18n();
+  const fa = locale === 'fa';
+  const [bot, setBot] = useState('candidate');
+  const [icons, setIcons] = useState<MenuIcons | null>(null);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setIcons(null);
+    setDraft({});
+    setFailed(false);
+    const refresh = () => invoke<MenuIcons>('tg_menu_icons', { bot, locale })
+      .then(result => { if (active) { setIcons(result); setFailed(false); } })
+      .catch(() => { if (active) setFailed(true); });
+    void refresh();
+    const timer = setInterval(refresh, 5000);
+    return () => { active = false; clearInterval(timer); };
+  }, [bot, locale]);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      setIcons(await invoke<MenuIcons>('tg_menu_icons', {
+        bot, locale, icons: Object.fromEntries((icons?.entries ?? []).map(entry => [entry.key, draft[entry.key] ?? entry.id])),
+      }));
+      setDraft({});
+      toast.success(fa ? 'نمادهای منو ذخیره شدند.' : 'Menu icons saved.');
+    } catch {
+      toast.error(fa ? 'نمادها ذخیره نشدند. شناسه‌های عددی را بررسی کنید.' : 'Couldn’t save the icons. Check that each ID contains only digits.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="space-y-3 rounded-lg border p-4">
+      <h2 className="font-medium">{fa ? 'نمادهای منوی تلگرام' : 'Telegram menu icons'}</h2>
+      <label className="flex items-center gap-2">
+        {fa ? 'ربات' : 'Bot'}
+        <select className="rounded border bg-background p-1" value={bot} disabled={busy} onChange={event => setBot(event.target.value)}>
+          <option value="candidate">{fa ? 'ربات مراجعان' : 'Candidate bot'}</option>
+          <option value="staff">{fa ? 'ربات کارکنان' : 'Staff bot'}</option>
+        </select>
+      </label>
+      <p className="text-sm text-muted-foreground">{fa ? 'شناسهٔ ایموجی سفارشی را وارد کنید. برای نمایش فقط متن، کادر را خالی بگذارید.' : 'Enter a custom emoji ID. Leave the field empty to show text only.'}</p>
+      <p className="text-sm text-muted-foreground">{fa ? 'برای نمایش ایموجی سفارشی در گفتگوهای خصوصی، مالک ربات باید اشتراک تلگرام پرمیوم داشته باشد یا ربات باید نام کاربری اضافه‌ای از Fragment خریده باشد.' : 'For custom emoji in private chats, the bot owner needs Telegram Premium, or the bot needs an additional username purchased on Fragment.'}</p>
+      {failed && <p role="status">{fa ? 'تنظیمات نمادها بارگیری نشد. دوباره تلاش می‌کنیم.' : 'Couldn’t load icon settings. Retrying…'}</p>}
+      {icons && <>
+        <p role="status" className="text-sm">
+          {icons.status === 'unavailable'
+            ? (fa ? 'تلگرام نمادها را نپذیرفت. دسترسی ایموجی سفارشی ربات را بررسی کنید و دوباره ذخیره کنید.' : 'Telegram rejected the icons. Check the bot’s custom emoji eligibility, then save the icons to try again.')
+            : icons.status === 'available'
+              ? (fa ? 'تلگرام نمادها را پذیرفت.' : 'Telegram accepted the icons.')
+              : (fa ? 'تلگرام هنگام نمایش منو نمادها را بررسی می‌کند.' : 'Telegram checks the icons when the menu opens.')}
+        </p>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {icons.entries.map(entry => (
+            <label key={entry.key} className="space-y-1 text-sm">
+              <span>{entry.label}</span>
+              <Input dir="ltr" inputMode="numeric" maxLength={32} value={draft[entry.key] ?? entry.id} onChange={event => setDraft(current => ({ ...current, [entry.key]: event.target.value }))} />
+            </label>
+          ))}
+        </div>
+        <Button onClick={() => void save()} disabled={busy}>{fa ? 'ذخیرهٔ نمادها' : 'Save menu icons'}</Button>
+      </>}
+    </section>
+  );
+}
+
 export default function TelegramSettingsPage() {
   const { t, fmt, locale } = useI18n();
   const router = useRouter();
@@ -213,6 +287,7 @@ export default function TelegramSettingsPage() {
           </div>
         )}
 
+        <MenuIconSettings />
         <div className="bg-white rounded-lg border p-4 space-y-3">
           <h2 className="font-medium">{t('telegram.introTitle')}</h2>
           <p className="text-sm text-gray-600">{t('telegram.introDesc')}</p>

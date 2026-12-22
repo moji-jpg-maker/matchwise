@@ -38,7 +38,9 @@ pub async fn handle_update(pool: &SqlitePool, update: &Update, ctx: &Ctx) -> R {
     }
     if let Some(msg) = &update.message {
         let mut replies = handle_message(pool, staff, ctx, msg).await?;
-        add_home_buttons(&mut replies, state::locale(pool, msg.chat.id).await.unwrap_or(Locale::Fa));
+        if !msg.text.as_deref().is_some_and(|text| crate::telegram::bottom_menu::find(menu::ENTRIES, text).is_some()) {
+            add_home_buttons(&mut replies, state::locale(pool, msg.chat.id).await.unwrap_or(Locale::Fa));
+        }
         return Ok(replies);
     }
     Ok(vec![])
@@ -57,12 +59,27 @@ async fn handle_message(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, msg:
     let chat_id = msg.chat.id;
     let Some(role) = staff.role_of(chat_id) else {
         if staff.should_refuse(chat_id) {
-            return Ok(vec![Reply::text(chat_id, render::refusal())]);
+            return Ok(vec![Reply::remove_keyboard(chat_id, render::refusal())]);
         }
         return Ok(vec![]);
     };
     let loc = state::locale(pool, chat_id).await.map_err(err)?;
     let text = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    if let Some(entry) = text.and_then(|text| crate::telegram::bottom_menu::find(menu::ENTRIES, text)) {
+        crate::runtime::metrics::inc_telegram_menu_tap("staff", false);
+        if !menu::entries(role).any(|allowed| allowed.key == entry.key) {
+            return Ok(vec![render::permission_reply(chat_id, loc)]);
+        }
+        drop_open_flow(pool, chat_id).await?;
+        let mut replies = route_command(pool, staff, ctx, chat_id, role, loc, &format!("/{}", entry.command)).await?;
+        for reply in &mut replies {
+            if let Reply::Menu { message_id, .. } = reply {
+                *message_id = None;
+            }
+        }
+        crate::telegram::bottom_menu::remove_back(&mut replies);
+        return Ok(replies);
+    }
     let is_command = text.map(|t| t.starts_with('/')).unwrap_or(false);
     let is_image_document = msg
         .document
@@ -245,8 +262,13 @@ async fn show_export(_pool: &SqlitePool, chat_id: i64, loc: Locale) -> R {
 }
 
 async fn show_home(pool: &SqlitePool, chat_id: i64, role: Role, loc: Locale) -> R {
-    let menu_id = state::get(pool, chat_id).await.map_err(err)?.and_then(|s| s.menu_message_id);
-    Ok(vec![Reply::menu(chat_id, menu_id, render::home_title(loc), menu::home_keyboard(loc, role))])
+    let menu_id = state::get(pool, chat_id).await.map_err(err)?.and_then(|stored| stored.menu_message_id);
+    Ok(vec![overview(pool, chat_id, menu_id, role, loc).await])
+}
+
+async fn overview(pool: &SqlitePool, chat_id: i64, message_id: Option<i64>, role: Role, loc: Locale) -> Reply {
+    let (inbox, _) = super::inbox::screen(pool, loc).await;
+    Reply::menu(chat_id, message_id, format!("{}\n\n{inbox}", render::home_title(loc)), menu::home_keyboard(loc, role))
 }
 
 fn language_keyboard() -> crate::telegram::types::Keyboard {
@@ -427,12 +449,16 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
         .as_ref()
         .map(|m| (m.chat.id, m.chat.kind.as_str()))
         .unwrap_or((from.id, "private"));
-    let Some(role) = staff.role_of(from.id) else {
-        return Ok(vec![toast(&cb.id, None)]);
-    };
     if kind != "private" || from.id != chat_id {
         return Ok(vec![toast(&cb.id, None)]);
     }
+    let Some(role) = staff.role_of(from.id) else {
+        let mut replies = vec![toast(&cb.id, None)];
+        if cb.message.is_some() && crate::telegram::bottom_menu::installed(pool, crate::telegram::repo::Bot::Staff, chat_id).await.map_err(err)? {
+            replies.push(Reply::remove_keyboard(chat_id, render::refusal()));
+        }
+        return Ok(replies);
+    };
     let loc = state::locale(pool, chat_id).await.map_err(err)?;
     let Some(callback) = cb.data.as_deref().and_then(super::callback::Callback::parse) else {
         return Ok(vec![toast(&cb.id, None), render::stale_reply(chat_id, loc)]);
@@ -446,7 +472,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
             let dropped = drop_open_flow(pool, chat_id).await?;
             Ok(vec![
                 toast(&cb.id, dropped.then(|| render::unfinished_step_dropped(loc).to_string())),
-                Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(loc), menu::home_keyboard(loc, role)),
+                overview(pool, chat_id, cb.message.as_ref().map(|m| m.message_id), role, loc).await,
             ])
         }
         ["in", "rr", id] => {
@@ -507,7 +533,7 @@ async fn route_callback(pool: &SqlitePool, staff: &StaffRuntime, ctx: &Ctx, cb: 
             state::set_locale(pool, chat_id, new).await.map_err(err)?;
             Ok(vec![
                 toast(&cb.id, Some(render::language_changed(new))),
-                Reply::menu(chat_id, cb.message.as_ref().map(|m| m.message_id), render::home_title(new), menu::home_keyboard(new, role)),
+                overview(pool, chat_id, cb.message.as_ref().map(|m| m.message_id), role, new).await,
             ])
         }
         ["flow", "cancel"] => {
@@ -1360,35 +1386,14 @@ loc.pick("Reason", "دلیل"), render::esc(&review.reason), loc.pick("Match typ
 // ------------------------------------------------------------------ scoped command menus
 
 /// Push each member's scoped command menu and clear the default scope. Called at startup and after a reload.
-pub async fn push_scoped_commands(staff: &StaffRuntime) {
+pub async fn push_scoped_commands(pool: &SqlitePool, staff: &StaffRuntime) {
     let api = staff.api();
     let _ = api.clear_default_commands().await;
     for member in staff.members() {
-        let commands: &[(&str, &str)] = match member.role {
-            Role::Owner => &[
-                ("start", "Home menu"),
-                ("ops", "Operation"),
-                ("intake", "Intake"),
-                ("batch", "Upload a file"),
-                ("find", "Find a profile"),
-                ("matches", "Matches"),
-                ("inbox", "Inbox"),
-                ("language", "Language"),
-                ("cancel", "Clear"),
-            ],
-            Role::Matchmaker => &[
-                ("start", "Home menu"),
-                ("intake", "Intake"),
-                ("batch", "Upload a file"),
-                ("find", "Find a profile"),
-                ("matches", "Matches"),
-                ("inbox", "Inbox"),
-                ("language", "Language"),
-                ("cancel", "Clear"),
-            ],
-        };
+        let loc = state::locale(pool, member.chat_id).await.unwrap_or(Locale::Fa);
+        let commands = crate::telegram::bottom_menu::commands(loc, menu::entries(member.role));
         // Cosmetic: a failure to set the menu must never stop the bot.
-        let _ = api.set_chat_commands(member.chat_id, commands).await;
+        let _ = api.set_chat_commands(member.chat_id, &commands).await;
     }
 }
 
